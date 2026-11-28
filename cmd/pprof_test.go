@@ -5,9 +5,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
 	"go.uber.org/zap/zaptest"
@@ -18,9 +18,7 @@ func TestPprofHandlerServesProfiles(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			newPprofHandler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
-			if recorder.Code != http.StatusOK {
-				t.Fatalf("GET %s: status %d, want 200", path, recorder.Code)
-			}
+			require.Equal(t, http.StatusOK, recorder.Code, "GET %s", path)
 		})
 	}
 }
@@ -32,38 +30,26 @@ func TestPprofModuleServesHeapProfileOnConfiguredAddr(t *testing.T) {
 	t.Cleanup(app.RequireStop)
 
 	response, err := http.Get("http://" + addr + "/debug/pprof/heap")
-	if err != nil {
-		t.Fatalf("GET heap profile: %v", err)
-	}
+	require.NoError(t, err, "GET heap profile")
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("GET heap profile: status %d, want 200", response.StatusCode)
-	}
+	require.Equal(t, http.StatusOK, response.StatusCode, "GET heap profile")
 }
 
 func TestPprofModuleFailsStartWhenAddrIsTaken(t *testing.T) {
 	busy, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	t.Cleanup(func() { _ = busy.Close() })
 
 	app := fxtest.New(t, fx.Supply(zaptest.NewLogger(t)), pprofModule(busy.Addr().String()))
 	err = app.Start(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "starting pprof listener") {
-		t.Fatalf("Start() error = %v, want one starting with the pprof listener", err)
-	}
+	require.ErrorContains(t, err, "starting pprof listener", "Start()")
 }
 
 func freeLoopbackAddr(t *testing.T) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	addr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
+	require.NoError(t, listener.Close(), "close")
 	return addr
 }
