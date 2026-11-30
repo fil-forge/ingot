@@ -113,7 +113,7 @@ const noCapturedAuthority = "no body upload has left a borrowable store within t
 // signer, sprue's DID/URL, and the login-derived token store).
 type ForgeConfig struct {
 	Client    *forgeclient.Client
-	PutClient *nethttp.Client // optional; defaults to nethttp.DefaultClient
+	PutClient *nethttp.Client // optional; defaults to NewPutClient()
 	Logger    *zap.Logger
 }
 
@@ -124,7 +124,7 @@ func NewForge(cfg ForgeConfig) (*Forge, error) {
 	}
 	pc := cfg.PutClient
 	if pc == nil {
-		pc = nethttp.DefaultClient
+		pc = NewPutClient()
 	}
 	logger := cfg.Logger
 	if logger == nil {

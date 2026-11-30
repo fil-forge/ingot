@@ -33,7 +33,8 @@ Ingot runs on the appliances, where it pushes traces and metrics over OTLP to Al
   `tracing.Start` is the root of a trace of its own (`blobs.conclude` in the accept UploadPart queues);
   the local blob sweeper starts one per run (`sweep.local_blobs`), and so does the catalog usage
   sweep (`sweep.catalog_usage`). Postgres queries are traced only under a recording span. A new
-  outbound HTTP client uses `tracing.NewHTTPClient()`.
+  outbound HTTP client uses `tracing.NewHTTPClient()`, or `tracing.NewHTTPClientWithTransport` over
+  a transport of its own (the blob PUTs' `uploader.NewPutClient`, HTTP/1.1 only).
 - **Alerts and dashboard panels** live in fil-forge/infra-central, under `terraform/envs/grafana/`:
   the Forge Regions rule groups (the main Forge Regions group holds the Ingot rules) and the
   `forge-regions` dashboard. Its `docs/observability.md` ("Adding an alert or panel") says how

@@ -221,7 +221,7 @@ Internal:
   `queue-space-shard.add` (its pending reference, in `blob_pending_refs`)
   and the reference's `queue-space-shard.expire` at 24 h. Its own tests each use a schema of their own
   (`taskrunnertest`), so the runner tests need no Ingot tables.
-- **`uploader/`** — `forge.go`/`blob.go`/`stream.go`/`upload.go`: `Forge`
+- **`uploader/`** — `forge.go`/`blob.go`/`stream.go`/`upload.go`/`putclient.go`: `Forge`
   behind `Uploader` (`SubmitShard`), `DeferredBodyUploader` (`ConcludeBlobs`,
   `AbortBlob`), `StreamingBodyUploader` (`StartBlob`, `PutBlob`: allocate by
   digest code, send as the body arrives), `BlobRemover`, and
@@ -324,7 +324,12 @@ Internal:
   the backend the bare `*fasthttp.RequestCtx` as its context, so the
   middleware stores the span as a request user value under the trace API's
   own key; `trace.SpanFromContext` on that context then finds it. A new
-  outbound HTTP client should use `tracing.NewHTTPClient()`. Manual spans use
+  outbound HTTP client should use `tracing.NewHTTPClient()`, or
+  `tracing.NewHTTPClientWithTransport` when it needs its own connection
+  settings: the blob PUTs to storage providers go through
+  `uploader.NewPutClient`, HTTP/1.1 only with up to 128 idle connections per
+  host, so concurrent PUTs each get a connection instead of sharing one
+  HTTP/2 connection's flow-control window. Manual spans use
   `tracing.Start` / `tracing.End` (an S3 error table outcome does not mark a
   span failed); reads report their tier with `tracing.CountRead`, which lands
   on the server span as `ingot.reads.*`. A streamed response (GetObject) keeps

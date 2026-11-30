@@ -641,7 +641,7 @@ type uploaderResult struct {
 // The same client both ships sealed catalog shards (Uploader) and streams
 // individual body blobs (Streaming).
 func provideUploader(c *forgeclient.Client, logger *zap.Logger) (uploaderResult, error) {
-	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: tracing.NewHTTPClient(), Logger: logger})
+	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: uploader.NewPutClient(), Logger: logger})
 	if err != nil {
 		return uploaderResult{}, err
 	}
