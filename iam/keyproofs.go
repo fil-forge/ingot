@@ -30,8 +30,8 @@ import (
 // change can arrive after them, carrying the grants the change revoked. Each
 // key's store refuses a batch naming this set (see [DelegationCache.Add]),
 // and the service then authorizes without caching, so the key returns to
-// Hilt until a response built after the change, whose grants carry new CIDs
-// (ucantone gives every delegation a random nonce).
+// Hilt until a response built after the change arrives. That response's
+// grants carry new CIDs (ucantone gives every delegation a random nonce).
 type KeyProofs struct {
 	mu      sync.Mutex
 	byKey   *gocache.Cache // access-key DID string → *DelegationCache
@@ -45,10 +45,9 @@ type KeyProofs struct {
 const keyProofsIdleTTL = 24 * time.Hour
 
 // revokedTTL is how long a revoked CID is remembered past its last sighting.
-// A revocation names only the CID, and the grant behind it may never expire.
-// It matters while a response carrying the grant can still arrive: one built
-// just before the change that revoked it, which arrives within moments. Each
-// refusal renews it.
+// It matters while a response carrying the revoked grant can still arrive:
+// one built just before the change that revoked it, which arrives within
+// moments, so 48 hours is a wide margin. Each refusal renews it.
 const revokedTTL = 48 * time.Hour
 
 // NewKeyProofs returns an empty per-key proof store registry.
