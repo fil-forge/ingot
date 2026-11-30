@@ -53,12 +53,11 @@ type DelegationCache struct {
 	perms *gocache.Cache // bucket DID string → map[string]struct{} of S3 actions
 
 	// revoked is the record of revocations [KeyProofs] shares across every
-	// key's store: each revoked delegation's CID, with the DIDs that issued
-	// its revocations. Add refuses a batch naming a delegation revoked by an
-	// issuer in the store, and no chain uses a delegation revoked by one of
-	// the chain's own issuers. Nil for a request-scoped store, which keeps a
+	// key's store. Add refuses a batch naming a delegation revoked by an
+	// issuer in the store, and no chain uses a delegation a revocation
+	// applies to in that chain. Nil for a request-scoped store, which keeps a
 	// response's delegations for its onward retrieval.
-	revoked *gocache.Cache
+	revoked *revocations
 }
 
 // indexKey is the exact-match probe the delegation matcher uses. Powerline
@@ -78,11 +77,11 @@ var _ ucanlib.ProofStore = (*DelegationCache)(nil)
 // the janitor just bounds memory.
 const cacheJanitorInterval = 10 * time.Minute
 
-// NewDelegationCache returns an empty cache. With revocations, the record of
-// revocations [KeyProofs] keeps, Add refuses a batch naming a delegation
-// revoked by an issuer in the store; nil builds a request-scoped store that
-// adds everything.
-func NewDelegationCache(revocations *gocache.Cache) *DelegationCache {
+// NewDelegationCache returns an empty cache. With the record of revocations
+// [KeyProofs] keeps, Add refuses a batch naming a delegation revoked by an
+// issuer in the store; nil builds a request-scoped store that adds
+// everything.
+func NewDelegationCache(revocations *revocations) *DelegationCache {
 	d := &DelegationCache{
 		data:    gocache.New(gocache.NoExpiration, cacheJanitorInterval),
 		index:   map[indexKey]map[string]ucan.Delegation{},
@@ -97,9 +96,11 @@ func NewDelegationCache(revocations *gocache.Cache) *DelegationCache {
 // expiration - now, no expiration → cached until restart, already expired →
 // skipped. In a key's store (see [KeyProofs.For]) the batch goes in all or
 // nothing: if any proof was revoked by a DID that issued a delegation in the
-// batch or the store, Add caches none of them, renews that revocation when it
-// has used up half its life, and reports false. A revocation from anyone else
-// applies to no chain the store could build, so the batch goes in.
+// batch or the store, or by an unnamed issuer, Add caches none of them and
+// reports false. A revocation from anyone else applies to no chain the store
+// could build, so the batch goes in. Either way, every revocation the batch
+// names is renewed once it has used up half its life: Hilt still serves the
+// delegation, so it must stay remembered.
 //
 // The check and the inserts hold d.mu, and [DelegationCache.Contains] takes
 // it too, which orders Add against [KeyProofs.InvalidateHolders]: that
@@ -113,24 +114,21 @@ func (d *DelegationCache) Add(proofs ...ucan.Delegation) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.revoked != nil {
+		refused := false
 		for _, p := range proofs {
 			link := p.Link().String()
-			v, exp, ok := d.revoked.GetWithExpiration(link)
-			if !ok {
+			revokers := d.revoked.revokers(link)
+			if revokers == nil {
 				continue
 			}
-			revokers, _ := v.([]did.DID)
-			if !slices.ContainsFunc(revokers, func(r did.DID) bool {
+			d.revoked.renew(link)
+			if anyApplies(revokers, func(r did.DID) bool {
 				return issuedBy(proofs, r) || d.holdsIssuedByLocked(r)
 			}) {
-				continue
+				refused = true
 			}
-			// Hilt still serves it: keep remembering, renewing the entry only
-			// once it has used up half its life, so a refusal is not always
-			// a write.
-			if time.Until(exp) < revokedTTL/2 {
-				d.revoked.Set(link, revokers, revokedTTL)
-			}
+		}
+		if refused {
 			return false
 		}
 	}
@@ -229,20 +227,25 @@ func issuedBy(dlgs []ucan.Delegation, iss did.DID) bool {
 
 // ProofChain assembles the root-first delegation chain granting cmd over sub
 // to aud, from the cached delegations, as [ucanlib.ProofChain] does, except
-// that it never returns a chain holding a delegation revoked by one of the
-// chain's own issuers (see [DelegationCache.proofChain]).
+// that it never returns a chain a recorded revocation applies to (see
+// [DelegationCache.proofChain]).
 func (d *DelegationCache) ProofChain(ctx context.Context, aud did.DID, cmd ucan.Command, sub did.DID) ([]ucan.Delegation, []cid.Cid, error) {
 	return d.proofChain(ctx, d.listDelegations, aud, cmd, sub)
 }
 
 // proofChain searches the delegations list yields for a root-first chain
 // granting cmd over sub to aud. It visits candidates in the order
-// [ucanlib.ProofChain] does and returns the first complete chain that no
-// revocation applies to: a revocation applies when its issuer issued a
-// delegation in the chain, as the UCAN revocation specification has a
-// verifier check. Whether one applies depends on the whole chain, so the
-// search finishes a chain before testing it and backtracks past one that
-// fails. With no revocations recorded the first chain found is returned, as
+// [ucanlib.ProofChain] does and returns the first chain no revocation applies
+// to. A revocation applies when its issuer issued the revoked delegation or
+// one above it in the chain, as the UCAN revocation specification has a
+// verifier check, or when the revocation service did not name its issuer.
+//
+// The search runs from aud toward the subject, so each delegation it adds
+// sits above every one already on the path. Its issuer can only revoke those,
+// and only an issuer added later can revoke it, so checking each addition
+// against the path catches every revocation that applies, at the first
+// delegation that makes it apply, and the search backtracks from there. With
+// no revocations recorded the first chain found is returned, as
 // ucanlib.ProofChain returns it. No chain is an empty result, not an error.
 func (d *DelegationCache) proofChain(ctx context.Context, list ucanlib.DelegationListerFunc, aud did.DID, cmd ucan.Command, sub did.DID) ([]ucan.Delegation, []cid.Cid, error) {
 	if !sub.Defined() {
@@ -263,12 +266,12 @@ func (d *DelegationCache) proofChain(ctx context.Context, list ucanlib.Delegatio
 				continue
 			}
 			next := append(slices.Clip(path), dlg)
-			if dlg.Subject() == dlg.Issuer() {
-				if d.usable(next) {
-					found = next
-					return true, nil
-				}
+			if d.revokedOnPath(next) {
 				continue
+			}
+			if dlg.Subject() == dlg.Issuer() {
+				found = next
+				return true, nil
 			}
 			ok, err := walk(dlg.Issuer(), dlg.Command(), next)
 			if err != nil || ok {
@@ -288,20 +291,21 @@ func (d *DelegationCache) proofChain(ctx context.Context, list ucanlib.Delegatio
 	return found, links, nil
 }
 
-// usable reports whether no recorded revocation applies to chain: none of its
-// delegations was revoked by a DID that issued one of them.
-func (d *DelegationCache) usable(chain []ucan.Delegation) bool {
+// revokedOnPath reports whether adding the last delegation of path, which
+// runs from the audience toward the subject, makes a recorded revocation
+// apply: its issuer revoked it or one below it, or an unnamed issuer revoked
+// it.
+func (d *DelegationCache) revokedOnPath(path []ucan.Delegation) bool {
 	if d.revoked == nil {
+		return false
+	}
+	top := path[len(path)-1]
+	if slices.ContainsFunc(d.revoked.revokers(top.Link().String()), func(r did.DID) bool { return !r.Defined() }) {
 		return true
 	}
-	for _, dlg := range chain {
-		for _, revoker := range revokersOf(d.revoked, dlg.Link().String()) {
-			if issuedBy(chain, revoker) {
-				return false
-			}
-		}
-	}
-	return true
+	return slices.ContainsFunc(path, func(dlg ucan.Delegation) bool {
+		return slices.Contains(d.revoked.revokers(dlg.Link().String()), top.Issuer())
+	})
 }
 
 // ProofChainVia is ProofChain restricted to chains whose delegation to aud was

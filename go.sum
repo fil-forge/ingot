@@ -191,10 +191,8 @@ github.com/fil-forge/libforge v0.0.0-20261127141527-27569dc193f6 h1:SHmUUbLv1vG4
 github.com/fil-forge/libforge v0.0.0-20261127141527-27569dc193f6/go.mod h1:Puwtex23EVczXmKbVdClZE6i6qyzHy4pz+4eRsTJNjs=
 github.com/fil-forge/smelt v0.0.0-20261123163211-a0554b227952 h1:wP8ceY68MPv1iT5HG2FPaeFTCj1EZmCGiFIls3blj8E=
 github.com/fil-forge/smelt v0.0.0-20261123163211-a0554b227952/go.mod h1:UMmhABT0jftWFKdBXv8hQWzgORZCnUrOsKsrHm9EvMk=
-github.com/fil-forge/swarf v0.0.1-0.20261110122649-1097d7d2f5aa h1:Q0AOjatKwC5RBSFHDZCC5AJHQJSumyX47EIdAyg8Qb0=
-github.com/fil-forge/swarf v0.0.1-0.20261110122649-1097d7d2f5aa/go.mod h1:bQHWuu146k3KZWpEWbj+jtgQMjzVUxb5TKO+YWprVTo=
-github.com/fil-forge/swarf v0.0.1-0.20261130143342-fdc644770c6b h1:M7S7AG9zWv/FH8Lx/Ix1BziLAsUhthziEerAhGks22w=
-github.com/fil-forge/swarf v0.0.1-0.20261130143342-fdc644770c6b/go.mod h1:ptttxmeuYTuLiUmc3YAaG8GjxJE6j8+29iVG1wnWYcU=
+github.com/fil-forge/swarf v0.0.1-0.20261130152706-3de2559bed86 h1:MjaLHZrboOm8ibG62KZWKZpVveKE1YS1E5ci+9ozTg0=
+github.com/fil-forge/swarf v0.0.1-0.20261130152706-3de2559bed86/go.mod h1:ptttxmeuYTuLiUmc3YAaG8GjxJE6j8+29iVG1wnWYcU=
 github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66 h1:bjARwsoQ+D3xANVSIbCSQSUvb5ZR4GdGV8dRXnoD/cs=
 github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66/go.mod h1:PJe9Lcv+QWawlM29ItA9y5JzFIs37gZ3jODxYKXbQkM=
 github.com/fil-forge/versitygw v0.0.0-20261113114807-ac2b4117c1f3 h1:qdCKxJ/7z4RMWWwMY+kuzxK9JQyRxm+0Mw093ft8juM=

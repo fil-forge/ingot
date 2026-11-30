@@ -83,9 +83,10 @@ type Source interface {
 }
 
 // Invalidator applies revocations to local authorization state (iam.Revoker
-// satisfies it). Revoke applies one, given the DID that issued it, returning
-// the access keys whose caches it cleared, and must be idempotent: reconnects
-// may re-deliver records.
+// satisfies it). Revoke applies one, given the DID that issued it, or
+// did.Undef when the record names none, returning the access keys whose
+// caches it cleared, and must be idempotent: reconnects may re-deliver
+// records.
 // ClearAll clears every access key's caches, for when revocations were missed
 // and there is no telling which keys they named.
 type Invalidator interface {
@@ -219,28 +220,21 @@ func (c *Consumer) Run(ctx context.Context) {
 			// A live stream means the endpoint is healthy — reset backoff.
 			bo.Reset()
 			rec := event.Revocation
-			revoker, err := did.Parse(rec.Issuer)
-			if err != nil {
+			if !rec.Issuer.Defined() {
 				// Without its issuer there is no telling which chains the
-				// revocation applies to, so it is treated as a missed one:
-				// every key's next request goes to Hilt.
-				n := c.inv.ClearAll()
-				c.logger.Error("revocation: record names no valid issuer",
+				// revocation applies to, so it is applied to every chain
+				// holding the delegation.
+				c.logger.Warn("revocation: record names no issuer, applying it to every chain",
 					zap.Stringer("revoke", rec.Revoke),
-					zap.Stringer("cause", rec.Cause),
-					zap.String("issuer", rec.Issuer),
-					zap.String("action", "cleared every access key's caches"),
-					zap.Int("proof_stores", n),
-					zap.Error(err))
-			} else {
-				keys := c.inv.Revoke(rec.Revoke, revoker)
-				c.logger.Info("revocation: record processed",
-					zap.Stringer("revoke", rec.Revoke),
-					zap.Stringer("cause", rec.Cause),
-					zap.Stringer("issuer", revoker),
-					zap.String("cursor", string(event.Cursor)),
-					zap.Int("keys_invalidated", len(keys)))
+					zap.Stringer("cause", rec.Cause))
 			}
+			keys := c.inv.Revoke(rec.Revoke, rec.Issuer)
+			c.logger.Info("revocation: record processed",
+				zap.Stringer("revoke", rec.Revoke),
+				zap.Stringer("cause", rec.Cause),
+				zap.Stringer("issuer", rec.Issuer),
+				zap.String("cursor", string(event.Cursor)),
+				zap.Int("keys_invalidated", len(keys)))
 			cur := registry.RevocationCursor{Token: string(event.Cursor)}
 			position = cur
 			// Published only after Revoke returns, so the saver never saves

@@ -265,3 +265,49 @@ func TestProofChainBacktracksPastARevokedChain(t *testing.T) {
 	require.Equal(t, []ucan.Delegation{direct, leaf}, chain)
 	require.Equal(t, direct.Link(), links[0])
 }
+
+// TestRevocationFromBelowDoesNotApply: only the revoked delegation's issuer,
+// or an issuer above it in the chain, may revoke it. The agent sits below
+// ann's delegation to it, so the agent's revocation of the space's
+// delegation to ann leaves the chain to bob usable.
+func TestRevocationFromBelowDoesNotApply(t *testing.T) {
+	ctx := context.Background()
+	kp := iam.NewKeyProofs()
+	p := issuers(t, 5)
+	key, space, ann, agent, bob := p[0], p[1], p[2], p[3], p[4]
+	l1, err := contentcmds.Retrieve.Delegate(space, ann.DID(), space.DID(), delegation.WithNoExpiration())
+	require.NoError(t, err)
+	l2, err := contentcmds.Retrieve.Delegate(ann, agent.DID(), space.DID(), delegation.WithNoExpiration())
+	require.NoError(t, err)
+	l3, err := contentcmds.Retrieve.Delegate(agent, bob.DID(), space.DID(), delegation.WithNoExpiration())
+	require.NoError(t, err)
+	kp.Deposit(key.DID(), l1, l2, l3)
+	held := kp.For(key.DID())
+
+	kp.InvalidateHolders(l1.Link(), agent.DID())
+	chain, _, err := held.ProofChain(ctx, bob.DID(), contentcmds.Retrieve.Command, space.DID())
+	require.NoError(t, err)
+	require.Equal(t, []ucan.Delegation{l1, l2, l3}, chain)
+}
+
+// TestRevocationWithoutAnIssuerAppliesEverywhere: a revocation whose issuer
+// the revocation service didn't name drops every store holding the
+// delegation, refuses any batch naming it, and cuts every chain through it.
+func TestRevocationWithoutAnIssuerAppliesEverywhere(t *testing.T) {
+	ctx := context.Background()
+	kp := iam.NewKeyProofs()
+	p := issuers(t, 5)
+	key, other, space, ann, agent := p[0], p[1], p[2], p[3], p[4]
+	root, err := contentcmds.Retrieve.Delegate(space, ann.DID(), space.DID(), delegation.WithNoExpiration())
+	require.NoError(t, err)
+	leaf, err := contentcmds.Retrieve.Delegate(ann, agent.DID(), space.DID(), delegation.WithNoExpiration())
+	require.NoError(t, err)
+	kp.Deposit(key.DID(), root, leaf)
+	held := kp.For(key.DID())
+
+	require.Len(t, kp.InvalidateHolders(leaf.Link(), did.Undef), 1)
+	chain, _, err := held.ProofChain(ctx, agent.DID(), contentcmds.Retrieve.Command, space.DID())
+	require.NoError(t, err)
+	require.Empty(t, chain)
+	require.False(t, kp.For(other.DID()).Add(root, leaf))
+}

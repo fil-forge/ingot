@@ -34,7 +34,7 @@ func testCid(t *testing.T, s string) cid.Cid {
 }
 
 // testRevoker is the issuer every record names unless a test says otherwise.
-const testRevoker = "did:key:z6MkrZ1r5XBFZjBU34qyD8fueMbMRkKw17BZaq2ivKFjnz2z"
+var testRevoker = did.MustParse("did:key:z6MkrZ1r5XBFZjBU34qyD8fueMbMRkKw17BZaq2ivKFjnz2z")
 
 func record(t *testing.T, name string, at time.Time) swarfclient.Event {
 	t.Helper()
@@ -404,8 +404,7 @@ func TestConsumerInvalidatesAndPersistsCursor(t *testing.T) {
 
 	waitFor(t, func() bool { return len(inv.calls()) == 2 })
 	require.Equal(t, []cid.Cid{rec1.Revocation.Revoke, rec2.Revocation.Revoke}, inv.calls())
-	revoker := did.MustParse(testRevoker)
-	require.Equal(t, []did.DID{revoker, revoker}, inv.revokerCalls(), "each revocation is applied as its issuer's")
+	require.Equal(t, []did.DID{testRevoker, testRevoker}, inv.revokerCalls(), "each revocation is applied as its issuer's")
 
 	waitFor(t, func() bool {
 		cur, err := store.GetRevocationCursor(ctx)
@@ -413,27 +412,26 @@ func TestConsumerInvalidatesAndPersistsCursor(t *testing.T) {
 	})
 }
 
-// A record without a valid issuer can't be matched to the chains it applies
-// to, so the consumer treats it as a missed revocation: it clears every key's
-// caches, and moves past it.
-func TestConsumerClearsAllForARecordWithoutAnIssuer(t *testing.T) {
+// A record that names no issuer can't be matched to the chains it applies
+// to, so the consumer applies it to every chain holding the delegation.
+func TestConsumerAppliesARecordWithoutAnIssuerEverywhere(t *testing.T) {
 	at := time.Date(2026, 8, 6, 12, 0, 1, 0, time.UTC)
-	bad := record(t, "dlg-1", at)
-	bad.Revocation.Issuer = ""
-	good := record(t, "dlg-2", at.Add(time.Second))
+	unnamed := record(t, "dlg-1", at)
+	unnamed.Revocation.Issuer = did.Undef
+	named := record(t, "dlg-2", at.Add(time.Second))
 
-	store := &recordingCursorStore{}
 	inv := &fakeInvalidator{}
-	src := &fakeSource{scripts: []streamScript{{records: []swarfclient.Event{bad, good}}}}
-	c := revocation.NewConsumer(src, store, inv,
+	src := &fakeSource{scripts: []streamScript{{records: []swarfclient.Event{unnamed, named}}}}
+	c := revocation.NewConsumer(src, &recordingCursorStore{}, inv,
 		revocation.WithBackoff(time.Millisecond, time.Millisecond),
 		revocation.WithSaveInterval(time.Millisecond))
 	stop := run(c)
 	defer stop()
 
-	waitFor(t, func() bool { return len(inv.calls()) == 1 })
-	require.Equal(t, []cid.Cid{good.Revocation.Revoke}, inv.calls(), "only the record with an issuer is applied")
-	require.Equal(t, 1, inv.clears())
+	waitFor(t, func() bool { return len(inv.calls()) == 2 })
+	require.Equal(t, []cid.Cid{unnamed.Revocation.Revoke, named.Revocation.Revoke}, inv.calls())
+	require.Equal(t, []did.DID{did.Undef, testRevoker}, inv.revokerCalls())
+	require.Zero(t, inv.clears(), "no key's caches are cleared wholesale")
 }
 
 // recordingCursorStore records every cursor it is asked to save. Like the
