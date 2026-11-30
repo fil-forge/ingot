@@ -285,14 +285,15 @@ func (s *Service) GetUserAccountForRequest(ctx fiber.Ctx, accessKeyStr string) (
 	// Otherwise the delegations land in the key's store in the same step as
 	// the check (the store's Add does both), so a revocation arriving
 	// meanwhile still finds (and drops) them.
-	if !s.cacheProofs(spanCtx, store, ctr, accessKeyID) {
+	delegations := delegationsIn(ctr)
+	if !store.Add(delegations...) {
 		scoped := NewDelegationCache(nil)
 		ctx.Locals(reqscope.ProofStoreKey(), ucanlib.ProofStore(scoped))
 		// The scoped store holds a delegation known revoked, so nothing
 		// outside this request may borrow it (a release this request
 		// queues still carries the chain it encodes from it).
 		ctx.Locals(reqscope.BorrowableKey(), false)
-		s.cacheProofs(reqCtx, scoped, ctr, accessKeyID)
+		scoped.Add(delegations...)
 		// The action set too, held for this request alone.
 		scopedTTL := untilNextUTCMidnight(time.Now())
 		if ok.Bucket != nil {
@@ -307,6 +308,7 @@ func (s *Service) GetUserAccountForRequest(ctx fiber.Ctx, accessKeyStr string) (
 
 	// The returned delegations (access-key→ingot re-delegations, ≤24h TTL,
 	// and the chains they rest on) are now in THIS key's store.
+	s.warnOfShortChains(spanCtx, store, delegations, accessKeyID)
 	//
 	// Cache the verification keys until Hilt's own expiry horizon: SigV4
 	// derived keys die at the next UTC midnight (credential-scope date
@@ -384,7 +386,9 @@ func (s *Service) AuthorizeSigned(ctx context.Context, req s3.Request, accessKey
 		return nil, fmt.Errorf("hilt/iam: authorize request: %w", err)
 	}
 	store := NewDelegationCache(nil)
-	s.cacheProofs(ctx, store, ctr, keyDID)
+	delegations := delegationsIn(ctr)
+	store.Add(delegations...)
+	s.warnOfShortChains(ctx, store, delegations, keyDID)
 	return store, nil
 }
 
@@ -610,49 +614,48 @@ func untilNextUTCMidnight(now time.Time) time.Duration {
 	return midnight.Sub(nowUTC)
 }
 
-// cacheProofs deposits the authorize response's delegations into this key's
-// proof store. It reports false when the store refuses the batch because it
-// names a revoked delegation (see [DelegationCache.Add]).
-//
-// Hilt's response carries the access key's grants over each bucket the
-// request acts on, so each fresh leaf's chain is complete once it is cached.
-// A chain that is missing, or that ends before its leaf because a link
-// expires first, is logged: work the request queues for later then holds
-// authority only as long as the chain lasts. Hilt issues a key's next grant
-// days before the last one expires, so a short chain means its renewal has
-// fallen behind.
-func (s *Service) cacheProofs(ctx context.Context, store *DelegationCache, ctr ucan.Container, keyDID did.DID) bool {
-	if ctr == nil || len(ctr.Delegations()) == 0 {
-		return true
+// delegationsIn returns the delegations a response container carries, none
+// for a nil one.
+func delegationsIn(ctr ucan.Container) []ucan.Delegation {
+	if ctr == nil {
+		return nil
 	}
-	if !store.Add(ctr.Delegations()...) {
-		return false
+	return ctr.Delegations()
+}
+
+// warnOfShortChains logs when a delegation Hilt issued in a response has no
+// chain in the key's store, or a chain that ends before it because a link
+// expires first. The request is authorized either way; work it queues for
+// later then holds authority only as long as the chain lasts. Hilt sends
+// each delegation's chain with the response and issues a key's next grant
+// days before the last one expires, so a missing chain means Hilt did not
+// send it, and a short one that Hilt's renewal has fallen behind.
+func (s *Service) warnOfShortChains(ctx context.Context, store *DelegationCache, delegations []ucan.Delegation, keyDID did.DID) {
+	leaf, chain, incomplete := incompleteLeaf(ctx, store, delegations)
+	if !incomplete {
+		return
 	}
-	leaf, chain, incomplete := s.incompleteLeaf(ctx, store, ctr)
-	switch {
-	case !incomplete:
-	case len(chain) == 0:
+	if len(chain) == 0 {
 		s.logger.Warn("hilt/iam: Hilt's response carries no chain for a delegation it issued",
 			zap.Stringer("access_key", keyDID),
 			zap.Stringer("subject", leaf.Subject()),
 			zap.Stringer("command", leaf.Command()))
-	default:
-		s.logger.Warn("hilt/iam: the key's grant expires before the delegation issued under it; Hilt's renewal is late",
-			zap.Stringer("access_key", keyDID),
-			zap.Stringer("subject", leaf.Subject()),
-			zap.Stringer("command", leaf.Command()),
-			zap.Time("chain_expires", chainExpiry(chain)),
-			zap.Time("leaf_expires", chainExpiry(chain[len(chain)-1:])))
+		return
 	}
-	return true
+	s.logger.Warn("hilt/iam: the key's grant expires before the delegation issued under it; Hilt's renewal is late",
+		zap.Stringer("access_key", keyDID),
+		zap.Stringer("subject", leaf.Subject()),
+		zap.Stringer("command", leaf.Command()),
+		zap.Time("chain_expires", chainExpiry(chain)),
+		zap.Time("leaf_expires", chainExpiry(chain[len(chain)-1:])))
 }
 
 // incompleteLeaf returns the first of the response's leaves with a subject
 // whose chain through the leaf's issuer is missing from store, or ends
 // before the leaf does (see [outlivesLeaf]), with the chain store holds for
 // it, which is empty when it is missing.
-func (s *Service) incompleteLeaf(ctx context.Context, store *DelegationCache, ctr ucan.Container) (ucan.Delegation, []ucan.Delegation, bool) {
-	for _, leaf := range ctr.Delegations() {
+func incompleteLeaf(ctx context.Context, store *DelegationCache, delegations []ucan.Delegation) (ucan.Delegation, []ucan.Delegation, bool) {
+	for _, leaf := range delegations {
 		if !leaf.Subject().Defined() {
 			continue
 		}

@@ -32,7 +32,6 @@ import (
 	ucanerrors "github.com/fil-forge/ucantone/errors"
 	"github.com/fil-forge/ucantone/multikey/ed25519"
 	"github.com/fil-forge/ucantone/ucan"
-	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/fil-forge/ucantone/ucan/delegation"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -1026,7 +1025,7 @@ func (f grantFixture) leaf(t *testing.T) ucan.Delegation {
 // A response carries the key's renewed grant beside one the store already
 // holds that expires before the leaf; the leaf's chain goes through the
 // renewed one.
-func TestCacheProofsChainsThroughTheGrantThatOutlastsTheLeaf(t *testing.T) {
+func TestChainsGoThroughTheGrantThatOutlastsTheLeaf(t *testing.T) {
 	f := newGrantFixture(t)
 	core, logs := observer.New(zap.WarnLevel)
 	s := New(&refusingAuthorizer{}, NewKeyProofs(), NewVerificationKeyCache(), NewTenantCache(), WithLogger(zap.New(core)))
@@ -1034,8 +1033,9 @@ func TestCacheProofsChainsThroughTheGrantThatOutlastsTheLeaf(t *testing.T) {
 	require.True(t, store.Add(f.root, f.grant(t, time.Hour)), "the grant an earlier response carried")
 
 	renewed := f.grant(t, 7*24*time.Hour)
-	resp := container.New(container.WithDelegations(f.leaf(t), f.root, renewed))
-	require.True(t, s.cacheProofs(context.Background(), store, resp, f.accessKey.DID()))
+	resp := []ucan.Delegation{f.leaf(t), f.root, renewed}
+	require.True(t, store.Add(resp...))
+	s.warnOfShortChains(context.Background(), store, resp, f.accessKey.DID())
 
 	chain, _, err := store.ProofChainVia(context.Background(), f.agent.DID(), contentcmds.Retrieve.Command, f.space, f.accessKey.DID())
 	require.NoError(t, err)
@@ -1047,15 +1047,16 @@ func TestCacheProofsChainsThroughTheGrantThatOutlastsTheLeaf(t *testing.T) {
 // The gateway warns when the chain a response gives a leaf ends before it,
 // which means Hilt's renewal is late, or when a response gives a leaf no
 // chain at all. The request is authorized either way.
-func TestCacheProofsWarnsOfAShortOrMissingChain(t *testing.T) {
+func TestWarnOfShortChains(t *testing.T) {
 	t.Run("a chain that ends before its leaf: the renewal is late", func(t *testing.T) {
 		f := newGrantFixture(t)
 		core, logs := observer.New(zap.WarnLevel)
 		s := New(&refusingAuthorizer{}, NewKeyProofs(), NewVerificationKeyCache(), NewTenantCache(), WithLogger(zap.New(core)))
 		store := s.proofs.For(f.accessKey.DID())
 
-		resp := container.New(container.WithDelegations(f.leaf(t), f.root, f.grant(t, time.Hour)))
-		require.True(t, s.cacheProofs(context.Background(), store, resp, f.accessKey.DID()))
+		resp := []ucan.Delegation{f.leaf(t), f.root, f.grant(t, time.Hour)}
+		require.True(t, store.Add(resp...))
+		s.warnOfShortChains(context.Background(), store, resp, f.accessKey.DID())
 
 		chain, _, err := store.ProofChainVia(context.Background(), f.agent.DID(), contentcmds.Retrieve.Command, f.space, f.accessKey.DID())
 		require.NoError(t, err)
@@ -1073,7 +1074,9 @@ func TestCacheProofsWarnsOfAShortOrMissingChain(t *testing.T) {
 		s := New(&refusingAuthorizer{}, NewKeyProofs(), NewVerificationKeyCache(), NewTenantCache(), WithLogger(zap.New(core)))
 		store := s.proofs.For(f.accessKey.DID())
 
-		require.True(t, s.cacheProofs(context.Background(), store, container.New(container.WithDelegations(f.leaf(t))), f.accessKey.DID()))
+		resp := []ucan.Delegation{f.leaf(t)}
+		require.True(t, store.Add(resp...))
+		s.warnOfShortChains(context.Background(), store, resp, f.accessKey.DID())
 		require.Len(t, logs.FilterMessageSnippet("carries no chain").All(), 1)
 	})
 }
