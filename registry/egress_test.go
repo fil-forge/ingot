@@ -10,6 +10,7 @@ import (
 	"github.com/fil-forge/ingot/internal/pgtest"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/testutil"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,7 +21,39 @@ var (
 
 func egressStore(t *testing.T) *registry.Postgres {
 	t.Helper()
-	return registry.NewPostgres(pgtest.New(t))
+	r, _ := egressStoreWithPool(t)
+	return r
+}
+
+func egressStoreWithPool(t *testing.T) (*registry.Postgres, *pgxpool.Pool) {
+	t.Helper()
+	pool := pgtest.New(t)
+	return registry.NewPostgres(pool), pool
+}
+
+// backdateDue moves back by an hour the time every due row in table became
+// due, as if it had been waiting that long.
+func backdateDue(t *testing.T, pool *pgxpool.Pool, table string) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(),
+		`UPDATE ingot.`+table+` SET dirty_since = dirty_since - interval '1 hour' WHERE dirty_since IS NOT NULL`)
+	require.NoError(t, err, "backdate %s", table)
+}
+
+// backlogAge names how long a backlog's oldest count has waited, in the
+// terms the tests can tell apart: none, a moment, or the hour backdateDue
+// adds.
+func backlogAge(oldest time.Time) string {
+	switch age := time.Since(oldest); {
+	case oldest.IsZero():
+		return "none"
+	case age < 10*time.Minute:
+		return "a moment"
+	case age >= time.Hour && age < 2*time.Hour:
+		return "an hour"
+	default:
+		return "unexpected " + age.String()
+	}
 }
 
 func addEgress(t *testing.T, r *registry.Postgres, counts ...registry.EgressCount) {
@@ -153,20 +186,69 @@ func TestAcknowledgeLeavesACountThatGrewDue(t *testing.T) {
 	space := testutil.RandomDID(t)
 	addEgress(t, r, registry.EgressCount{Space: space, Hour: egressHour0, Bytes: 10})
 	read := dueEgress(t, r, 10)
-	before := egressBacklog(t, r)
 
 	addEgress(t, r, registry.EgressCount{Space: space, Hour: egressHour0, Bytes: 5})
 	acknowledgeEgress(t, r, read...)
 
 	wantDue(t, dueEgress(t, r, 10), registry.EgressCount{Space: space, Hour: egressHour0, Bytes: 15})
-	// It has been due since before the report went out, and its age says so.
-	after := egressBacklog(t, r)
-	require.Equal(t, int64(1), after.Counts, "backlog: got %+v, want one count due since %s", after, before.Oldest)
-	require.True(t, after.Oldest.Equal(before.Oldest), "backlog: got %+v, want one count due since %s", after, before.Oldest)
+}
 
-	// Acknowledging the total it reached settles it.
-	acknowledgeEgress(t, r, dueEgress(t, r, 10)...)
-	wantDue(t, dueEgress(t, r, 10))
+// The backlog's age is how long the unreported remainder has waited. A count
+// that grows while it is being reported has waited only since that report
+// was acknowledged, however long it has been busy, while an older report
+// acknowledged late leaves the age as it was.
+func TestAcknowledgeEgressSetsTheBacklogAge(t *testing.T) {
+	space := testutil.RandomDID(t)
+	count := func(bytes int64) registry.EgressCount {
+		return registry.EgressCount{Space: space, Hour: egressHour0, Bytes: bytes}
+	}
+	cases := []struct {
+		name string
+		run  func(t *testing.T, r *registry.Postgres, pool *pgxpool.Pool)
+		want string
+	}{{
+		name: "left unacknowledged",
+		run: func(t *testing.T, r *registry.Postgres, pool *pgxpool.Pool) {
+			addEgress(t, r, count(10))
+			backdateDue(t, pool, "egress_usage")
+		},
+		want: "an hour",
+	}, {
+		name: "acknowledged in full",
+		run: func(t *testing.T, r *registry.Postgres, pool *pgxpool.Pool) {
+			addEgress(t, r, count(10))
+			backdateDue(t, pool, "egress_usage")
+			acknowledgeEgress(t, r, dueEgress(t, r, 10)...)
+		},
+		want: "none",
+	}, {
+		name: "grew between the read and the acknowledgement",
+		run: func(t *testing.T, r *registry.Postgres, pool *pgxpool.Pool) {
+			addEgress(t, r, count(10))
+			read := dueEgress(t, r, 10)
+			backdateDue(t, pool, "egress_usage")
+			addEgress(t, r, count(5))
+			acknowledgeEgress(t, r, read...)
+		},
+		want: "a moment",
+	}, {
+		name: "acknowledged late at a lower total",
+		run: func(t *testing.T, r *registry.Postgres, pool *pgxpool.Pool) {
+			addEgress(t, r, count(10))
+			acknowledgeEgress(t, r, count(10))
+			addEgress(t, r, count(5))
+			backdateDue(t, pool, "egress_usage")
+			acknowledgeEgress(t, r, count(5))
+		},
+		want: "an hour",
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, pool := egressStoreWithPool(t)
+			tc.run(t, r, pool)
+			require.Equal(t, tc.want, backlogAge(egressBacklog(t, r).Oldest), "backlog age")
+		})
+	}
 }
 
 // Two instances may report one count at different totals, and the lower may

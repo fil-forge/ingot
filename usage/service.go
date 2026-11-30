@@ -296,7 +296,7 @@ func (s *Service) registerMetrics(meter metric.Meter) error {
 		return err
 	}
 	age, err := meter.Int64ObservableGauge("ingot.usage.egress_oldest_unreported_age", metric.WithUnit("s"),
-		metric.WithDescription("Seconds the longest-waiting egress count has been due for reporting; 0 when none is. Counts are reported every few minutes, so growth means reports are failing"))
+		metric.WithDescription("Seconds the longest-waiting egress count has gone unreported; 0 when none has. A count that grew during a report waits from that report's acknowledgement. Counts are reported every few minutes, so growth means reports are failing"))
 	if err != nil {
 		return err
 	}
@@ -306,7 +306,7 @@ func (s *Service) registerMetrics(meter metric.Meter) error {
 		return err
 	}
 	objectsAge, err := meter.Int64ObservableGauge("ingot.usage.object_oldest_unreported_age", metric.WithUnit("s"),
-		metric.WithDescription("Seconds the longest-waiting object count has been due for reporting; 0 when none is. Counts are reported every few minutes, so growth means reports are failing"))
+		metric.WithDescription("Seconds the longest-waiting object count has gone unreported; 0 when none has. A count that grew during a report waits from that report's acknowledgement. Counts are reported every few minutes, so growth means reports are failing"))
 	if err != nil {
 		return err
 	}
