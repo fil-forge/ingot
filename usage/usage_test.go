@@ -455,6 +455,65 @@ func TestBacklogGauges(t *testing.T) {
 	require.Zero(t, metricValue(t, reader, "ingot.usage.egress_unreported_counts"), "unreported counts after a report")
 }
 
+// The oldest-unreported-age gauges measure how far reporting is behind. A
+// count that keeps growing through every report reads as a moment old once a
+// report succeeds, and one whose report fails keeps its age.
+func TestOldestUnreportedAgeGauges(t *testing.T) {
+	cases := []struct {
+		name   string
+		metric string
+		table  string
+		// grow adds to the bucket's count, as traffic would.
+		grow    func(t *testing.T, f *fixture, space did.DID)
+		fail    bool
+		wantOld bool
+	}{{
+		name:   "egress that grows during the report",
+		metric: "ingot.usage.egress_oldest_unreported_age",
+		table:  "egress_usage",
+		grow:   func(t *testing.T, f *fixture, space did.DID) { f.send(t, space, 1); f.flush(t) },
+	}, {
+		name:    "egress whose report fails",
+		metric:  "ingot.usage.egress_oldest_unreported_age",
+		table:   "egress_usage",
+		grow:    func(t *testing.T, f *fixture, space did.DID) { f.send(t, space, 1); f.flush(t) },
+		fail:    true,
+		wantOld: true,
+	}, {
+		name:   "object counts that grow during the report",
+		metric: "ingot.usage.object_oldest_unreported_age",
+		table:  "object_usage",
+		grow:   func(t *testing.T, f *fixture, _ did.DID) { f.change(t, "bucket-a", 1, 0) },
+	}, {
+		name:    "object counts whose report fails",
+		metric:  "ingot.usage.object_oldest_unreported_age",
+		table:   "object_usage",
+		grow:    func(t *testing.T, f *fixture, _ did.DID) { f.change(t, "bucket-a", 1, 0) },
+		fail:    true,
+		wantOld: true,
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			f := newFixture(t, Config{MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))})
+			space := f.bucket(t, "bucket-a")
+			tc.grow(t, f, space)
+			_, err := f.pool.Exec(context.Background(),
+				`UPDATE ingot.`+tc.table+` SET dirty_since = dirty_since - interval '1 hour' WHERE dirty_since IS NOT NULL`)
+			require.NoError(t, err, "backdate %s", tc.table)
+
+			f.reporter.onReport = func() { tc.grow(t, f, space) }
+			if tc.fail {
+				f.reporter.err = errors.New("auth service unreachable")
+			}
+			_, _ = f.svc.Report(context.Background())
+
+			age := metricValue(t, reader, tc.metric)
+			require.Equal(t, tc.wantOld, age >= int64(time.Hour.Seconds()), "%s is %ds", tc.metric, age)
+		})
+	}
+}
+
 func TestNewRequiresItsParts(t *testing.T) {
 	store := registry.NewPostgres(pgtest.New(t))
 	for name, cfg := range map[string]Config{

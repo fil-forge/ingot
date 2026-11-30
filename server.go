@@ -434,6 +434,11 @@ func (s *Server) startLocalBlobSweeper() {
 // loses at most this much of it.
 var usageFlushInterval = 5 * time.Second
 
+// usageFlushTimeout bounds one flush. It is kept apart from
+// usageFlushInterval so a test that flushes often still gives each flush
+// time to reach Postgres.
+const usageFlushTimeout = 5 * time.Second
+
 // startUsageSweeper spawns the two usage sweepers: one adds the egress the
 // responses have counted to Postgres every usageFlushInterval, and the other
 // reports the counts that have changed to the auth service every
@@ -457,7 +462,7 @@ func (s *Server) startUsageSweeper() {
 			case <-s.sweepCtx.Done():
 				return
 			case <-flush.C:
-				ctx, cancel := context.WithTimeout(s.sweepCtx, usageFlushInterval)
+				ctx, cancel := context.WithTimeout(s.sweepCtx, usageFlushTimeout)
 				err := s.usage.Flush(ctx)
 				cancel()
 				if err != nil && s.sweepCtx.Err() == nil {

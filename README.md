@@ -253,7 +253,9 @@ the auth service, which serves them to tenants as their egress (see
 | Metric | Meaning |
 | -- | -- |
 | `ingot.usage.egress_unreported_counts` | Egress counts (one per bucket and hour) that have changed since the auth service last acknowledged them |
-| `ingot.usage.egress_oldest_unreported_age` | Seconds the longest-waiting of them has been due; 0 when none is. Counts are reported every `usage_report_interval`, so an age several times that means reports are failing |
+| `ingot.usage.egress_oldest_unreported_age` | Seconds the longest-waiting of them has gone unreported; 0 when none has. A count that grows while a report is in flight waits from that report's acknowledgement, so under steady traffic the age stays below `usage_report_interval` plus one report. An age several times the interval means reports are failing |
+| `ingot.usage.object_unreported_counts` | Object counts (one per bucket and hour) that have changed since the auth service last acknowledged them |
+| `ingot.usage.object_oldest_unreported_age` | Seconds the longest-waiting of them has gone unreported, measured as for egress |
 | `ingot.usage.report_warnings` | Warnings the auth service answered reports with, by `name`. `UnknownBucket` (it has no record of the bucket) and `BucketRegionMismatch` (another gateway serves it) each mean a bucket's counts were not stored. Any at all is worth a look |
 
 Each commit also journals its catalog blocks in Postgres until their segment
