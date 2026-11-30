@@ -270,9 +270,20 @@ func (u *Forge) SubmitShard(ctx context.Context, plane blockstore.Plane, space d
 	// build them up front: the digest is returned even when the publication
 	// below fails partway (its blob/add may have registered before the
 	// failure), keeping the caller's record of space registrations complete.
+	//
+	// An index that can't be built (a segment of more blocks than the index
+	// format holds for one blob, which segments sealed before the log capped
+	// their block count can be) is skipped, as a failed publication is: the
+	// CAR still ships, and failing it would wedge the bucket's ship for good.
 	indexBytes, indexDigest, err := shardIndexBlob(shard)
 	if err != nil {
-		return BlobLocation{}, nil, fmt.Errorf("uploader: build %s shard index: %w", plane, err)
+		u.logger.Warn("uploader: index build failed; segment ships without one (local inclusions cover reads, network index will lack it)",
+			zap.Stringer("plane", plane),
+			zap.Stringer("space", space),
+			zap.Int("blocks", len(shard.Positions)),
+			zap.Error(err),
+		)
+		indexBytes, indexDigest = nil, nil
 	}
 
 	// 1. blob/add the shard CAR via sprue, streaming from disk.
@@ -301,6 +312,9 @@ func (u *Forge) SubmitShard(ctx context.Context, plane blockstore.Plane, space d
 	// ship here would wedge retention behind indexer availability instead —
 	// log loudly and move on. (TODO: queue failed publications for retry so
 	// the network index converges.)
+	if indexBytes == nil {
+		return carLoc, nil, nil
+	}
 	if err := u.publishShardIndex(ctx, space, indexBytes, indexDigest, store); err != nil {
 		u.logger.Warn("uploader: index publication failed; segment ships anyway (local inclusions cover reads, network index will lag)",
 			zap.Stringer("plane", plane),

@@ -111,6 +111,19 @@ func (pl *PlaneLog) Append(ctx context.Context, blocks []block.Block, opRoots ..
 	pl.appMu.Lock()
 	defer pl.appMu.Unlock()
 
+	// A batch that would take the open segment past SealBlocks goes to a
+	// fresh one, so every segment's index stays within what the index format
+	// holds. A batch over SealBlocks on its own still gets a segment, which
+	// ships without an index.
+	pl.catMu.RLock()
+	current := pl.open
+	pl.catMu.RUnlock()
+	if current != nil && current.Blocks() > 0 && current.Blocks()+len(blocks) > pl.pc.SealBlocks {
+		if err := pl.sealOpenLockedAppMu(ctx, true); err != nil {
+			return 0, fmt.Errorf("logstore: seal %s segment %d at %d blocks: %w", pl.plane, current.Seq(), current.Blocks(), err)
+		}
+	}
+
 	open, err := pl.ensureOpenLockedAppMu(ctx)
 	if err != nil {
 		return 0, err
@@ -118,7 +131,7 @@ func (pl *PlaneLog) Append(ctx context.Context, blocks []block.Block, opRoots ..
 	if err := open.append(blocks, opRoots); err != nil {
 		return 0, err
 	}
-	if open.Size() >= pl.pc.SealBytes {
+	if open.Size() >= pl.pc.SealBytes || open.Blocks() >= pl.pc.SealBlocks {
 		pl.requestSeal()
 	}
 	return open.Seq(), nil
@@ -244,13 +257,18 @@ func (pl *PlaneLog) ensureOpenLockedAppMu(ctx context.Context) (*Segment, error)
 }
 
 // sealOpenIfDue seals the current open segment if one exists and is due
-// (over SealAge or SealBytes), or force is set, then reports it to ship. A
-// segment that froze but whose seal didn't record is logged and reported too,
-// and returns nil: it has moved on, and its ship or the next start records it.
+// (over SealAge, SealBytes or SealBlocks), or force is set, then reports it
+// to ship. A segment that froze but whose seal didn't record is logged and
+// reported too, and returns nil: it has moved on, and its ship or the next
+// start records it.
 func (pl *PlaneLog) sealOpenIfDue(ctx context.Context, force bool) error {
 	pl.appMu.Lock()
 	defer pl.appMu.Unlock()
+	return pl.sealOpenLockedAppMu(ctx, force)
+}
 
+// sealOpenLockedAppMu is sealOpenIfDue for a caller holding appMu.
+func (pl *PlaneLog) sealOpenLockedAppMu(ctx context.Context, force bool) error {
 	pl.catMu.RLock()
 	open := pl.open
 	openedAt := pl.openedAt
@@ -259,7 +277,7 @@ func (pl *PlaneLog) sealOpenIfDue(ctx context.Context, force bool) error {
 		return nil
 	}
 	if !force {
-		if open.Size() < pl.pc.SealBytes && time.Since(openedAt) < pl.pc.SealAge {
+		if open.Size() < pl.pc.SealBytes && open.Blocks() < pl.pc.SealBlocks && time.Since(openedAt) < pl.pc.SealAge {
 			return nil
 		}
 	}

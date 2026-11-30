@@ -305,6 +305,37 @@ func TestRebuild_SegmentsStayUnderSealBytes(t *testing.T) {
 	}
 }
 
+// TestRebuild_SegmentsStayUnderSealBlocks: a rebuilt segment takes no more
+// than SealBlocks blocks, across a lost segment's blocks and from one lost
+// segment to the next.
+func TestRebuild_SegmentsStayUnderSealBlocks(t *testing.T) {
+	ctx := context.Background()
+	mem := newPGMeta(t)
+	require.NoError(t, mem.Create(ctx, "bk", testutil.RandomDID(t), registry.CreateState{Tenant: testutil.RandomDID(t)}), "Create")
+	journalSegment(t, mem, "bk", 7)
+	journalSegment(t, mem, "bk", 5)
+
+	m, err := logstore.OpenManager(ctx, logstore.ManagerConfig{
+		Dir:      t.TempDir(),
+		Meta:     mem,
+		Catalog:  logstore.PlaneConfig{SealBlocks: 5, SealBytes: 1 << 30, SealAge: time.Hour, Ship: true, Retain: 100},
+		FlushFor: (&shipRecorder{}).forBucket,
+		Logger:   zaptest.NewLogger(t),
+	})
+	require.NoError(t, err, "OpenManager")
+	t.Cleanup(func() { _ = m.Close(context.Background()) })
+
+	seqs, err := mem.JournalSegments(ctx, "bk")
+	require.NoError(t, err, "JournalSegments")
+	var counts []int
+	for _, seq := range seqs {
+		blocks, err := mem.ReadJournal(ctx, seq, cid.Undef, 100)
+		require.NoError(t, err, "ReadJournal %d", seq)
+		counts = append(counts, len(blocks))
+	}
+	require.Equal(t, []int{5, 5, 2}, counts, "blocks journaled under each rebuilt segment")
+}
+
 // TestRebuild_JournalOnlyBucket: a bucket whose lost segment's row is already
 // gone (an older recovery deleted it) is found from the journal alone.
 func TestRebuild_JournalOnlyBucket(t *testing.T) {

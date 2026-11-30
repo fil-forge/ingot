@@ -350,3 +350,30 @@ func TestSubmitShardShipsUnderCommitCapture(t *testing.T) {
 	_, _, err = fg.SubmitShard(ctx, blockstore.PlaneCatalog, chainless, shard)
 	require.ErrorIs(t, err, ErrNoShipAuthority)
 }
+
+// TestSubmitShardShipsSegmentTooLargeToIndex checks a shard of more blocks
+// than one sharded-dag-index shard holds (8192) still ships: the index build
+// fails, and SubmitShard goes on to the CAR (missing here) rather than
+// failing the ship.
+func TestSubmitShardShipsSegmentTooLargeToIndex(t *testing.T) {
+	fg := newTestForge(t)
+	carDigest, err := multihash.Sum([]byte("car"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	positions := make(map[cid.Cid]blockstore.BlockLoc, 8193)
+	for i := range 8193 {
+		blockDigest, err := multihash.Sum([]byte{byte(i), byte(i >> 8)}, multihash.SHA2_256, -1)
+		require.NoError(t, err)
+		positions[cid.NewCidV1(cid.DagCBOR, blockDigest)] = blockstore.BlockLoc{Offset: uint64(i), Length: 1}
+	}
+	shard := CARShard{
+		Path:      filepath.Join(t.TempDir(), "missing.car"),
+		Size:      8193,
+		SHA256:    carDigest,
+		Positions: positions,
+	}
+
+	space := mustSpace(t)
+	fg.CaptureShipAuthority(borrowable(shippingStore(t)), space)
+	_, _, err = fg.SubmitShard(context.Background(), blockstore.PlaneCatalog, space, shard)
+	require.ErrorContains(t, err, "missing.car")
+}

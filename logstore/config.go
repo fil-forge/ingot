@@ -40,6 +40,11 @@ type PlaneConfig struct {
 	// plane's segment seals and is queued for flush. 0 → 64 MiB.
 	SealBytes int64
 
+	// SealBlocks is the most blocks this plane's segment may hold: an
+	// append that would take the open segment past it seals the segment
+	// first. 0, or anything over MaxSegmentBlocks → MaxSegmentBlocks.
+	SealBlocks int
+
 	// SealAge is the maximum time this plane's segment may stay open
 	// before it seals even under SealBytes. 0 → 5s.
 	SealAge time.Duration
@@ -66,6 +71,12 @@ type PlaneConfig struct {
 	// 0 → 6. Ignored when Ship is false.
 	Retain int
 }
+
+// MaxSegmentBlocks is the most blocks a segment holds. A ship publishes the
+// segment's sharded-dag-index, which lists the CAR's blocks in one shard, and
+// the index format refuses a shard of more than 8192 (the cbor-gen limit its
+// encoders and decoders share).
+const MaxSegmentBlocks = 8192
 
 // FlushFunc is the contract for shipping one sealed segment's CAR to
 // Forge. The segment is single-plane, so no plane argument is needed. On
@@ -100,6 +111,9 @@ func (c *Config) defaults() {
 func (pc PlaneConfig) withDefaults() PlaneConfig {
 	if pc.SealBytes <= 0 {
 		pc.SealBytes = 64 << 20
+	}
+	if pc.SealBlocks <= 0 || pc.SealBlocks > MaxSegmentBlocks {
+		pc.SealBlocks = MaxSegmentBlocks
 	}
 	if pc.SealAge <= 0 {
 		pc.SealAge = 5 * time.Second

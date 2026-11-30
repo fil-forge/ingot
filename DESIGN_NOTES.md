@@ -165,7 +165,10 @@ at PUT time or a sealed catalog CAR from a `queue-bucket.ship`:
 4. Poll the `/blob/accept` receipt for the `/assert/location` commitment.
 5. For catalog CARs only: build a 1-shard sharded-dag-index, `/blob/add` it,
    then `/index/add` it (best-effort; sprue republishes to the
-   indexing-service). The shard's location and every inner block's byte
+   indexing-service). The index format holds at most 8192 blocks per blob,
+   so the log seals a segment before it passes that
+   (`logstore.MaxSegmentBlocks`); a segment over it, sealed before the cap,
+   ships without an index. The shard's location and every inner block's byte
    range are recorded locally (`blob_locations` and `shard_inclusions`)
    before the segment is marked shipped.
 

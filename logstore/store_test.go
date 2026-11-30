@@ -974,3 +974,63 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestSealBlocksCapsTheSegment checks a segment never holds more than
+// SealBlocks blocks: a batch that would take it past the cap seals it first
+// and goes to a fresh segment, and a batch over the cap on its own gets a
+// segment to itself.
+func TestSealBlocksCapsTheSegment(t *testing.T) {
+	cases := []struct {
+		name    string
+		batches []int
+		want    []int
+	}{
+		{name: "batches that fit share a segment", batches: []int{1, 2}, want: []int{3}},
+		{name: "a batch past the cap goes to a fresh segment", batches: []int{2, 2, 2}, want: []int{2, 2, 2}},
+		{name: "a batch over the cap gets a segment of its own", batches: []int{1, 4, 1}, want: []int{1, 4, 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(context.Background(), Config{
+				Dir:     t.TempDir(),
+				Meta:    newFakeMeta(),
+				Catalog: PlaneConfig{SealBlocks: 3, SealBytes: 1 << 30, SealAge: time.Hour},
+				Logger:  zaptest.NewLogger(t),
+			})
+			require.NoError(t, err, "Open")
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+			for i, n := range tc.batches {
+				blocks := make([]block.Block, n)
+				for j := range blocks {
+					blocks[j] = makeBlock(t, []byte(fmt.Sprintf("cap-%d-%d", i, j)))
+				}
+				_, err := s.AppendBatch(context.Background(), blocks,
+					blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, fmt.Sprintf("cap-%d", i))})
+				require.NoError(t, err, "append %d", i)
+			}
+
+			s.catalog.catMu.RLock()
+			var got []int
+			for i := len(s.catalog.sealed) - 1; i >= 0; i-- { // sealed is newest first
+				got = append(got, s.catalog.sealed[i].Blocks())
+			}
+			if s.catalog.open != nil {
+				got = append(got, s.catalog.open.Blocks())
+			}
+			s.catalog.catMu.RUnlock()
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestSealBlocksDefault checks SealBlocks defaults to MaxSegmentBlocks and
+// never goes past it.
+func TestSealBlocksDefault(t *testing.T) {
+	cases := map[int]int{0: MaxSegmentBlocks, -1: MaxSegmentBlocks, MaxSegmentBlocks + 1: MaxSegmentBlocks, 5: 5}
+	for in, want := range cases {
+		t.Run(fmt.Sprintf("SealBlocks %d", in), func(t *testing.T) {
+			require.Equal(t, want, PlaneConfig{SealBlocks: in}.withDefaults().SealBlocks)
+		})
+	}
+}

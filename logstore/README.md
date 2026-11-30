@@ -71,7 +71,7 @@ sequenceDiagram
     S-->>C: the segment's seq (licenses the commit's root advance)
     C->>DB: with the task's commit: journal the batch's blocks under the segment<br/>(none once it has shipped), guarded root advance: one tx
 
-    Note over S,FS: seal when size >= SealBytes or age >= SealAge<br/>(also at Close, and recovery force-seals)
+    Note over S,FS: seal when size >= SealBytes, blocks >= SealBlocks or age >= SealAge,<br/>and before an append that would carry it past SealBlocks<br/>(also at Close, and recovery force-seals)
     S->>FS: freeze: fsync, hash CAR, open it read-only, close the write fd
     S->>FS: record: write .idx (tmp + fsync, rename, fsync dir)
     S->>DB: record: MarkSegmentSealed(size, sha256, op-roots) in one tx
@@ -236,7 +236,7 @@ Before the fileless rows go, recovery rebuilds any segment the journal still
 files blocks under but whose CAR is gone (`rebuildFromJournal`): a lost or
 replaced data volume, or a deleted file. The blocks are appended to new
 segments, read from the journal a page at a time; a segment takes blocks until
-the next would carry it past `SealBytes`. Each run of blocks' journal rows
+the next would carry it past `SealBytes` or `SealBlocks`. Each run of blocks' journal rows
 move onto its new segment (`Meta.MoveJournal`, keeping their `created_at`)
 once the run is fsynced there, so a crash partway leaves the rest for the
 next start. The new segments are sealed and reported to ship like any other; they
@@ -266,6 +266,7 @@ func (m *Manager) OnSealed(fn func(bucket string))
 
 type PlaneConfig struct {
     SealBytes int64         // open-segment CAR size threshold (0 -> 64 MiB)
+    SealBlocks int          // most blocks a segment holds (0 or over 8192 -> MaxSegmentBlocks, 8192)
     SealAge   time.Duration // max open age before sealing (0 -> 5s); ticker paces at SealAge/4
     Ship      bool          // false -> never ship, retained forever
     Flush     FlushFunc     // ships one sealed CAR; set by the Manager from FlushFor
