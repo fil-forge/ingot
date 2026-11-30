@@ -91,6 +91,7 @@ func TestApp_StopSavesRevocationCursor(t *testing.T) {
 	rec := api.FirehoseRevocation{
 		Revoke:     cid.NewCidV1(cid.DagCBOR, mh),
 		Cause:      cid.NewCidV1(cid.DagCBOR, mh),
+		Issuer:     "did:key:z6MkrZ1r5XBFZjBU34qyD8fueMbMRkKw17BZaq2ivKFjnz2z",
 		RecordedAt: jsg.DagJsonTime(time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)),
 	}
 	var payload bytes.Buffer

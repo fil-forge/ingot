@@ -33,12 +33,16 @@ func testCid(t *testing.T, s string) cid.Cid {
 	return cid.NewCidV1(cid.DagCBOR, mh)
 }
 
+// testRevoker is the issuer every record names unless a test says otherwise.
+const testRevoker = "did:key:z6MkrZ1r5XBFZjBU34qyD8fueMbMRkKw17BZaq2ivKFjnz2z"
+
 func record(t *testing.T, name string, at time.Time) swarfclient.Event {
 	t.Helper()
 	return swarfclient.Event{
 		Revocation: api.FirehoseRevocation{
 			Revoke:     testCid(t, name),
 			Cause:      testCid(t, "cause-"+name),
+			Issuer:     testRevoker,
 			RecordedAt: jsg.DagJsonTime(at),
 		},
 		Cursor: swarfclient.Cursor("cursor-" + name),
@@ -124,10 +128,11 @@ func (f *fakeSource) calls() []swarfclient.Cursor {
 // fakeInvalidator records every Revoke and ClearAll call, running onClear,
 // when set, on each ClearAll.
 type fakeInvalidator struct {
-	mu      sync.Mutex
-	revoked []cid.Cid
-	cleared int
-	onClear func()
+	mu       sync.Mutex
+	revoked  []cid.Cid
+	revokers []did.DID
+	cleared  int
+	onClear  func()
 }
 
 func (f *fakeInvalidator) ClearAll() int {
@@ -146,11 +151,18 @@ func (f *fakeInvalidator) clears() int {
 	return f.cleared
 }
 
-func (f *fakeInvalidator) Revoke(revoked cid.Cid) []did.DID {
+func (f *fakeInvalidator) Revoke(revoked cid.Cid, revoker did.DID) []did.DID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.revoked = append(f.revoked, revoked)
+	f.revokers = append(f.revokers, revoker)
 	return nil
+}
+
+func (f *fakeInvalidator) revokerCalls() []did.DID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]did.DID(nil), f.revokers...)
 }
 
 func (f *fakeInvalidator) calls() []cid.Cid {
@@ -392,11 +404,36 @@ func TestConsumerInvalidatesAndPersistsCursor(t *testing.T) {
 
 	waitFor(t, func() bool { return len(inv.calls()) == 2 })
 	require.Equal(t, []cid.Cid{rec1.Revocation.Revoke, rec2.Revocation.Revoke}, inv.calls())
+	revoker := did.MustParse(testRevoker)
+	require.Equal(t, []did.DID{revoker, revoker}, inv.revokerCalls(), "each revocation is applied as its issuer's")
 
 	waitFor(t, func() bool {
 		cur, err := store.GetRevocationCursor(ctx)
 		return err == nil && cur.Token == string(rec2.Cursor)
 	})
+}
+
+// A record without a valid issuer can't be matched to the chains it applies
+// to, so the consumer treats it as a missed revocation: it clears every key's
+// caches, and moves past it.
+func TestConsumerClearsAllForARecordWithoutAnIssuer(t *testing.T) {
+	at := time.Date(2026, 8, 6, 12, 0, 1, 0, time.UTC)
+	bad := record(t, "dlg-1", at)
+	bad.Revocation.Issuer = ""
+	good := record(t, "dlg-2", at.Add(time.Second))
+
+	store := &recordingCursorStore{}
+	inv := &fakeInvalidator{}
+	src := &fakeSource{scripts: []streamScript{{records: []swarfclient.Event{bad, good}}}}
+	c := revocation.NewConsumer(src, store, inv,
+		revocation.WithBackoff(time.Millisecond, time.Millisecond),
+		revocation.WithSaveInterval(time.Millisecond))
+	stop := run(c)
+	defer stop()
+
+	waitFor(t, func() bool { return len(inv.calls()) == 1 })
+	require.Equal(t, []cid.Cid{good.Revocation.Revoke}, inv.calls(), "only the record with an issuer is applied")
+	require.Equal(t, 1, inv.clears())
 }
 
 // recordingCursorStore records every cursor it is asked to save. Like the
@@ -676,9 +713,9 @@ type cancelingInvalidator struct {
 	cancel context.CancelFunc
 }
 
-func (c *cancelingInvalidator) Revoke(revoked cid.Cid) []did.DID {
+func (c *cancelingInvalidator) Revoke(revoked cid.Cid, revoker did.DID) []did.DID {
 	c.cancel()
-	return c.fakeInvalidator.Revoke(revoked)
+	return c.fakeInvalidator.Revoke(revoked, revoker)
 }
 
 func TestConsumerAppliesNoRecordAfterItIsStopped(t *testing.T) {

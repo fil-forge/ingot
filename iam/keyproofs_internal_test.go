@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/ucan/delegation"
 	"github.com/stretchr/testify/require"
 )
@@ -21,7 +22,7 @@ func TestRevocationTTL(t *testing.T) {
 		return time.Until(time.Unix(0, item.Expiration))
 	}
 
-	kp.InvalidateHolders(dlg.Link())
+	kp.InvalidateHolders(dlg.Link(), dlg.Issuer())
 	require.InDelta(t, revokedTTL, expiresIn(), float64(time.Minute), "recorded for revokedTTL, not until midnight")
 
 	// A refusal while the entry is young leaves it alone: a read is not a write.
@@ -31,7 +32,7 @@ func TestRevocationTTL(t *testing.T) {
 
 	// Hilt serving the revoked CID again once the entry has used up half its
 	// life renews it.
-	kp.revoked.Set(id, struct{}{}, time.Minute)
+	kp.revoked.Set(id, []did.DID{dlg.Issuer()}, time.Minute)
 	require.False(t, kp.For(dlg.Audience()).Add(dlg))
 	require.InDelta(t, revokedTTL, expiresIn(), float64(time.Minute), "a refusal renews an ageing revocation")
 }

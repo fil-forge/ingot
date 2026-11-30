@@ -3,6 +3,7 @@ package iam
 import (
 	"cmp"
 	"context"
+	"errors"
 	"iter"
 	"slices"
 	"sync"
@@ -51,9 +52,11 @@ type DelegationCache struct {
 
 	perms *gocache.Cache // bucket DID string → map[string]struct{} of S3 actions
 
-	// revoked is the revoked-CID set [KeyProofs] shares across every key's
-	// store; Add refuses a batch naming any of it, and no chain uses a cached
-	// delegation that is in it. Nil for a request-scoped store, which keeps a
+	// revoked is the record of revocations [KeyProofs] shares across every
+	// key's store: each revoked delegation's CID, with the DIDs that issued
+	// its revocations. Add refuses a batch naming a delegation revoked by an
+	// issuer in the store, and no chain uses a delegation revoked by one of
+	// the chain's own issuers. Nil for a request-scoped store, which keeps a
 	// response's delegations for its onward retrieval.
 	revoked *gocache.Cache
 }
@@ -75,9 +78,10 @@ var _ ucanlib.ProofStore = (*DelegationCache)(nil)
 // the janitor just bounds memory.
 const cacheJanitorInterval = 10 * time.Minute
 
-// NewDelegationCache returns an empty cache. With revocations, the set of
-// revoked delegation CIDs [KeyProofs] keeps, Add refuses any batch naming one
-// of them; nil builds a request-scoped store that adds everything.
+// NewDelegationCache returns an empty cache. With revocations, the record of
+// revocations [KeyProofs] keeps, Add refuses a batch naming a delegation
+// revoked by an issuer in the store; nil builds a request-scoped store that
+// adds everything.
 func NewDelegationCache(revocations *gocache.Cache) *DelegationCache {
 	d := &DelegationCache{
 		data:    gocache.New(gocache.NoExpiration, cacheJanitorInterval),
@@ -92,31 +96,42 @@ func NewDelegationCache(revocations *gocache.Cache) *DelegationCache {
 // Add caches one Hilt response's proofs, each for its own lifetime: TTL =
 // expiration - now, no expiration → cached until restart, already expired →
 // skipped. In a key's store (see [KeyProofs.For]) the batch goes in all or
-// nothing: if any proof has been named by a revocation, Add caches none of
-// them, renews that revocation when it has used up half its life, and
-// reports false.
+// nothing: if any proof was revoked by a DID that issued a delegation in the
+// batch or the store, Add caches none of them, renews that revocation when it
+// has used up half its life, and reports false. A revocation from anyone else
+// applies to no chain the store could build, so the batch goes in.
 //
 // The check and the inserts hold d.mu, and [DelegationCache.Contains] takes
 // it too, which orders Add against [KeyProofs.InvalidateHolders]: that
-// records the CID before it scans, so a revocation lands either before (the
-// check sees it) or after (the scan finds the CID and drops the store), never
-// between — where it would find the store without the CID, clear nothing, and
-// leave the revoked delegation cached until the horizon.
+// records the revocation before it scans, so a revocation lands either
+// before (the check sees it) or after (the scan finds the CID and drops the
+// store), never between — where it would find the store without the CID,
+// clear nothing, and leave the revoked delegation cached until the horizon.
+// Both test the same thing: whether the store, with the batch in it, holds a
+// delegation the revoker issued.
 func (d *DelegationCache) Add(proofs ...ucan.Delegation) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.revoked != nil {
 		for _, p := range proofs {
 			link := p.Link().String()
-			if _, exp, ok := d.revoked.GetWithExpiration(link); ok {
-				// Hilt still serves it: keep remembering, renewing the entry only
-				// once it has used up half its life, so a refusal is not always
-				// a write.
-				if time.Until(exp) < revokedTTL/2 {
-					d.revoked.Set(link, struct{}{}, revokedTTL)
-				}
-				return false
+			v, exp, ok := d.revoked.GetWithExpiration(link)
+			if !ok {
+				continue
 			}
+			revokers, _ := v.([]did.DID)
+			if !slices.ContainsFunc(revokers, func(r did.DID) bool {
+				return issuedBy(proofs, r) || d.holdsIssuedByLocked(r)
+			}) {
+				continue
+			}
+			// Hilt still serves it: keep remembering, renewing the entry only
+			// once it has used up half its life, so a refusal is not always
+			// a write.
+			if time.Until(exp) < revokedTTL/2 {
+				d.revoked.Set(link, revokers, revokedTTL)
+			}
+			return false
 		}
 	}
 	now := ucan.Now()
@@ -184,14 +199,109 @@ func (d *DelegationCache) Contains(link cid.Cid) bool {
 	return ok
 }
 
-// ProofChain assembles the root-first delegation chain granting cmd over sub
-// to aud, from the cached delegations. See [ucanlib.ProofChain].
-func (d *DelegationCache) ProofChain(ctx context.Context, aud did.DID, cmd ucan.Command, sub did.DID) ([]ucan.Delegation, []cid.Cid, error) {
-	return ucanlib.ProofChain(ctx, d.matchDelegations, aud, cmd, sub)
+// HoldsIssuedBy reports whether the cache holds a delegation issued by iss.
+// Revocation processing uses it to find the stores a revocation can apply to:
+// one whose chains all lack a delegation from the revoker has none.
+func (d *DelegationCache) HoldsIssuedBy(iss did.DID) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.holdsIssuedByLocked(iss)
 }
 
-func (d *DelegationCache) matchDelegations(ctx context.Context, aud did.DID, cmd ucan.Command, sub did.DID) iter.Seq2[ucan.Delegation, error] {
-	return ucanlib.NewDelegationMatcher(d.listDelegations)(ctx, aud, cmd, sub)
+// holdsIssuedByLocked is HoldsIssuedBy for a caller holding d.mu. It counts a
+// delegation that has expired but not yet been swept, which only makes a
+// revocation's reach wider.
+func (d *DelegationCache) holdsIssuedByLocked(iss did.DID) bool {
+	for _, byLink := range d.index {
+		for _, dlg := range byLink {
+			if dlg.Issuer() == iss {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// issuedBy reports whether any of dlgs was issued by iss.
+func issuedBy(dlgs []ucan.Delegation, iss did.DID) bool {
+	return slices.ContainsFunc(dlgs, func(dlg ucan.Delegation) bool { return dlg.Issuer() == iss })
+}
+
+// ProofChain assembles the root-first delegation chain granting cmd over sub
+// to aud, from the cached delegations, as [ucanlib.ProofChain] does, except
+// that it never returns a chain holding a delegation revoked by one of the
+// chain's own issuers (see [DelegationCache.proofChain]).
+func (d *DelegationCache) ProofChain(ctx context.Context, aud did.DID, cmd ucan.Command, sub did.DID) ([]ucan.Delegation, []cid.Cid, error) {
+	return d.proofChain(ctx, d.listDelegations, aud, cmd, sub)
+}
+
+// proofChain searches the delegations list yields for a root-first chain
+// granting cmd over sub to aud. It visits candidates in the order
+// [ucanlib.ProofChain] does and returns the first complete chain that no
+// revocation applies to: a revocation applies when its issuer issued a
+// delegation in the chain, as the UCAN revocation specification has a
+// verifier check. Whether one applies depends on the whole chain, so the
+// search finishes a chain before testing it and backtracks past one that
+// fails. With no revocations recorded the first chain found is returned, as
+// ucanlib.ProofChain returns it. No chain is an empty result, not an error.
+func (d *DelegationCache) proofChain(ctx context.Context, list ucanlib.DelegationListerFunc, aud did.DID, cmd ucan.Command, sub did.DID) ([]ucan.Delegation, []cid.Cid, error) {
+	if !sub.Defined() {
+		return nil, nil, errors.New("missing proof chain subject")
+	}
+	match := ucanlib.NewDelegationMatcher(list)
+	var found []ucan.Delegation
+	// walk extends path, which runs from the audience toward the subject, by
+	// a delegation to aud, and reports whether it completed a usable chain.
+	var walk func(aud did.DID, cmd ucan.Command, path []ucan.Delegation) (bool, error)
+	walk = func(aud did.DID, cmd ucan.Command, path []ucan.Delegation) (bool, error) {
+		for dlg, err := range match(ctx, aud, cmd, sub) {
+			if err != nil {
+				return false, err
+			}
+			// A delegation already on the path would loop.
+			if slices.ContainsFunc(path, func(p ucan.Delegation) bool { return p.Link() == dlg.Link() }) {
+				continue
+			}
+			next := append(slices.Clip(path), dlg)
+			if dlg.Subject() == dlg.Issuer() {
+				if d.usable(next) {
+					found = next
+					return true, nil
+				}
+				continue
+			}
+			ok, err := walk(dlg.Issuer(), dlg.Command(), next)
+			if err != nil || ok {
+				return ok, err
+			}
+		}
+		return false, nil
+	}
+	if _, err := walk(aud, cmd, nil); err != nil {
+		return nil, nil, err
+	}
+	slices.Reverse(found)
+	links := make([]cid.Cid, len(found))
+	for i, dlg := range found {
+		links[i] = dlg.Link()
+	}
+	return found, links, nil
+}
+
+// usable reports whether no recorded revocation applies to chain: none of its
+// delegations was revoked by a DID that issued one of them.
+func (d *DelegationCache) usable(chain []ucan.Delegation) bool {
+	if d.revoked == nil {
+		return true
+	}
+	for _, dlg := range chain {
+		for _, revoker := range revokersOf(d.revoked, dlg.Link().String()) {
+			if issuedBy(chain, revoker) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ProofChainVia is ProofChain restricted to chains whose delegation to aud was
@@ -216,7 +326,7 @@ func (d *DelegationCache) ProofChainVia(ctx context.Context, aud did.DID, cmd uc
 			}
 		}
 	}
-	return ucanlib.ProofChain(ctx, ucanlib.NewDelegationMatcher(list), aud, cmd, sub)
+	return d.proofChain(ctx, list, aud, cmd, sub)
 }
 
 // listDelegations yields cached, unexpired delegations exactly matching
@@ -251,11 +361,6 @@ func (d *DelegationCache) listDelegations(_ context.Context, aud did.DID, cmd uc
 		for _, m := range matches {
 			if _, live := d.data.Get(m.link); !live {
 				continue // expired, janitor hasn't swept yet
-			}
-			if d.revoked != nil {
-				if _, gone := d.revoked.Get(m.link); gone {
-					continue // revoked since it was cached
-				}
 			}
 			if !yield(m.dlg, nil) {
 				return
