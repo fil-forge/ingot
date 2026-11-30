@@ -407,7 +407,9 @@ read) and
 `LocalBlobOrphanAge` (24h, ≥ 1h) for the local blob sweeper
 (`s3frontend.SweepLocalBlobs`), `CacheWrites` (unset → true; false drops
 each body's local copy once accepted),
-`CORSAllowedOrigins`, `LogLevel` (default `info`), `PostgresDSN`,
+`CORSAllowedOrigins`, `LogLevel` (default `info`), `PprofAddr` (`serve`
+only: a loopback host:port for the `/debug/pprof/` listener, empty → off),
+`PostgresDSN`,
 `Identity` (`key_file`: the agent's PEM key; `service_id`: optional did:web
 the key is wrapped with), `RegionKey` (`provider`: `openbao` with
 `openbao.{address,token,mount,key}`, mount default `transit`, or

@@ -109,6 +109,8 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *zap.Logger) (*fx.
 		}),
 		fx.Supply(id),
 		ingot.Module(mcfg),
+		// Go runtime profiles on a separate listener, when pprof_addr is set.
+		pprofModule(cfg.PprofAddr),
 	)
 	if err := app.Err(); err != nil {
 		return nil, err
