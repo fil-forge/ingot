@@ -27,8 +27,9 @@ import (
 
 // shipRetry retries a ship with no attempt limit: dropping one that failed
 // for any reason but its authority would leave an idle bucket's catalog only
-// on local disk.
-var shipRetry = taskrunner.RetryPolicy{First: time.Second, Max: 5 * time.Minute, Multiplier: 2}
+// on local disk. The jitter spreads out ships that failed together, as when
+// the storage provider restarts, so their uploads do not all return at once.
+var shipRetry = taskrunner.RetryPolicy{First: time.Second, Max: 5 * time.Minute, Multiplier: 2, Jitter: 0.5}
 
 // BucketShipper is the slice of the catalog log a ship needs.
 type BucketShipper interface {
