@@ -243,6 +243,10 @@ func TestRequestMetrics_CatalogNetworkReads(t *testing.T) {
 	sendThroughFiber(t, m, nil, metrics.ActionCopyObject, 0, 1)
 	sendThroughFiber(t, m, nil, metrics.ActionDeleteObject, http.StatusNoContent, 0)
 	sendThroughFiber(t, m, nil, metrics.ActionDeleteObjects, 0, 2)
+	sendThroughFiber(t, m, nil, metrics.ActionPutObjectTagging, 0, 3)
+	sendThroughFiber(t, m, nil, metrics.ActionDeleteObjectTagging, http.StatusNoContent, 1)
+	sendThroughFiber(t, m, nil, metrics.ActionPutObjectRetention, 0, 2)
+	sendThroughFiber(t, m, nil, metrics.ActionPutObjectLegalHold, 0, 0)
 	sendThroughFiber(t, m, s3err.GetAPIError(s3err.ErrPreconditionFailed), metrics.ActionPutObject, 0, 7)
 	sendThroughFiber(t, m, nil, metrics.ActionGetObject, 0, 6)
 	sendThroughFiber(t, m, nil, metrics.ActionUploadPart, 0, 6)
@@ -254,5 +258,9 @@ func TestRequestMetrics_CatalogNetworkReads(t *testing.T) {
 		"CopyObject":              {bounds: bounds, count: 1, sum: 1},
 		"DeleteObject":            {bounds: bounds, count: 1, sum: 0},
 		"DeleteObjects":           {bounds: bounds, count: 1, sum: 2},
+		"PutObjectTagging":        {bounds: bounds, count: 1, sum: 3},
+		"DeleteObjectTagging":     {bounds: bounds, count: 1, sum: 1},
+		"PutObjectRetention":      {bounds: bounds, count: 1, sum: 2},
+		"PutObjectLegalHold":      {bounds: bounds, count: 1, sum: 0},
 	}, networkReadHistograms(t, reader))
 }

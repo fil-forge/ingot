@@ -50,13 +50,19 @@ type sentKey struct{}
 var _ metrics.Manager = requestMetrics{}
 
 // catalogWrites are the actions whose writes change a bucket's catalog, the
-// ones ingot.s3.catalog_network_reads records.
+// ones ingot.s3.catalog_network_reads records: the object writes, and the
+// per-version tag and lock writes, which splice the MST from root to leaf
+// the same way.
 var catalogWrites = map[string]bool{
 	metrics.ActionPutObject:               true,
 	metrics.ActionCompleteMultipartUpload: true,
 	metrics.ActionCopyObject:              true,
 	metrics.ActionDeleteObject:            true,
 	metrics.ActionDeleteObjects:           true,
+	metrics.ActionPutObjectTagging:        true,
+	metrics.ActionDeleteObjectTagging:     true,
+	metrics.ActionPutObjectRetention:      true,
+	metrics.ActionPutObjectLegalHold:      true,
 }
 
 // networkReadBounds are the catalog network read histogram's bucket bounds.
