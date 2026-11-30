@@ -11,6 +11,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
+
+	"github.com/fil-forge/ingot/internal/tracing"
 )
 
 // requestMeterName is the instrumentation scope of the request counter.
@@ -26,7 +28,10 @@ const unknownAction = "unknown"
 // requests it rejects before routing. It counts them as ingot.s3.requests by
 // action (PutObject, UploadPart, ...) and status class (2xx, 3xx, 4xx, 5xx),
 // which Caddy's metrics cannot tell apart: several operations share an HTTP
-// method.
+// method. For a successful write that changes a bucket's catalog it also
+// records how many catalog blocks (MST nodes and manifests) the request
+// fetched from Forge, the round trips the write waited on: a block served
+// from memory or local disk costs none.
 //
 // versitygw does not call Send for a request whose handler panics, which its
 // recover middleware answers 500; countUnsent, one of Ingot's middlewares,
@@ -34,7 +39,8 @@ const unknownAction = "unknown"
 // before any middleware runs: headers over its 8 KB limit (431), a request it
 // cannot parse (400), and a declared body over the object size limit (413).
 type requestMetrics struct {
-	requests metric.Int64Counter
+	requests     metric.Int64Counter
+	networkReads metric.Int64Histogram
 }
 
 // sentKey is the request user value Send sets, so countUnsent can tell a
@@ -43,26 +49,57 @@ type sentKey struct{}
 
 var _ metrics.Manager = requestMetrics{}
 
-// newRequestMetrics creates the request counter from mp. A failure to create
-// it is logged and leaves it a no-op: metrics never stop the server.
+// catalogWrites are the actions whose writes change a bucket's catalog, the
+// ones ingot.s3.catalog_network_reads records.
+var catalogWrites = map[string]bool{
+	metrics.ActionPutObject:               true,
+	metrics.ActionCompleteMultipartUpload: true,
+	metrics.ActionCopyObject:              true,
+	metrics.ActionDeleteObject:            true,
+	metrics.ActionDeleteObjects:           true,
+}
+
+// networkReadBounds are the catalog network read histogram's bucket bounds.
+// A write walks one path from the MST's root to a leaf, so a cold one reads
+// about as many blocks as the tree is deep.
+var networkReadBounds = []float64{0, 1, 2, 3, 4, 6, 8, 12, 16, 32}
+
+// newRequestMetrics creates the request instruments from mp. A failure to
+// create one is logged and leaves it a no-op: metrics never stop the server.
 func newRequestMetrics(mp metric.MeterProvider, logger *zap.Logger) requestMetrics {
-	m := requestMetrics{requests: noop.Int64Counter{}}
-	c, err := mp.Meter(requestMeterName).Int64Counter("ingot.s3.requests", metric.WithUnit("{request}"),
-		metric.WithDescription("S3 requests, by S3 action and response status class"))
-	if err != nil {
+	meter := mp.Meter(requestMeterName)
+	m := requestMetrics{requests: noop.Int64Counter{}, networkReads: noop.Int64Histogram{}}
+	if c, err := meter.Int64Counter("ingot.s3.requests", metric.WithUnit("{request}"),
+		metric.WithDescription("S3 requests, by S3 action and response status class")); err == nil {
+		m.requests = c
+	} else {
 		logger.Warn("request metric not created", zap.String("metric", "ingot.s3.requests"), zap.Error(err))
-		return m
 	}
-	m.requests = c
+	if h, err := meter.Int64Histogram("ingot.s3.catalog_network_reads", metric.WithUnit("{read}"),
+		metric.WithDescription("Catalog blocks fetched from Forge by each successful write that changes a bucket's catalog, by S3 action"),
+		metric.WithExplicitBucketBoundaries(networkReadBounds...)); err == nil {
+		m.networkReads = h
+	} else {
+		logger.Warn("request metric not created", zap.String("metric", "ingot.s3.catalog_network_reads"), zap.Error(err))
+	}
 	return m
 }
 
-// Send counts one request. count (bytes or objects) is not used. status is
-// the success status versitygw will send, 0 meaning 200; an error decides the
-// status instead, as it does the response's.
+// Send counts one request, and records a successful catalog write's network
+// reads. count (bytes or objects) is not used. status is the success status
+// versitygw will send, 0 meaning 200; an error decides the status instead, as
+// it does the response's. versitygw calls Send once the backend has answered,
+// so the request's reads are all counted.
 func (m requestMetrics) Send(ctx fiber.Ctx, err error, action string, _ int64, status int) {
 	ctx.RequestCtx().SetUserValue(sentKey{}, true)
-	m.count(ctx, actionName(action), statusClass(err, status))
+	name := actionName(action)
+	m.count(ctx, name, statusClass(err, status))
+	if err == nil && catalogWrites[action] {
+		// The read counts live on the fasthttp request, not on fiber's
+		// user context.
+		reads := tracing.Reads(ctx.RequestCtx(), tracing.BlockNetwork)
+		m.networkReads.Record(ctx.Context(), reads, metric.WithAttributes(attribute.String("action", name)))
+	}
 }
 
 // countUnsent is a middleware that counts a request versitygw did not pass to

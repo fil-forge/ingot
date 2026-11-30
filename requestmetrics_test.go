@@ -22,6 +22,7 @@ import (
 
 	"github.com/fil-forge/ingot/config"
 	"github.com/fil-forge/ingot/iam"
+	"github.com/fil-forge/ingot/internal/tracing"
 )
 
 // requestCounts reads ingot.s3.requests, keyed by its action and
@@ -50,12 +51,18 @@ func requestCounts(t *testing.T, reader *sdkmetric.ManualReader) map[[2]string]i
 	return got
 }
 
-// sendThroughFiber calls m.Send from inside a request's handler, as
-// versitygw does.
-func sendThroughFiber(t *testing.T, m requestMetrics, err error, action string, status int) {
+// sendThroughFiber calls m.Send from inside a request's handler, behind the
+// tracing middleware, as versitygw does, after the handler has made
+// networkReads catalog block reads from Forge and one from memory.
+func sendThroughFiber(t *testing.T, m requestMetrics, err error, action string, status int, networkReads int) {
 	t.Helper()
 	app := fiber.New()
+	app.Use(tracing.Middleware())
 	app.Get("/bucket/key", func(c fiber.Ctx) error {
+		for range networkReads {
+			tracing.CountRead(c.RequestCtx(), tracing.BlockNetwork)
+		}
+		tracing.CountRead(c.RequestCtx(), tracing.BlockCache)
 		m.Send(c, err, action, 0, status)
 		return nil
 	})
@@ -185,8 +192,67 @@ func TestRequestMetrics_Send(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			m := newRequestMetrics(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), zap.NewNop())
-			sendThroughFiber(t, m, tt.err, tt.action, tt.status)
+			sendThroughFiber(t, m, tt.err, tt.action, tt.status, 0)
 			require.Equal(t, map[[2]string]int64{{tt.wantName, tt.wantClass}: 1}, requestCounts(t, reader))
 		})
 	}
+}
+
+// readHistogram is one action's ingot.s3.catalog_network_reads data point.
+type readHistogram struct {
+	bounds []float64
+	count  uint64
+	sum    int64
+}
+
+// networkReadHistograms reads ingot.s3.catalog_network_reads, keyed by its
+// action attribute.
+func networkReadHistograms(t *testing.T, reader *sdkmetric.ManualReader) map[string]readHistogram {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm), "collect")
+	got := map[string]readHistogram{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "ingot.s3.catalog_network_reads" {
+				continue
+			}
+			h, ok := m.Data.(metricdata.Histogram[int64])
+			require.True(t, ok, "ingot.s3.catalog_network_reads is a histogram")
+			for _, dp := range h.DataPoints {
+				require.Equal(t, 1, dp.Attributes.Len(), "attributes on %v", dp.Attributes.ToSlice())
+				action, _ := dp.Attributes.Value(attribute.Key("action"))
+				got[action.AsString()] = readHistogram{bounds: dp.Bounds, count: dp.Count, sum: dp.Sum}
+			}
+		}
+	}
+	return got
+}
+
+// TestRequestMetrics_CatalogNetworkReads: a successful write that changes a
+// bucket's catalog records the catalog blocks its request fetched from Forge,
+// not those served locally, under its action, a write with none recording 0.
+// A failed write and a request that writes no catalog record nothing.
+func TestRequestMetrics_CatalogNetworkReads(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	m := newRequestMetrics(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), zap.NewNop())
+
+	sendThroughFiber(t, m, nil, metrics.ActionPutObject, 0, 3)
+	sendThroughFiber(t, m, nil, metrics.ActionPutObject, 0, 5)
+	sendThroughFiber(t, m, nil, metrics.ActionCompleteMultipartUpload, 0, 4)
+	sendThroughFiber(t, m, nil, metrics.ActionCopyObject, 0, 1)
+	sendThroughFiber(t, m, nil, metrics.ActionDeleteObject, http.StatusNoContent, 0)
+	sendThroughFiber(t, m, nil, metrics.ActionDeleteObjects, 0, 2)
+	sendThroughFiber(t, m, s3err.GetAPIError(s3err.ErrPreconditionFailed), metrics.ActionPutObject, 0, 7)
+	sendThroughFiber(t, m, nil, metrics.ActionGetObject, 0, 6)
+	sendThroughFiber(t, m, nil, metrics.ActionUploadPart, 0, 6)
+
+	bounds := []float64{0, 1, 2, 3, 4, 6, 8, 12, 16, 32}
+	require.Equal(t, map[string]readHistogram{
+		"PutObject":               {bounds: bounds, count: 2, sum: 8},
+		"CompleteMultipartUpload": {bounds: bounds, count: 1, sum: 4},
+		"CopyObject":              {bounds: bounds, count: 1, sum: 1},
+		"DeleteObject":            {bounds: bounds, count: 1, sum: 0},
+		"DeleteObjects":           {bounds: bounds, count: 1, sum: 2},
+	}, networkReadHistograms(t, reader))
 }

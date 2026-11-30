@@ -322,7 +322,10 @@ Internal:
   minutes from `registry.CatalogUsageStore`. The request counter
   (`ingot.s3.requests`, by S3 action and status class) is versitygw's
   `metrics.Manager` (`requestmetrics.go`), which versitygw calls once per S3
-  request, including the ones it rejects before routing.
+  request, including the ones it rejects before routing. It also records a
+  successful catalog write's network block reads
+  (`ingot.s3.catalog_network_reads`), read from the request's read counts
+  (`tracing.Reads`) once the backend has answered.
   versitygw passes
   the backend the bare `*fasthttp.RequestCtx` as its context, so the
   middleware stores the span as a request user value under the trace API's

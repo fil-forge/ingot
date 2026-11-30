@@ -254,6 +254,7 @@ CopyObject are all `PUT`):
 | Metric | Meaning |
 | -- | -- |
 | `ingot.s3.requests` | S3 requests, by `action` (`PutObject`, `UploadPart`, ...) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx`). A request rejected before its operation is known (a malformed URL, or the concurrency limit's SlowDown) has `action` `unknown`; one rejected at authentication is counted under its operation. A request whose handler panics counts as `unknown` and `5xx`. The health check and DID document are not counted |
+| `ingot.s3.catalog_network_reads` | Catalog blocks (MST nodes and manifests) each successful PutObject, CompleteMultipartUpload, CopyObject, DeleteObject and DeleteObjects fetched from Forge, by `action`: the round trips the write waited on. Blocks served from memory or local disk are not counted. A write walks one path from the bucket's MST root to a leaf, so a cold write reads about as many blocks as the tree is deep; a warm one, none. Bucket bounds are 0, 1, 2, 3, 4, 6, 8, 12, 16 and 32 |
 
 `status_class` is the class of the S3 outcome, which is the HTTP status
 except for a CompleteMultipartUpload that has started its keepalive
