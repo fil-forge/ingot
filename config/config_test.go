@@ -518,3 +518,43 @@ func TestValidate_AcceptsZeroBucketQueueWorkersAsTheDefault(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 }
+
+func TestValidate_PprofAddr(t *testing.T) {
+	cases := []struct {
+		pprofAddr string
+		wantErr   string
+	}{
+		{pprofAddr: ""},
+		{pprofAddr: "127.0.0.1:6060"},
+		{pprofAddr: "localhost:6060"},
+		{pprofAddr: "[::1]:6060"},
+		{pprofAddr: "127.0.0.2:6060"},
+		{pprofAddr: ":6060", wantErr: "host must be localhost"},
+		{pprofAddr: "0.0.0.0:6060", wantErr: "host must be localhost"},
+		{pprofAddr: "[::]:6060", wantErr: "host must be localhost"},
+		{pprofAddr: "10.0.0.5:6060", wantErr: "host must be localhost"},
+		{pprofAddr: "ingot.example.com:6060", wantErr: "host must be localhost"},
+		{pprofAddr: "127.0.0.1", wantErr: "missing port"},
+		{pprofAddr: "::1:6060", wantErr: "too many colons"},
+		{pprofAddr: "127.0.0.1:", wantErr: "port must be a number"},
+		{pprofAddr: "127.0.0.1:0", wantErr: "port must be a number"},
+		{pprofAddr: "127.0.0.1:pprof", wantErr: "port must be a number"},
+		{pprofAddr: "127.0.0.1:65536", wantErr: "port must be a number"},
+		{pprofAddr: "127.0.0.1:9000", wantErr: "S3 listener's port"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.pprofAddr, func(t *testing.T) {
+			cfg := validConfig(t)
+			cfg.PprofAddr = tc.pprofAddr
+
+			err := cfg.Validate()
+			got := ""
+			if err != nil {
+				got = err.Error()
+			}
+			if (tc.wantErr == "") != (err == nil) || !strings.Contains(got, tc.wantErr) {
+				t.Fatalf("Validate() error = %q, want one containing %q", got, tc.wantErr)
+			}
+		})
+	}
+}
