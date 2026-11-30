@@ -26,7 +26,7 @@ import (
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/s3frontend"
-	"github.com/fil-forge/ingot/taskrunner"
+	"github.com/fil-forge/libforge/taskrunner"
 )
 
 // policyAuthority answers PolicyDocument with a canned result or error and
@@ -73,7 +73,7 @@ func policyBackend(t *testing.T, authority bucketauthority.BucketAuthority) *s3f
 	require.NoError(t, err)
 	cache, err := blockstore.NewBlobCache(filepath.Join(t.TempDir(), "cache"))
 	require.NoError(t, err)
-	b, err := s3frontend.New(s3frontend.Deps{Tasks: tasks, Capturer: testfakes.NopUploader{}, Registry: reg, Cache: cache, Authority: authority})
+	b, err := s3frontend.New(s3frontend.Deps{Tasks: tasks, Capturer: testfakes.NopUploader{}, Registry: reg, Intents: reg, Cache: cache, Authority: authority})
 	require.NoError(t, err)
 	return b
 }

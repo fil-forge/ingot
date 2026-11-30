@@ -184,7 +184,7 @@ Internal:
   `queue-space-shard.accept` per parked blob, which concludes it while the
   client uploads, and Complete validates the part list, assembles the
   object and commits it as a `queue-bucket.commit` child).
-- **`taskrunner/`** — durable task queues in Postgres (one tasks table and
+- **`taskrunner`** (libforge's `github.com/fil-forge/libforge/taskrunner`, not a package of this repo) — durable task queues in Postgres (one tasks table and
   one leases table per queue), serialized per (queue, subject) by a lease
   row. A task's tree (its handler plus sync children in later queues) adds
   writes to an ordered list that commits in one transaction at the end, with
@@ -407,7 +407,9 @@ read) and
 `LocalBlobOrphanAge` (24h, ≥ 1h) for the local blob sweeper
 (`s3frontend.SweepLocalBlobs`), `CacheWrites` (unset → true; false drops
 each body's local copy once accepted),
-`CORSAllowedOrigins`, `LogLevel` (default `info`), `PostgresDSN`,
+`CORSAllowedOrigins`, `LogLevel` (default `info`), `PprofAddr` (`serve`
+only: a loopback host:port for the `/debug/pprof/` listener, empty → off),
+`PostgresDSN`,
 `Identity` (`key_file`: the agent's PEM key; `service_id`: optional did:web
 the key is wrapped with), `RegionKey` (`provider`: `openbao` with
 `openbao.{address,token,mount,key}`, mount default `transit`, or
@@ -476,7 +478,7 @@ forge-mode daemon. Two tiers:
 - **migrations:** SQL in `migrations/sql/*.sql` (`go:embed`), applied by
   `migrations.Up` under the `ingot` schema at startup via a `PreStartHook`.
   Once a migration has merged, change the schema with a new migration, never
-  by editing the merged one. The dev node (fil-forge/infra-nodes) deploys
+  by editing the merged one. The staging node (fil-forge/infra-nodes) deploys
   every image `main` publishes and keeps its database across deploys, and
   goose never re-runs a version it has recorded, so an in-place edit never
   reaches that database, and a later migration that assumes the edit fails

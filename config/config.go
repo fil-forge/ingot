@@ -4,8 +4,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -208,6 +210,11 @@ type Config struct {
 
 	// LogLevel is the zap level (debug|info|warn|error).
 	LogLevel string `mapstructure:"log_level" yaml:"log_level"`
+	// PprofAddr is the host:port of a separate listener the daemon serves
+	// Go's net/http/pprof handlers on. Empty (the default) disables it. The
+	// host must be a loopback one: profiles expose stack traces and memory
+	// contents. Only `ingot serve` reads it; a library host runs its own.
+	PprofAddr string `mapstructure:"pprof_addr" yaml:"pprof_addr"`
 	// PostgresDSN is the registry/meta database.
 	PostgresDSN string `mapstructure:"postgres_dsn" yaml:"postgres_dsn"`
 	// Identity holds the agent (service) identity key.
@@ -597,6 +604,11 @@ func (c *Config) Validate() error {
 	if c.Addr == "" {
 		errs = multierr.Append(errs, errors.New("addr is required"))
 	}
+	if c.PprofAddr != "" {
+		if err := validatePprofAddr(c.PprofAddr, c.Addr); err != nil {
+			errs = multierr.Append(errs, err)
+		}
+	}
 	if c.DataDir == "" {
 		errs = multierr.Append(errs, errors.New("data_dir is required"))
 	}
@@ -690,4 +702,35 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid config: %w", errs)
 	}
 	return nil
+}
+
+// validatePprofAddr refuses an address the pprof listener should not serve
+// on. Profiles expose stack traces and memory contents, so the host must be
+// a loopback one. An empty or zero port makes the listener pick a random
+// one, and the S3 listener's port would leave one of the two failing to
+// bind.
+func validatePprofAddr(pprofAddr, s3Addr string) error {
+	host, portString, err := net.SplitHostPort(pprofAddr)
+	if err != nil {
+		return fmt.Errorf("pprof_addr %q: %w", pprofAddr, err)
+	}
+	if !isLoopbackHost(host) {
+		return fmt.Errorf("pprof_addr %q: host must be localhost or a loopback IP address", pprofAddr)
+	}
+	port, err := strconv.ParseUint(portString, 10, 16)
+	if err != nil || port == 0 {
+		return fmt.Errorf("pprof_addr %q: port must be a number between 1 and 65535", pprofAddr)
+	}
+	if _, s3Port, err := net.SplitHostPort(s3Addr); err == nil && s3Port == portString {
+		return fmt.Errorf("pprof_addr %q: port %d is the S3 listener's port (addr %q)", pprofAddr, port, s3Addr)
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

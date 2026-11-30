@@ -3,18 +3,17 @@ package ingot
 import (
 	"context"
 	"errors"
-	"github.com/fil-forge/versitygw/s3api"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/fil-forge/versitygw/s3api"
+
 	"github.com/aws/smithy-go"
 	hiltclient "github.com/fil-forge/hilt/pkg/client"
 	s3 "github.com/fil-forge/libforge/commands/s3"
-	s3bkt "github.com/fil-forge/libforge/commands/s3/bucket"
 	s3req "github.com/fil-forge/libforge/commands/s3/request"
 	"github.com/fil-forge/libforge/identity"
-	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/versitygw/auth"
 	"github.com/gofiber/fiber/v3"
@@ -85,10 +84,6 @@ func (neverAuthorizer) AuthorizeRequest(context.Context, s3.Request, ...hiltclie
 	return nil, nil, errors.New("hilt must not be consulted for a malformed access key")
 }
 
-func (neverAuthorizer) BucketInfo(context.Context, string, did.DID, ...hiltclient.MethodOption) (*s3bkt.InfoOK, ucan.Container, error) {
-	return nil, nil, errors.New("hilt must not be consulted for a malformed access key")
-}
-
 // serveS3API serves api on a loopback port until the test ends and returns
 // its address.
 func serveS3API(t *testing.T, api *s3api.S3ApiServer) string {
@@ -102,7 +97,7 @@ func serveS3API(t *testing.T, api *s3api.S3ApiServer) string {
 		case err := <-serveErr:
 			require.NoError(t, err, "s3api serve")
 		case <-time.After(5 * time.Second):
-			t.Fatal("s3api did not stop")
+			require.FailNow(t, "s3api did not stop")
 		}
 	})
 	waitListening(t, addr)
@@ -131,5 +126,5 @@ func waitListening(t *testing.T, addr string) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("s3api never listened on %s", addr)
+	require.FailNow(t, "s3api never listened", "addr %s", addr)
 }

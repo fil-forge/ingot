@@ -17,7 +17,7 @@ import (
 
 	"github.com/fil-forge/ingot/config"
 	"github.com/fil-forge/ingot/registry"
-	"github.com/fil-forge/ingot/taskrunner"
+	"github.com/fil-forge/libforge/taskrunner"
 )
 
 // recordingReporter stands in for the auth service, keeping what it is sent.
@@ -148,7 +148,7 @@ func TestServerFlushesUsageWhileAReportIsStuck(t *testing.T) {
 	select {
 	case <-reporter.entered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the usage sweeper never reported the count")
+		require.FailNow(t, "the usage sweeper never reported the count")
 	}
 
 	// The report is stuck. Bytes a response sends now are still flushed.
