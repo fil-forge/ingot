@@ -27,9 +27,19 @@ const unknownAction = "unknown"
 // action (PutObject, UploadPart, ...) and status class (2xx, 3xx, 4xx, 5xx),
 // which Caddy's metrics cannot tell apart: several operations share an HTTP
 // method.
+//
+// versitygw does not call Send for a request whose handler panics, which its
+// recover middleware answers 500; countUnsent, one of Ingot's middlewares,
+// counts those. Nothing counts the requests versitygw answers
+// before any middleware runs: headers over its 8 KB limit (431), a request it
+// cannot parse (400), and a declared body over the object size limit (413).
 type requestMetrics struct {
 	requests metric.Int64Counter
 }
+
+// sentKey is the request user value Send sets, so countUnsent can tell a
+// request already counted.
+type sentKey struct{}
 
 var _ metrics.Manager = requestMetrics{}
 
@@ -51,9 +61,37 @@ func newRequestMetrics(mp metric.MeterProvider, logger *zap.Logger) requestMetri
 // the success status versitygw will send, 0 meaning 200; an error decides the
 // status instead, as it does the response's.
 func (m requestMetrics) Send(ctx fiber.Ctx, err error, action string, _ int64, status int) {
+	ctx.RequestCtx().SetUserValue(sentKey{}, true)
+	m.count(ctx, actionName(action), statusClass(err, status))
+}
+
+// countUnsent is a middleware that counts a request versitygw did not pass to
+// Send because it panicked, or returned an error past versitygw's own
+// handling. Both reach versitygw's global error handler, which answers 500,
+// so the request counts as 5xx, with action unknownAction: versitygw does not
+// report the action then. A panic carries on to versitygw's recover
+// middleware.
+func (m requestMetrics) countUnsent(c fiber.Ctx) (err error) {
+	defer func() {
+		r := recover()
+		if r == nil && err == nil {
+			return
+		}
+		if c.RequestCtx().UserValue(sentKey{}) == nil {
+			m.count(c, unknownAction, "5xx")
+		}
+		if r != nil {
+			panic(r)
+		}
+	}()
+	return c.Next()
+}
+
+// count adds one request to the counter.
+func (m requestMetrics) count(ctx fiber.Ctx, action, class string) {
 	m.requests.Add(ctx.Context(), 1, metric.WithAttributes(
-		attribute.String("action", actionName(action)),
-		attribute.String("status_class", statusClass(err, status)),
+		attribute.String("action", action),
+		attribute.String("status_class", class),
 	))
 }
 

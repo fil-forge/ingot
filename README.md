@@ -253,7 +253,16 @@ CopyObject are all `PUT`):
 
 | Metric | Meaning |
 | -- | -- |
-| `ingot.s3.requests` | S3 requests, by `action` (`PutObject`, `UploadPart`, ...) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx`). A request rejected before its operation is known (a malformed URL, or the concurrency limit's SlowDown) has `action` `unknown`; one rejected at authentication is counted under its operation. The health check and DID document are not counted |
+| `ingot.s3.requests` | S3 requests, by `action` (`PutObject`, `UploadPart`, ...) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx`). A request rejected before its operation is known (a malformed URL, or the concurrency limit's SlowDown) has `action` `unknown`; one rejected at authentication is counted under its operation. A request whose handler panics counts as `unknown` and `5xx`. The health check and DID document are not counted |
+
+`status_class` is the class of the S3 outcome, which is the HTTP status
+except for a CompleteMultipartUpload that has started its keepalive
+response: that one answers HTTP 200 and reports a failure in an `<Error>`
+body, and counts as `4xx` or `5xx`, where Caddy counts a 200. A few requests
+are answered before any of Ingot's code runs and are not counted at all:
+headers over the 8 KB limit (431), a request that cannot be parsed (400), and
+a declared body over the object size limit (413). Caddy's counts include
+them.
 
 Object traffic is counted in body bytes. Copies stay inside Ingot and count
 as neither:

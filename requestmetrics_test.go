@@ -12,6 +12,7 @@ import (
 	"github.com/fil-forge/versitygw/metrics"
 	"github.com/fil-forge/versitygw/s3err"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -62,6 +63,60 @@ func sendThroughFiber(t *testing.T, m requestMetrics, err error, action string, 
 	require.NoError(t, terr, "app.Test")
 }
 
+// TestRequestMetrics_CountUnsent: behind versitygw's recover middleware, a
+// request whose handler panics or returns an error without reaching Send is
+// counted once, as unknown and 5xx; one Send counted, or one that succeeds
+// without it, is not counted again.
+func TestRequestMetrics_CountUnsent(t *testing.T) {
+	tests := []struct {
+		name    string
+		handler func(m requestMetrics) fiber.Handler
+		want    map[[2]string]int64
+	}{
+		{
+			name:    "panic before Send",
+			handler: func(requestMetrics) fiber.Handler { return func(fiber.Ctx) error { panic("backend bug") } },
+			want:    map[[2]string]int64{{unknownAction, "5xx"}: 1},
+		},
+		{
+			name: "panic after Send",
+			handler: func(m requestMetrics) fiber.Handler {
+				return func(c fiber.Ctx) error {
+					m.Send(c, nil, metrics.ActionGetObject, 0, 0)
+					panic("late bug")
+				}
+			},
+			want: map[[2]string]int64{{"GetObject", "2xx"}: 1},
+		},
+		{
+			name:    "error before Send",
+			handler: func(requestMetrics) fiber.Handler { return func(fiber.Ctx) error { return errors.New("unhandled") } },
+			want:    map[[2]string]int64{{unknownAction, "5xx"}: 1},
+		},
+		{
+			name: "success without Send",
+			handler: func(requestMetrics) fiber.Handler {
+				return func(c fiber.Ctx) error { return c.SendStatus(http.StatusOK) }
+			},
+			want: map[[2]string]int64{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			m := newRequestMetrics(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), zap.NewNop())
+			app := fiber.New()
+			app.Use(recover.New())
+			app.Use(m.countUnsent)
+			app.Get("/bucket/key", tt.handler(m))
+			res, err := app.Test(httptest.NewRequest(http.MethodGet, "/bucket/key", nil))
+			require.NoError(t, err, "app.Test")
+			require.NoError(t, res.Body.Close())
+			require.Equal(t, tt.want, requestCounts(t, reader))
+		})
+	}
+}
+
 // TestBuildS3API_CountsRequests: a request through the S3 API is counted
 // under its S3 action and status class. A GET on an object rejected at
 // authentication is a GetObject answered 4xx, since the action is known once
@@ -80,7 +135,7 @@ func TestBuildS3API_CountsRequests(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, svc.Shutdown()) })
 	cfg := config.ServerConfig{Region: "us-east-1", MaxConnections: 16, MaxRequests: 16}
 	// No backend: authentication rejects the request before it reaches one.
-	api, err := buildS3API(ctx, nil, cfg, svc, id, zap.NewNop())
+	api, err := buildS3API(nil, cfg, svc, id, zap.NewNop())
 	require.NoError(t, err)
 	addr := serveS3API(t, api)
 
