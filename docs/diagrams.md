@@ -1245,7 +1245,7 @@ erDiagram
         timestamptz hour PK "start of the hour"
         bigint bytes_sent "object bytes GetObject sent in the hour"
         bigint bytes_reported "the total the auth service last acknowledged"
-        timestamptz dirty_since "when it became due for reporting; NULL when up to date"
+        timestamptz dirty_since "when its unreported part became due: its first change since the last ack, or the ack of a report it outgrew; NULL when up to date"
     }
     object_usage {
         text space PK "bucket space DID"
@@ -1254,7 +1254,7 @@ erDiagram
         bigint removed "the bucket's objects_removed as of the hour"
         bigint added_reported "the total the auth service last acknowledged"
         bigint removed_reported "the total the auth service last acknowledged"
-        timestamptz dirty_since "when it became due for reporting; NULL when up to date"
+        timestamptz dirty_since "when its unreported part became due: its first change since the last ack, or the ack of a report it outgrew; NULL when up to date"
     }
 
     segments ||--o{ segment_op_roots : "ON DELETE CASCADE"
