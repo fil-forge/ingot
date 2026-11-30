@@ -20,7 +20,7 @@ func TestPutTransportProtocol(t *testing.T) {
 		transport func() *http.Transport
 		wantProto string
 	}{
-		{"NewPutTransport", NewPutTransport, "HTTP/1.1"},
+		{"NewPutTransport", func() *http.Transport { return NewPutTransport(0) }, "HTTP/1.1"},
 		{"http.DefaultTransport's settings", defaultTransport, "HTTP/2.0"},
 	}
 	for _, tc := range cases {
@@ -52,7 +52,9 @@ func TestPutTransportReusesConnections(t *testing.T) {
 	}{
 		// Every connection of the first round is idle when the second round
 		// starts, so the second round opens none.
-		{"NewPutTransport", NewPutTransport, concurrentPuts},
+		{"NewPutTransport's default", func() *http.Transport { return NewPutTransport(0) }, concurrentPuts},
+		// It keeps 4 of them, so the second round opens 6.
+		{"NewPutTransport with 4 idle connections per host", func() *http.Transport { return NewPutTransport(4) }, 2*concurrentPuts - 4},
 		// http.DefaultTransport keeps 2 of them, so the second round opens 8.
 		{"http.DefaultTransport's settings", defaultTransport, 2*concurrentPuts - 2},
 	}

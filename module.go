@@ -640,8 +640,8 @@ type uploaderResult struct {
 // the upload service (/blob/add → /ucan/conclude → /blob/accept → /index/add).
 // The same client both ships sealed catalog shards (Uploader) and streams
 // individual body blobs (Streaming).
-func provideUploader(c *forgeclient.Client, logger *zap.Logger) (uploaderResult, error) {
-	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: uploader.NewPutClient(), Logger: logger})
+func provideUploader(cfg config.Config, c *forgeclient.Client, logger *zap.Logger) (uploaderResult, error) {
+	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: uploader.NewPutClient(cfg.BlobPutIdleConns), Logger: logger})
 	if err != nil {
 		return uploaderResult{}, err
 	}

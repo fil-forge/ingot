@@ -327,8 +327,8 @@ Internal:
   outbound HTTP client should use `tracing.NewHTTPClient()`, or
   `tracing.NewHTTPClientWithTransport` when it needs its own connection
   settings: the blob PUTs to storage providers go through
-  `uploader.NewPutClient`, HTTP/1.1 only with up to 128 idle connections per
-  host, so concurrent PUTs each get a connection instead of sharing one
+  `uploader.NewPutClient`, HTTP/1.1 only with `blob_put_idle_conns` idle
+  connections per host, so concurrent PUTs each get a connection instead of sharing one
   HTTP/2 connection's flow-control window. Manual spans use
   `tracing.Start` / `tracing.End` (an S3 error table outcome does not mark a
   span failed); reads report their tier with `tracing.CountRead`, which lands
@@ -394,7 +394,9 @@ response commits to 200 with the version id once the request validates, as
 S3 does, then sends a newline at this interval until the result), top-level
 `SealBytes`/`SealAge`/`Retain` with a `CatalogPlane` `{SealBytes, SealAge,
 Ship, Retain}` override block (the only plane), `ReadCacheBytes` (0 → 256 MiB,
-<0 → off), `UploadServiceURL`/`UploadServiceDID`/`UploadReceiptsURL` (sprue),
+<0 → off), `BlobPutIdleConns` (0 → 32, negative is an error: the idle
+connections the blob PUT client keeps to each storage provider; set it near
+the peak concurrent PUTs to one provider), `UploadServiceURL`/`UploadServiceDID`/`UploadReceiptsURL` (sprue),
 `AuthServiceURL`/`AuthServiceDID`/`AuthServiceProofs` (hilt; proofs = file
 path or string-encoded UCAN container, required alongside the URL and
 validated at startup down to holding at least one delegation),
