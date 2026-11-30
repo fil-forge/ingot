@@ -238,6 +238,33 @@ blob by a `queue-space-shard.accept` task the upload's
 | `ingot.multipart.accept_passes` | Part blobs concluded, by `outcome`: `accepted` or `failed` (the blob's accept retries; a timed-out conclude included) |
 | `ingot.multipart.complete_deferred` | CompleteMultipartUpload requests answered OperationAborted because the parts' accepts did not finish in time. Botocore clients (the AWS CLI) treat that as a failed upload |
 
+Upload sizes are histograms, with bucket bounds at powers of 4. Failed
+uploads, CopyObject, UploadPartCopy and a repeated CompleteMultipartUpload
+record nothing, though an object completed from copied parts is recorded:
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.s3.object_size` | Sizes of the objects uploads committed, by `upload`: `single` (PutObject) or `multipart` (CompleteMultipartUpload). Bounds run from 1 KiB to 1 TiB |
+| `ingot.multipart.part_size` | Sizes of the parts UploadPart stored. Bounds run from 1 MiB to 4 GiB |
+
+Requests are counted by S3 operation, which Caddy's metrics cannot show
+because several operations share an HTTP method (PutObject, UploadPart and
+CopyObject are all `PUT`):
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.s3.requests` | S3 requests, by `action` (`PutObject`, `UploadPart`, ...) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx`). A request rejected before its operation is known (a malformed URL, or the concurrency limit's SlowDown) has `action` `unknown`; one rejected at authentication is counted under its operation. A request whose handler panics counts as `unknown` and `5xx`. The health check and DID document are not counted |
+| `ingot.s3.catalog_network_reads` | Catalog blocks (MST nodes and manifests) each successful write to a bucket's catalog fetched from Forge, by `action`: the round trips the write waited on. The writes are PutObject, CompleteMultipartUpload, CopyObject, DeleteObject, DeleteObjects, and the per-version tag and lock writes (PutObjectTagging, DeleteObjectTagging, PutObjectRetention, PutObjectLegalHold). Blocks served from memory or local disk are not counted. A write walks one path from the bucket's MST root to a leaf, so a cold write reads about as many blocks as the tree is deep; a warm one, none. Bucket bounds are 0, 1, 2, 3, 4, 6, 8, 12, 16 and 32 |
+
+`status_class` is the class of the S3 outcome, which is the HTTP status
+except for a CompleteMultipartUpload that has started its keepalive
+response: that one answers HTTP 200 and reports a failure in an `<Error>`
+body, and counts as `4xx` or `5xx`, where Caddy counts a 200. A few requests
+are answered before any of Ingot's code runs and are not counted at all:
+headers over the 8 KB limit (431), a request that cannot be parsed (400), and
+a declared body over the object size limit (413). Caddy's counts include
+them.
+
 Object traffic is counted in body bytes. Copies stay inside Ingot and count
 as neither:
 
