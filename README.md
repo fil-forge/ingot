@@ -158,6 +158,11 @@ where they go. Metrics go to the same collector under the same variables
 and `OTEL_METRIC_EXPORT_INTERVAL` sets how often they are pushed); as a
 library, ingot records them on the global meter provider.
 
+`serve` also serves Go's runtime profiles (`/debug/pprof/`) on a separate
+listener when `pprof_addr` names a loopback address such as `127.0.0.1:6060`;
+it is off by default. [Profiling memory and
+CPU](docs/observability.md#profiling-memory-and-cpu) shows how to capture them.
+
 ### Local disk
 
 `serve` keeps copies of object bodies in `<data_dir>/cache`. A write tees

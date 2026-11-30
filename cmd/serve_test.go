@@ -53,6 +53,18 @@ func TestApp_GraphValidates(t *testing.T) {
 	}
 }
 
+// TestApp_GraphValidatesWithPprof covers the graph with the pprof listener
+// configured, which appConfig leaves off.
+func TestApp_GraphValidatesWithPprof(t *testing.T) {
+	_, dsn := pgtest.NewWithDSN(t)
+	cfg := appConfig(t, dsn)
+	cfg.PprofAddr = "127.0.0.1:6060"
+
+	if _, err := buildApp(t.Context(), cfg, zaptest.NewLogger(t)); err != nil {
+		t.Fatalf("fx graph does not validate: %v", err)
+	}
+}
+
 // TestApp_StartTimeoutCoversCatalogRecovery pins the start deadline above
 // fx's 15 s default: OnStart recovers every bucket's unshipped segments before
 // the listener binds, which took 18.8 s for 118,719 of them on staging.
