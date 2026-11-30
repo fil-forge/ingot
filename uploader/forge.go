@@ -22,6 +22,7 @@ import (
 
 	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/forgeclient"
+	"github.com/fil-forge/ingot/internal/blobhttp"
 	"github.com/fil-forge/ingot/internal/reqscope"
 )
 
@@ -113,7 +114,7 @@ const noCapturedAuthority = "no body upload has left a borrowable store within t
 // signer, sprue's DID/URL, and the login-derived token store).
 type ForgeConfig struct {
 	Client    *forgeclient.Client
-	PutClient *nethttp.Client // optional; defaults to NewPutClient(0)
+	PutClient *nethttp.Client // optional; defaults to blobhttp.NewClient(0)
 	Logger    *zap.Logger
 }
 
@@ -124,7 +125,7 @@ func NewForge(cfg ForgeConfig) (*Forge, error) {
 	}
 	pc := cfg.PutClient
 	if pc == nil {
-		pc = NewPutClient(0)
+		pc = blobhttp.NewClient(0)
 	}
 	logger := cfg.Logger
 	if logger == nil {

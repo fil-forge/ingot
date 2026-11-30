@@ -1,6 +1,7 @@
-package uploader
+package blobhttp
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,13 +15,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPutTransportProtocol(t *testing.T) {
+func TestTransportProtocol(t *testing.T) {
 	cases := []struct {
 		name      string
 		transport func() *http.Transport
 		wantProto string
 	}{
-		{"NewPutTransport", func() *http.Transport { return NewPutTransport(0) }, "HTTP/1.1"},
+		{"NewTransport", func() *http.Transport { return NewTransport(0) }, "HTTP/1.1"},
 		{"http.DefaultTransport's settings", defaultTransport, "HTTP/2.0"},
 	}
 	for _, tc := range cases {
@@ -36,35 +37,35 @@ func TestPutTransportProtocol(t *testing.T) {
 			transport := tc.transport()
 			transport.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig
 			t.Cleanup(transport.CloseIdleConnections)
-			put(t, transport, server.URL)
+			send(t, transport, http.MethodPut, server.URL)
 
 			require.Equal(t, tc.wantProto, <-protos)
 		})
 	}
 }
 
-func TestPutTransportReusesConnections(t *testing.T) {
-	const concurrentPuts = 10
+func TestTransportReusesConnections(t *testing.T) {
+	const concurrent = 10
 	cases := []struct {
 		name      string
 		transport func() *http.Transport
 		wantConns int64
 	}{
-		// Every connection of the first round is idle when the second round
-		// starts, so the second round opens none.
-		{"NewPutTransport's default", func() *http.Transport { return NewPutTransport(0) }, concurrentPuts},
-		// It keeps 4 of them, so the second round opens 6.
-		{"NewPutTransport with 4 idle connections per host", func() *http.Transport { return NewPutTransport(4) }, 2*concurrentPuts - 4},
-		// http.DefaultTransport keeps 2 of them, so the second round opens 8.
-		{"http.DefaultTransport's settings", defaultTransport, 2*concurrentPuts - 2},
+		// Every connection the PUTs used is idle when the GETs start, so the
+		// GETs open none.
+		{"NewTransport's default", func() *http.Transport { return NewTransport(0) }, concurrent},
+		// It keeps 4 of them, so the GETs open 6.
+		{"NewTransport with 4 idle connections per host", func() *http.Transport { return NewTransport(4) }, 2*concurrent - 4},
+		// http.DefaultTransport keeps 2 of them, so the GETs open 8.
+		{"http.DefaultTransport's settings", defaultTransport, 2*concurrent - 2},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name+" opens "+strconv.FormatInt(tc.wantConns, 10)+" connections for two rounds of concurrent PUTs", func(t *testing.T) {
+		t.Run(tc.name+" opens "+strconv.FormatInt(tc.wantConns, 10)+" connections for concurrent PUTs, then as many GETs", func(t *testing.T) {
 			var conns atomic.Int64
 			var arrived sync.WaitGroup
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				// Hold each PUT until the whole round has arrived, so the
-				// round's PUTs are in flight together.
+				// Hold each request until the whole round has arrived, so the
+				// round's requests are in flight together.
 				arrived.Done()
 				arrived.Wait()
 			}))
@@ -78,11 +79,11 @@ func TestPutTransportReusesConnections(t *testing.T) {
 
 			transport := tc.transport()
 			t.Cleanup(transport.CloseIdleConnections)
-			for range 2 {
-				arrived.Add(concurrentPuts)
+			for _, method := range []string{http.MethodPut, http.MethodGet} {
+				arrived.Add(concurrent)
 				var round sync.WaitGroup
-				for range concurrentPuts {
-					round.Go(func() { put(t, transport, server.URL) })
+				for range concurrent {
+					round.Go(func() { send(t, transport, method, server.URL) })
 				}
 				round.Wait()
 				// The transport returns a connection to its idle pool just
@@ -96,14 +97,18 @@ func TestPutTransportReusesConnections(t *testing.T) {
 }
 
 // defaultTransport is a copy of http.DefaultTransport, the control case that
-// shows each test can tell the PUT transport's settings from the default ones.
+// shows each test can tell NewTransport's settings from the default ones.
 func defaultTransport() *http.Transport {
 	return http.DefaultTransport.(*http.Transport).Clone()
 }
 
-func put(t *testing.T, transport *http.Transport, url string) {
+func send(t *testing.T, transport *http.Transport, method, url string) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPut, url, strings.NewReader("blob"))
+	var body io.Reader
+	if method == http.MethodPut {
+		body = strings.NewReader("blob")
+	}
+	req, err := http.NewRequest(method, url, body)
 	if err != nil {
 		t.Error(err)
 		return
