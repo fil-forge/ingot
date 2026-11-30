@@ -171,8 +171,8 @@ func issuers(t *testing.T, n int) []ucan.Issuer {
 }
 
 // TestRevocationFromOutsideTheChainChangesNothing: anyone can publish a
-// revocation, here backed by a root the revoker issued over their own
-// subject, but it applies only to chains in which the revoker issued a
+// revocation, here backed by a root the authority issued over their own
+// subject, but it applies only to chains in which the authority issued a
 // delegation. The key's real chain runs space → ann → agent, with ann's
 // delegation to the agent carrying no subject; eve is in none of it.
 func TestRevocationFromOutsideTheChainChangesNothing(t *testing.T) {

@@ -41,24 +41,24 @@ func TestRevocationTTL(t *testing.T) {
 // TestRevocationRenewedWhereItDoesNotApply: Hilt serving a revoked
 // delegation in a batch the revocation doesn't apply to still renews it, so
 // it is still remembered when a store later holds the delegation together
-// with one from the revoker.
+// with one from the authority.
 func TestRevocationRenewedWhereItDoesNotApply(t *testing.T) {
 	kp := NewKeyProofs()
 	dlg := mintDelegation(t, delegation.WithNoExpiration())
-	revoker := mintDelegation(t, delegation.WithNoExpiration()).Issuer()
+	authority := mintDelegation(t, delegation.WithNoExpiration()).Issuer()
 	id := dlg.Link().String()
 
-	kp.InvalidateHolders(dlg.Link(), revoker)
-	kp.revoked.byLink.Set(id, []did.DID{revoker}, time.Minute)
-	require.True(t, kp.For(dlg.Audience()).Add(dlg), "the revoker issued nothing in the batch")
+	kp.InvalidateHolders(dlg.Link(), authority)
+	kp.revoked.byLink.Set(id, []did.DID{authority}, time.Minute)
+	require.True(t, kp.For(dlg.Audience()).Add(dlg), "the authority issued nothing in the batch")
 	item, ok := kp.revoked.byLink.Items()[id]
 	require.True(t, ok)
 	require.InDelta(t, revokedTTL, time.Until(time.Unix(0, item.Expiration)), float64(time.Minute), "the sighting renews it")
 }
 
 // TestRenewalKeepsARevokerRecordedMeanwhile races a renewal, from a batch
-// that names an ageing revocation, against a second revoker of the same
-// delegation being recorded. The second revoker must survive.
+// that names an ageing revocation, against a second authority of the same
+// delegation being recorded. The second authority must survive.
 func TestRenewalKeepsARevokerRecordedMeanwhile(t *testing.T) {
 	for range 200 {
 		kp := NewKeyProofs()
@@ -73,6 +73,6 @@ func TestRenewalKeepsARevokerRecordedMeanwhile(t *testing.T) {
 		wg.Go(func() { kp.InvalidateHolders(dlg.Link(), second) })
 		wg.Wait()
 
-		require.ElementsMatch(t, []did.DID{first, second}, kp.revoked.revokers(dlg.Link().String()))
+		require.ElementsMatch(t, []did.DID{first, second}, kp.revoked.authorities(dlg.Link().String()))
 	}
 }

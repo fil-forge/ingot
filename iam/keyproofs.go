@@ -24,16 +24,17 @@ import (
 // mid-use; a caller already holding a *DelegationCache is unaffected by
 // eviction regardless.
 //
-// It also remembers every delegation CID a revocation named, with the DIDs
-// that issued those revocations, for revokedTTL past the last time Hilt
-// served it (see [revocations]). A revocation applies only to a chain in
-// which its issuer issued the revoked delegation or one above it: anyone may
-// publish a revocation, but one from outside a chain changes nothing about
-// that chain. Hilt publishes a change's revocations after the change
-// commits, and an authorize response built just before the change can
-// arrive after them, carrying the grants the change revoked. Each key's
-// store refuses a batch naming a delegation revoked by an issuer in the
-// store (see [DelegationCache.Add]), and the service then authorizes
+// It also remembers every delegation CID a revocation named, with the
+// authority of each revocation (the principal whose authority revoked it),
+// for revokedTTL past the last time Hilt served it (see [revocations]). A
+// revocation applies only to a chain in which its authority issued the
+// revoked delegation or one above it: anyone may publish a revocation, but
+// one from outside a chain changes nothing about that chain. Hilt publishes
+// a change's revocations after the change commits, and an authorize response
+// built just before the change can arrive after them, carrying the grants
+// the change revoked. Each key's store refuses a batch naming a delegation
+// revoked under the authority of an issuer in the store (see
+// [DelegationCache.Add]), and the service then authorizes
 // without caching, so the key returns to Hilt until a response built after
 // the change arrives. That response's grants carry new CIDs (ucantone gives
 // every delegation a random nonce).
@@ -100,16 +101,16 @@ func (k *KeyProofs) ClearAll() int {
 	return n
 }
 
-// InvalidateHolders records that revoker revoked link, and drops every
-// per-key proof store holding both the delegation with that CID and a
-// delegation revoker issued, returning the affected access-key DIDs. A
-// revoker of [did.Undef], an issuer the revocation service did not name,
-// drops every store holding the delegation.
+// InvalidateHolders records a revocation of link under authority, and drops
+// every per-key proof store holding both the delegation with that CID and a
+// delegation authority issued, returning the affected access-key DIDs. An
+// authority of [did.Undef], one the revocation service did not name, drops
+// every store holding the delegation.
 //
-// A store that holds no delegation from revoker has no chain the revocation
-// applies to. One that does may still have none, if revoker's delegation sits
-// below the revoked one or in a different chain; dropping it costs the key
-// one trip to Hilt, and the chains themselves are checked exactly (see
+// A store that holds no delegation from authority has no chain the revocation
+// applies to. One that does may still have none, if authority's delegation sits
+// below the revoked one or in a different chain; dropping it costs the key one
+// trip to Hilt, and the chains themselves are checked exactly (see
 // [DelegationCache.ProofChain]).
 //
 // Dropping the whole store rather than the one entry is deliberate: the store
@@ -124,15 +125,15 @@ func (k *KeyProofs) ClearAll() int {
 // over other subjects stay usable; the next For(key) starts a fresh empty
 // store. A link no store holds is still recorded: the revocation may precede
 // the response that would have cached it.
-func (k *KeyProofs) InvalidateHolders(link cid.Cid, revoker did.DID) []did.DID {
+func (k *KeyProofs) InvalidateHolders(link cid.Cid, authority did.DID) []did.DID {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.revoked.record(link, revoker)
+	k.revoked.record(link, authority)
 	var affected []did.DID
 	// Items() already skips expired entries; expired stores are gone anyway.
 	for id, item := range k.byKey.Items() {
 		dc, ok := item.Object.(*DelegationCache)
-		if !ok || !dc.Contains(link) || (revoker.Defined() && !dc.HoldsIssuedBy(revoker)) {
+		if !ok || !dc.Contains(link) || (authority.Defined() && !dc.HoldsIssuedBy(authority)) {
 			continue
 		}
 		key, err := did.Parse(id)

@@ -33,8 +33,9 @@ func testCid(t *testing.T, s string) cid.Cid {
 	return cid.NewCidV1(cid.DagCBOR, mh)
 }
 
-// testRevoker is the issuer every record names unless a test says otherwise.
-var testRevoker = did.MustParse("did:key:z6MkrZ1r5XBFZjBU34qyD8fueMbMRkKw17BZaq2ivKFjnz2z")
+// testAuthority is the authority every record names unless a test says
+// otherwise.
+var testAuthority = did.MustParse("did:key:z6MkrZ1r5XBFZjBU34qyD8fueMbMRkKw17BZaq2ivKFjnz2z")
 
 func record(t *testing.T, name string, at time.Time) swarfclient.Event {
 	t.Helper()
@@ -42,7 +43,7 @@ func record(t *testing.T, name string, at time.Time) swarfclient.Event {
 		Revocation: api.FirehoseRevocation{
 			Revoke:     testCid(t, name),
 			Cause:      testCid(t, "cause-"+name),
-			Issuer:     testRevoker,
+			Authority:  testAuthority,
 			RecordedAt: jsg.DagJsonTime(at),
 		},
 		Cursor: swarfclient.Cursor("cursor-" + name),
@@ -128,11 +129,11 @@ func (f *fakeSource) calls() []swarfclient.Cursor {
 // fakeInvalidator records every Revoke and ClearAll call, running onClear,
 // when set, on each ClearAll.
 type fakeInvalidator struct {
-	mu       sync.Mutex
-	revoked  []cid.Cid
-	revokers []did.DID
-	cleared  int
-	onClear  func()
+	mu          sync.Mutex
+	revoked     []cid.Cid
+	authorities []did.DID
+	cleared     int
+	onClear     func()
 }
 
 func (f *fakeInvalidator) ClearAll() int {
@@ -151,18 +152,18 @@ func (f *fakeInvalidator) clears() int {
 	return f.cleared
 }
 
-func (f *fakeInvalidator) Revoke(revoked cid.Cid, revoker did.DID) []did.DID {
+func (f *fakeInvalidator) Revoke(revoked cid.Cid, authority did.DID) []did.DID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.revoked = append(f.revoked, revoked)
-	f.revokers = append(f.revokers, revoker)
+	f.authorities = append(f.authorities, authority)
 	return nil
 }
 
-func (f *fakeInvalidator) revokerCalls() []did.DID {
+func (f *fakeInvalidator) authorityCalls() []did.DID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]did.DID(nil), f.revokers...)
+	return append([]did.DID(nil), f.authorities...)
 }
 
 func (f *fakeInvalidator) calls() []cid.Cid {
@@ -404,7 +405,7 @@ func TestConsumerInvalidatesAndPersistsCursor(t *testing.T) {
 
 	waitFor(t, func() bool { return len(inv.calls()) == 2 })
 	require.Equal(t, []cid.Cid{rec1.Revocation.Revoke, rec2.Revocation.Revoke}, inv.calls())
-	require.Equal(t, []did.DID{testRevoker, testRevoker}, inv.revokerCalls(), "each revocation is applied as its issuer's")
+	require.Equal(t, []did.DID{testAuthority, testAuthority}, inv.authorityCalls(), "each revocation is applied under its authority")
 
 	waitFor(t, func() bool {
 		cur, err := store.GetRevocationCursor(ctx)
@@ -412,12 +413,12 @@ func TestConsumerInvalidatesAndPersistsCursor(t *testing.T) {
 	})
 }
 
-// A record that names no issuer can't be matched to the chains it applies
+// A record that names no authority can't be matched to the chains it applies
 // to, so the consumer applies it to every chain holding the delegation.
-func TestConsumerAppliesARecordWithoutAnIssuerEverywhere(t *testing.T) {
+func TestConsumerAppliesARecordWithoutAnAuthorityEverywhere(t *testing.T) {
 	at := time.Date(2026, 8, 6, 12, 0, 1, 0, time.UTC)
 	unnamed := record(t, "dlg-1", at)
-	unnamed.Revocation.Issuer = did.Undef
+	unnamed.Revocation.Authority = did.Undef
 	named := record(t, "dlg-2", at.Add(time.Second))
 
 	inv := &fakeInvalidator{}
@@ -430,7 +431,7 @@ func TestConsumerAppliesARecordWithoutAnIssuerEverywhere(t *testing.T) {
 
 	waitFor(t, func() bool { return len(inv.calls()) == 2 })
 	require.Equal(t, []cid.Cid{unnamed.Revocation.Revoke, named.Revocation.Revoke}, inv.calls())
-	require.Equal(t, []did.DID{did.Undef, testRevoker}, inv.revokerCalls())
+	require.Equal(t, []did.DID{did.Undef, testAuthority}, inv.authorityCalls())
 	require.Zero(t, inv.clears(), "no key's caches are cleared wholesale")
 }
 
@@ -711,9 +712,9 @@ type cancelingInvalidator struct {
 	cancel context.CancelFunc
 }
 
-func (c *cancelingInvalidator) Revoke(revoked cid.Cid, revoker did.DID) []did.DID {
+func (c *cancelingInvalidator) Revoke(revoked cid.Cid, authority did.DID) []did.DID {
 	c.cancel()
-	return c.fakeInvalidator.Revoke(revoked, revoker)
+	return c.fakeInvalidator.Revoke(revoked, authority)
 }
 
 func TestConsumerAppliesNoRecordAfterItIsStopped(t *testing.T) {

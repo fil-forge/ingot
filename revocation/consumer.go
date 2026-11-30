@@ -83,14 +83,14 @@ type Source interface {
 }
 
 // Invalidator applies revocations to local authorization state (iam.Revoker
-// satisfies it). Revoke applies one, given the DID that issued it, or
-// did.Undef when the record names none, returning the access keys whose
-// caches it cleared, and must be idempotent: reconnects may re-deliver
-// records.
+// satisfies it). Revoke applies one, given its authority (the principal
+// whose authority revoked the delegation), or did.Undef when the record
+// names none, returning the access keys whose caches it cleared, and must be
+// idempotent: reconnects may re-deliver records.
 // ClearAll clears every access key's caches, for when revocations were missed
 // and there is no telling which keys they named.
 type Invalidator interface {
-	Revoke(revoked cid.Cid, revoker did.DID) []did.DID
+	Revoke(revoked cid.Cid, authority did.DID) []did.DID
 	ClearAll() int
 }
 
@@ -220,19 +220,19 @@ func (c *Consumer) Run(ctx context.Context) {
 			// A live stream means the endpoint is healthy — reset backoff.
 			bo.Reset()
 			rec := event.Revocation
-			if !rec.Issuer.Defined() {
-				// Without its issuer there is no telling which chains the
+			if !rec.Authority.Defined() {
+				// Without its authority there is no telling which chains the
 				// revocation applies to, so it is applied to every chain
 				// holding the delegation.
-				c.logger.Warn("revocation: record names no issuer, applying it to every chain",
+				c.logger.Warn("revocation: record names no authority, applying it to every chain",
 					zap.Stringer("revoke", rec.Revoke),
 					zap.Stringer("cause", rec.Cause))
 			}
-			keys := c.inv.Revoke(rec.Revoke, rec.Issuer)
+			keys := c.inv.Revoke(rec.Revoke, rec.Authority)
 			c.logger.Info("revocation: record processed",
 				zap.Stringer("revoke", rec.Revoke),
 				zap.Stringer("cause", rec.Cause),
-				zap.Stringer("issuer", rec.Issuer),
+				zap.Stringer("authority", rec.Authority),
 				zap.String("cursor", string(event.Cursor)),
 				zap.Int("keys_invalidated", len(keys)))
 			cur := registry.RevocationCursor{Token: string(event.Cursor)}

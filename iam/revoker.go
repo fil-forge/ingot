@@ -46,18 +46,19 @@ func (r *Revoker) ClearAll() int {
 	return n
 }
 
-// Revoke records that revoker revoked the delegation and clears the caches
-// of every access key whose proof store holds both it and a delegation
-// revoker issued, or holds it at all when revoker is did.Undef (see
+// Revoke records a revocation of the delegation under authority, the
+// principal whose authority revoked it, and clears the caches of every
+// access key whose proof store holds both the delegation and one authority
+// issued, or holds it at all when authority is did.Undef (see
 // [KeyProofs.InvalidateHolders]), returning the affected key DIDs. An empty
 // result means no cached chain could depend on the revocation, so there was
 // nothing to clear (Hilt remains authoritative for everything uncached), but
 // the revocation is remembered regardless, so a later authorize response
-// carrying the delegation with one from revoker is served without being
+// carrying the delegation with one authority issued is served without being
 // cached (see [DelegationCache.Add]). Idempotent: re-delivery of a
 // revocation clears nothing more.
-func (r *Revoker) Revoke(revoked cid.Cid, revoker did.DID) []did.DID {
-	affected := r.proofs.InvalidateHolders(revoked, revoker)
+func (r *Revoker) Revoke(revoked cid.Cid, authority did.DID) []did.DID {
+	affected := r.proofs.InvalidateHolders(revoked, authority)
 	for _, key := range affected {
 		// The verification-key cache is keyed by the accessKeyId — the key's
 		// did:key identifier with the prefix stripped (see
