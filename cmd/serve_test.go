@@ -15,6 +15,7 @@ import (
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
 	"github.com/fil-forge/libforge/identity"
 	"github.com/fil-forge/swarf/pkg/api"
+	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/multikey/ed25519"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/container"
@@ -91,6 +92,7 @@ func TestApp_StopSavesRevocationCursor(t *testing.T) {
 	rec := api.FirehoseRevocation{
 		Revoke:     cid.NewCidV1(cid.DagCBOR, mh),
 		Cause:      cid.NewCidV1(cid.DagCBOR, mh),
+		Authority:  did.MustParse("did:key:z6MkrZ1r5XBFZjBU34qyD8fueMbMRkKw17BZaq2ivKFjnz2z"),
 		RecordedAt: jsg.DagJsonTime(time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)),
 	}
 	var payload bytes.Buffer

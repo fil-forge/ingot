@@ -24,18 +24,24 @@ import (
 // mid-use; a caller already holding a *DelegationCache is unaffected by
 // eviction regardless.
 //
-// It also remembers every delegation CID a revocation named, for revokedTTL
-// past the last time Hilt served it. Hilt publishes a change's revocations
-// after the change commits, and an authorize response built just before the
-// change can arrive after them, carrying the grants the change revoked. Each
-// key's store refuses a batch naming this set (see [DelegationCache.Add]),
-// and the service then authorizes without caching, so the key returns to
-// Hilt until a response built after the change arrives. That response's
-// grants carry new CIDs (ucantone gives every delegation a random nonce).
+// It also remembers every delegation CID a revocation named, with the
+// authority of each revocation (the principal whose authority revoked it),
+// for revokedTTL past the last time Hilt served it (see [revocations]). A
+// revocation applies only to a chain in which its authority issued the
+// revoked delegation or one above it: anyone may publish a revocation, but
+// one from outside a chain changes nothing about that chain. Hilt publishes
+// a change's revocations after the change commits, and an authorize response
+// built just before the change can arrive after them, carrying the grants
+// the change revoked. Each key's store refuses a batch naming a delegation
+// revoked under the authority of an issuer in the store (see
+// [DelegationCache.Add]), and the service then authorizes
+// without caching, so the key returns to Hilt until a response built after
+// the change arrives. That response's grants carry new CIDs (ucantone gives
+// every delegation a random nonce).
 type KeyProofs struct {
 	mu      sync.Mutex
 	byKey   *gocache.Cache // access-key DID string → *DelegationCache
-	revoked *gocache.Cache // revoked delegation CID string → struct{}
+	revoked *revocations
 }
 
 // keyProofsIdleTTL is how long a key's cache survives with no access before
@@ -54,7 +60,7 @@ const revokedTTL = 48 * time.Hour
 func NewKeyProofs() *KeyProofs {
 	return &KeyProofs{
 		byKey:   gocache.New(keyProofsIdleTTL, keyProofsIdleTTL),
-		revoked: gocache.New(gocache.NoExpiration, cacheJanitorInterval),
+		revoked: newRevocations(),
 	}
 }
 
@@ -95,29 +101,39 @@ func (k *KeyProofs) ClearAll() int {
 	return n
 }
 
-// InvalidateHolders records link as revoked and drops every per-key proof
-// store holding the delegation with that CID, returning the affected
-// access-key DIDs. Dropping the whole store rather than the one entry is
-// deliberate: the store also holds the key's action sets, and a revocation
-// marks a change to what the key may do (a deleted key, or a bucket policy
-// rewrite that rotates the bucket's delegations), so neither its chains nor
-// its sets are worth trusting on the fast path — the key's next request falls
-// through to Hilt, which re-authorizes (or, for a deleted key, refuses). A
-// caller already holding the dropped
-// *DelegationCache (an in-flight request, or the uploader's ship authority)
-// can still use it, but no chain it assembles uses the revoked delegation,
-// so its chains over other subjects stay usable; the next For(key) starts a
-// fresh empty store. A link no store holds is still recorded: the
-// revocation may precede the response that would have cached it.
-func (k *KeyProofs) InvalidateHolders(link cid.Cid) []did.DID {
+// InvalidateHolders records a revocation of link under authority, and drops
+// every per-key proof store holding both the delegation with that CID and a
+// delegation authority issued, returning the affected access-key DIDs. An
+// authority of [did.Undef], one the revocation service did not name, drops
+// every store holding the delegation.
+//
+// A store that holds no delegation from authority has no chain the revocation
+// applies to. One that does may still have none, if authority's delegation sits
+// below the revoked one or in a different chain; dropping it costs the key one
+// trip to Hilt, and the chains themselves are checked exactly (see
+// [DelegationCache.ProofChain]).
+//
+// Dropping the whole store rather than the one entry is deliberate: the store
+// also holds the key's action sets, and a revocation marks a change to what
+// the key may do (a deleted key, or a bucket policy rewrite that rotates the
+// bucket's delegations), so neither its chains nor its sets are worth
+// trusting on the fast path — the key's next request falls through to Hilt,
+// which re-authorizes (or, for a deleted key, refuses). A caller already
+// holding the dropped *DelegationCache (an in-flight request, or the
+// uploader's ship authority) can still use it, but no chain it assembles
+// uses the revoked delegation where the revocation applies, so its chains
+// over other subjects stay usable; the next For(key) starts a fresh empty
+// store. A link no store holds is still recorded: the revocation may precede
+// the response that would have cached it.
+func (k *KeyProofs) InvalidateHolders(link cid.Cid, authority did.DID) []did.DID {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.revoked.Set(link.String(), struct{}{}, revokedTTL)
+	k.revoked.record(link, authority)
 	var affected []did.DID
 	// Items() already skips expired entries; expired stores are gone anyway.
 	for id, item := range k.byKey.Items() {
 		dc, ok := item.Object.(*DelegationCache)
-		if !ok || !dc.Contains(link) {
+		if !ok || !dc.Contains(link) || (authority.Defined() && !dc.HoldsIssuedBy(authority)) {
 			continue
 		}
 		key, err := did.Parse(id)

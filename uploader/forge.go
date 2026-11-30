@@ -142,9 +142,10 @@ func NewForge(cfg ForgeConfig) (*Forge, error) {
 // captureShipProofs records the proof store of ctx's request as the ship
 // authority for space (called on in-request writes), if background work may
 // borrow it (reqscope.BorrowableProofStore): the access key's own store,
-// whose chains skip any delegation revoked since it was captured. A write
-// authorized by a store only it may use, one holding a delegation known
-// revoked, leaves the space's earlier capture in place.
+// whose chains skip any delegation revoked since it was captured, where the
+// revocation applies to the chain. A write authorized by a store only it may
+// use, one holding a delegation known revoked, leaves the space's earlier
+// capture in place.
 func (u *Forge) captureShipProofs(ctx context.Context, space did.DID) {
 	store, ok := reqscope.BorrowableProofStore(ctx)
 	if !ok {
