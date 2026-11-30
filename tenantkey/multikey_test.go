@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"testing"
 
+	"github.com/multiformats/go-multibase"
+	"github.com/multiformats/go-multicodec"
+	"github.com/multiformats/go-varint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,7 +43,10 @@ func TestDecodePublicKey_RejectsOtherKeyTypes(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotX25519, "ed25519 key")
 	_, err = DecodePublicKey("not-multibase")
 	require.Error(t, err, "garbage decoded without error")
-	// Right codec, wrong length.
-	_, err = DecodePublicKey("z6LS")
-	require.Error(t, err, "truncated key decoded without error")
+	// Right codec, wrong length: the x25519-pub prefix and 31 key bytes.
+	// Built from bytes: a cut-short multibase string decodes to other bytes.
+	short, err := multibase.Encode(multibase.Base58BTC, append(varint.ToUvarint(uint64(multicodec.X25519Pub)), make([]byte, 31)...))
+	require.NoError(t, err)
+	_, err = DecodePublicKey(short)
+	require.ErrorIs(t, err, ErrNotX25519, "truncated key")
 }
