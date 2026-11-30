@@ -375,19 +375,24 @@ func TestHasherOffsets(t *testing.T) {
 }
 
 func TestParentCV(t *testing.T) {
-	// Two chunks: the root is the root-flagged parent of their CVs, and
-	// RootFromBlocks over the two chunk CVs must agree with the reference.
-	d := data(2 * ChunkSize)
-	l, _ := NewHasher(0)
-	l.Write(d[:ChunkSize])
-	r, _ := NewHasher(ChunkSize)
-	r.Write(d[ChunkSize:])
-	lc, rc := l.FinishRange().Subtrees[0].CV, r.FinishRange().Subtrees[0].CV
-	root, ok := RootFromBlocks([]CV{lc, rc})
-	require.True(t, ok, "RootFromBlocks over two chunks not ok")
-	require.Equal(t, CV(blake3.Sum256(d)), root, "RootFromBlocks over two chunks disagrees with the reference")
-	require.NotEqual(t, root, ParentCV(lc, rc), "a non-root parent must differ from the root")
-	require.Equal(t, lc[:], lc[:], "unreachable")
+	d := data(4 * ChunkSize)
+	var c [4]CV
+	for i := range c {
+		h, _ := NewHasher(int64(i) * ChunkSize)
+		h.Write(d[int64(i)*ChunkSize : int64(i+1)*ChunkSize])
+		c[i] = h.FinishRange().Subtrees[0].CV
+	}
+
+	// Two chunks: the root is the root-flagged parent of their CVs.
+	root, ok := RootFromBlocks(c[:2])
+	require.True(t, ok, "RootFromBlocks over two chunks")
+	require.Equal(t, CV(blake3.Sum256(d[:2*ChunkSize])), root, "RootFromBlocks over two chunks")
+
+	// Four chunks: ParentCV over each pair gives the two halves of the tree,
+	// and the root over the halves must agree with the reference.
+	root, ok = RootFromBlocks([]CV{ParentCV(c[0], c[1]), ParentCV(c[2], c[3])})
+	require.True(t, ok, "RootFromBlocks over two ParentCV halves")
+	require.Equal(t, CV(blake3.Sum256(d)), root, "RootFromBlocks over two ParentCV halves")
 }
 
 // TestOutboard checks the outboard against the Go Bao library: byte for byte
