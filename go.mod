@@ -18,7 +18,7 @@ require (
 	github.com/fil-forge/smelt v0.0.0-20261123163211-a0554b227952
 	github.com/fil-forge/swarf v0.0.1-0.20261110122649-1097d7d2f5aa
 	github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66
-	github.com/fil-forge/versitygw v0.0.0-20261130155000-d29792d029a5
+	github.com/fil-forge/versitygw v0.0.0-20261130160019-5dde923edf44
 	github.com/filecoin-project/go-fee v0.3.0
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/google/uuid v1.6.0
