@@ -32,7 +32,6 @@ import (
 	ucanerrors "github.com/fil-forge/ucantone/errors"
 	"github.com/fil-forge/ucantone/multikey/ed25519"
 	"github.com/fil-forge/ucantone/ucan"
-	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/fil-forge/ucantone/ucan/delegation"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -829,10 +828,6 @@ func (a *refusingAuthorizer) AuthorizeRequest(context.Context, s3.Request, ...hi
 	return nil, nil, errors.New("hilt consulted")
 }
 
-func (a *refusingAuthorizer) BucketInfo(context.Context, string, did.DID, ...hiltclient.MethodOption) (*s3bkt.InfoOK, ucan.Container, error) {
-	return nil, nil, errors.New("hilt consulted")
-}
-
 // httpRequestOf rebuilds the signed request as an *http.Request so it can be
 // driven through fiber exactly as the gateway would see it.
 func httpRequestOf(t *testing.T, req s3.Request) *http.Request {
@@ -988,22 +983,16 @@ func TestAuthorizeLocalRequiresTheKeysChain(t *testing.T) {
 	require.True(t, ok, "the key's chain authorizes locally even beside a longer-lived tenant one")
 }
 
-// recordingAuthorizer answers BucketInfo with the given container and counts
-// the calls.
-type recordingAuthorizer struct {
-	refusingAuthorizer
-	info  ucan.Container
-	asked int
+// grantFixture is a space whose root delegates to a tenant, which grants an
+// access key, which delegates to this instance's agent.
+type grantFixture struct {
+	accessKey, tenant, agent ucan.Issuer
+	space                    did.DID
+	root                     ucan.Delegation
 }
 
-func (a *recordingAuthorizer) BucketInfo(context.Context, string, did.DID, ...hiltclient.MethodOption) (*s3bkt.InfoOK, ucan.Container, error) {
-	a.asked++
-	return &s3bkt.InfoOK{}, a.info, nil
-}
-
-// A response whose tenant-issued chains are complete must still fetch the
-// links the access key's own chains lack, which the fast path needs.
-func TestCacheProofsFetchesTheKeysChainBesideACompleteTenantOne(t *testing.T) {
+func newGrantFixture(t *testing.T) grantFixture {
+	t.Helper()
 	accessKey, err := ed25519.GenerateIssuer()
 	require.NoError(t, err)
 	spaceIssuer, err := ed25519.GenerateIssuer()
@@ -1012,125 +1001,82 @@ func TestCacheProofsFetchesTheKeysChainBesideACompleteTenantOne(t *testing.T) {
 	require.NoError(t, err)
 	tenant, err := ed25519.GenerateIssuer()
 	require.NoError(t, err)
-	space := spaceIssuer.DID()
-
-	root, err := contentcmds.Retrieve.Delegate(spaceIssuer, tenant.DID(), space, delegation.WithNoExpiration())
+	root, err := contentcmds.Retrieve.Delegate(spaceIssuer, tenant.DID(), spaceIssuer.DID(), delegation.WithNoExpiration())
 	require.NoError(t, err)
-	mid, err := contentcmds.Retrieve.Delegate(tenant, accessKey.DID(), space, delegation.WithNoExpiration())
-	require.NoError(t, err)
-	keyLeaf, err := contentcmds.Retrieve.Delegate(accessKey, agent.DID(), space, delegation.WithExpiration(ucan.Now()+3600))
-	require.NoError(t, err)
-	tenantLeaf, err := contentcmds.Retrieve.Delegate(tenant, agent.DID(), space, delegation.WithExpiration(ucan.Now()+8*86400))
-	require.NoError(t, err)
-
-	// The authorize response: the key's leaf, and the tenant's leaf with the
-	// root it chains through. The tenant-to-key link comes from bucket info.
-	authz := &recordingAuthorizer{info: container.New(container.WithDelegations(root, mid))}
-	s := New(authz, NewKeyProofs(), NewVerificationKeyCache(), NewTenantCache())
-	store := s.proofs.For(accessKey.DID())
-	resp := container.New(container.WithDelegations(keyLeaf, tenantLeaf, root))
-	req := s3.Request{Method: "GET", URL: "/bkt/obj"}
-
-	require.True(t, s.cacheProofs(context.Background(), store, resp, req, accessKey.DID()))
-	require.Equal(t, 1, authz.asked, "the key's chain was incomplete, so bucket info must be fetched")
-	chain, _, err := store.ProofChainVia(context.Background(), agent.DID(), contentcmds.Retrieve.Command, space, accessKey.DID())
-	require.NoError(t, err)
-	require.Len(t, chain, 3, "the key's own chain is complete once bucket info is cached")
+	return grantFixture{accessKey: accessKey, tenant: tenant, agent: agent, space: spaceIssuer.DID(), root: root}
 }
 
-// A cached grant that expires before the response's leaf must be fetched
-// again: Hilt has issued the key its next grant by then, and the leaf's chain
-// should last as long as the leaf does.
-func TestCacheProofsFetchesAGrantThatOutlastsTheLeaf(t *testing.T) {
-	accessKey, err := ed25519.GenerateIssuer()
+// grant issues the tenant's grant to the key, lasting life.
+func (f grantFixture) grant(t *testing.T, life time.Duration) ucan.Delegation {
+	t.Helper()
+	d, err := contentcmds.Retrieve.Delegate(f.tenant, f.accessKey.DID(), f.space, delegation.WithExpiration(ucan.Now()+ucan.UnixTimestamp(life.Seconds())))
 	require.NoError(t, err)
-	spaceIssuer, err := ed25519.GenerateIssuer()
-	require.NoError(t, err)
-	agent, err := ed25519.GenerateIssuer()
-	require.NoError(t, err)
-	tenant, err := ed25519.GenerateIssuer()
-	require.NoError(t, err)
-	space := spaceIssuer.DID()
+	return d
+}
 
-	root, err := contentcmds.Retrieve.Delegate(spaceIssuer, tenant.DID(), space, delegation.WithNoExpiration())
+// leaf issues the key's delegation to the agent, lasting a day.
+func (f grantFixture) leaf(t *testing.T) ucan.Delegation {
+	t.Helper()
+	d, err := contentcmds.Retrieve.Delegate(f.accessKey, f.agent.DID(), f.space, delegation.WithExpiration(ucan.Now()+86400))
 	require.NoError(t, err)
-	expiring, err := contentcmds.Retrieve.Delegate(tenant, accessKey.DID(), space, delegation.WithExpiration(ucan.Now()+3600))
-	require.NoError(t, err)
-	renewed, err := contentcmds.Retrieve.Delegate(tenant, accessKey.DID(), space, delegation.WithExpiration(ucan.Now()+7*86400))
-	require.NoError(t, err)
-	keyLeaf, err := contentcmds.Retrieve.Delegate(accessKey, agent.DID(), space, delegation.WithExpiration(ucan.Now()+86400))
-	require.NoError(t, err)
+	return d
+}
 
-	authz := &recordingAuthorizer{info: container.New(container.WithDelegations(root, renewed))}
-	s := New(authz, NewKeyProofs(), NewVerificationKeyCache(), NewTenantCache())
-	store := s.proofs.For(accessKey.DID())
-	// The key's store holds the grant an earlier request fetched.
-	require.True(t, store.Add(root, expiring))
-	resp := container.New(container.WithDelegations(keyLeaf))
-	req := s3.Request{Method: "GET", URL: "/bkt/obj"}
+// A response carries the key's renewed grant beside one the store already
+// holds that expires before the leaf; the leaf's chain goes through the
+// renewed one.
+func TestChainsGoThroughTheGrantThatOutlastsTheLeaf(t *testing.T) {
+	f := newGrantFixture(t)
+	core, logs := observer.New(zap.WarnLevel)
+	s := New(&refusingAuthorizer{}, NewKeyProofs(), NewVerificationKeyCache(), NewTenantCache(), WithLogger(zap.New(core)))
+	store := s.proofs.For(f.accessKey.DID())
+	require.True(t, store.Add(f.root, f.grant(t, time.Hour)), "the grant an earlier response carried")
 
-	require.True(t, s.cacheProofs(context.Background(), store, resp, req, accessKey.DID()))
-	require.Equal(t, 1, authz.asked, "the cached grant expires before the leaf, so bucket info must be fetched")
-	chain, _, err := store.ProofChainVia(context.Background(), agent.DID(), contentcmds.Retrieve.Command, space, accessKey.DID())
+	renewed := f.grant(t, 7*24*time.Hour)
+	resp := []ucan.Delegation{f.leaf(t), f.root, renewed}
+	require.True(t, store.Add(resp...))
+	s.warnOfShortChains(context.Background(), store, resp, f.accessKey.DID())
+
+	chain, _, err := store.ProofChainVia(context.Background(), f.agent.DID(), contentcmds.Retrieve.Command, f.space, f.accessKey.DID())
 	require.NoError(t, err)
 	require.Len(t, chain, 3)
 	require.Equal(t, renewed.Link(), chain[1].Link(), "the chain goes through the grant that outlasts the leaf")
-
-	// With that grant cached, the next response's leaf needs no fetch.
-	next, err := contentcmds.Retrieve.Delegate(accessKey, agent.DID(), space, delegation.WithExpiration(ucan.Now()+86400))
-	require.NoError(t, err)
-	require.True(t, s.cacheProofs(context.Background(), store, container.New(container.WithDelegations(next)), req, accessKey.DID()))
-	require.Equal(t, 1, authz.asked)
+	require.Zero(t, logs.Len(), "nothing to warn of")
 }
 
-// When Hilt is late with a renewal, bucket info brings back the same expiring
-// grant. The request still succeeds, after one fetch, and the gateway warns
-// that the renewal is late.
-func TestCacheProofsWarnsWhenHiltsRenewalIsLate(t *testing.T) {
-	accessKey, err := ed25519.GenerateIssuer()
-	require.NoError(t, err)
-	spaceIssuer, err := ed25519.GenerateIssuer()
-	require.NoError(t, err)
-	agent, err := ed25519.GenerateIssuer()
-	require.NoError(t, err)
-	tenant, err := ed25519.GenerateIssuer()
-	require.NoError(t, err)
-	space := spaceIssuer.DID()
+// The gateway warns when the chain a response gives a leaf ends before it,
+// which means Hilt's renewal is late, or when a response gives a leaf no
+// chain at all. The request is authorized either way.
+func TestWarnOfShortChains(t *testing.T) {
+	t.Run("a chain that ends before its leaf: the renewal is late", func(t *testing.T) {
+		f := newGrantFixture(t)
+		core, logs := observer.New(zap.WarnLevel)
+		s := New(&refusingAuthorizer{}, NewKeyProofs(), NewVerificationKeyCache(), NewTenantCache(), WithLogger(zap.New(core)))
+		store := s.proofs.For(f.accessKey.DID())
 
-	root, err := contentcmds.Retrieve.Delegate(spaceIssuer, tenant.DID(), space, delegation.WithNoExpiration())
-	require.NoError(t, err)
-	expiring, err := contentcmds.Retrieve.Delegate(tenant, accessKey.DID(), space, delegation.WithExpiration(ucan.Now()+3600))
-	require.NoError(t, err)
-	keyLeaf, err := contentcmds.Retrieve.Delegate(accessKey, agent.DID(), space, delegation.WithExpiration(ucan.Now()+86400))
-	require.NoError(t, err)
+		resp := []ucan.Delegation{f.leaf(t), f.root, f.grant(t, time.Hour)}
+		require.True(t, store.Add(resp...))
+		s.warnOfShortChains(context.Background(), store, resp, f.accessKey.DID())
 
-	core, logs := observer.New(zap.WarnLevel)
-	authz := &recordingAuthorizer{info: container.New(container.WithDelegations(root, expiring))}
-	s := New(authz, NewKeyProofs(), NewVerificationKeyCache(), NewTenantCache(), WithLogger(zap.New(core)))
-	store := s.proofs.For(accessKey.DID())
-	require.True(t, store.Add(root, expiring))
-	req := s3.Request{Method: "GET", URL: "/bkt/obj"}
+		chain, _, err := store.ProofChainVia(context.Background(), f.agent.DID(), contentcmds.Retrieve.Command, f.space, f.accessKey.DID())
+		require.NoError(t, err)
+		require.Len(t, chain, 3, "the request still has a chain, through the expiring grant")
+		warned := logs.FilterMessageSnippet("renewal is late").All()
+		require.Len(t, warned, 1)
+		fields := warned[0].ContextMap()
+		require.Equal(t, f.accessKey.DID().String(), fields["access_key"])
+		require.Equal(t, f.space.String(), fields["subject"])
+	})
 
-	require.True(t, s.cacheProofs(context.Background(), store, container.New(container.WithDelegations(keyLeaf)), req, accessKey.DID()))
-	require.Equal(t, 1, authz.asked)
-	chain, _, err := store.ProofChainVia(context.Background(), agent.DID(), contentcmds.Retrieve.Command, space, accessKey.DID())
-	require.NoError(t, err)
-	require.Len(t, chain, 3, "the request still has a chain, through the expiring grant")
+	t.Run("no chain at all", func(t *testing.T) {
+		f := newGrantFixture(t)
+		core, logs := observer.New(zap.WarnLevel)
+		s := New(&refusingAuthorizer{}, NewKeyProofs(), NewVerificationKeyCache(), NewTenantCache(), WithLogger(zap.New(core)))
+		store := s.proofs.For(f.accessKey.DID())
 
-	warned := logs.FilterMessageSnippet("renewal is late").All()
-	require.Len(t, warned, 1)
-	fields := warned[0].ContextMap()
-	require.Equal(t, accessKey.DID().String(), fields["access_key"])
-	require.Equal(t, space.String(), fields["subject"])
-
-	// A response whose chain outlasts its leaf warns of nothing.
-	logs.TakeAll()
-	renewed, err := contentcmds.Retrieve.Delegate(tenant, accessKey.DID(), space, delegation.WithExpiration(ucan.Now()+7*86400))
-	require.NoError(t, err)
-	require.True(t, store.Add(renewed))
-	next, err := contentcmds.Retrieve.Delegate(accessKey, agent.DID(), space, delegation.WithExpiration(ucan.Now()+86400))
-	require.NoError(t, err)
-	require.True(t, s.cacheProofs(context.Background(), store, container.New(container.WithDelegations(next)), req, accessKey.DID()))
-	require.Equal(t, 1, authz.asked)
-	require.Zero(t, logs.Len())
+		resp := []ucan.Delegation{f.leaf(t)}
+		require.True(t, store.Add(resp...))
+		s.warnOfShortChains(context.Background(), store, resp, f.accessKey.DID())
+		require.Len(t, logs.FilterMessageSnippet("carries no chain").All(), 1)
+	})
 }
