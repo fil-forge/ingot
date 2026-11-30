@@ -14,7 +14,6 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/did/web"
 	"github.com/fil-forge/versitygw/auth"
-	"github.com/fil-forge/versitygw/metrics"
 	"github.com/fil-forge/versitygw/s3api"
 	"github.com/fil-forge/versitygw/s3event"
 	"github.com/fil-forge/versitygw/s3log"
@@ -723,10 +722,7 @@ func buildS3API(ctx context.Context, backend *s3frontend.Backend, cfg config.Ser
 	if err != nil {
 		return nil, fmt.Errorf("ingot: event sender: %w", err)
 	}
-	mm, err := metrics.NewManager(ctx, metrics.Config{})
-	if err != nil {
-		return nil, fmt.Errorf("ingot: metrics: %w", err)
-	}
+	mm := newRequestMetrics(otel.GetMeterProvider(), logger)
 
 	opts := []s3api.Option{
 		s3api.WithServerHeader(serverHeader),

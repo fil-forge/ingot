@@ -247,6 +247,14 @@ record nothing, though an object completed from copied parts is recorded:
 | `ingot.s3.object_size` | Sizes of the objects uploads committed, by `upload`: `single` (PutObject) or `multipart` (CompleteMultipartUpload). Bounds run from 1 KiB to 1 TiB |
 | `ingot.multipart.part_size` | Sizes of the parts UploadPart stored. Bounds run from 1 MiB to 4 GiB |
 
+Requests are counted by S3 operation, which Caddy's metrics cannot show
+because several operations share an HTTP method (PutObject, UploadPart and
+CopyObject are all `PUT`):
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.s3.requests` | S3 requests, by `action` (`PutObject`, `UploadPart`, ...) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx`). A request rejected before its operation is known (a malformed URL, or the concurrency limit's SlowDown) has `action` `unknown`; one rejected at authentication is counted under its operation. The health check and DID document are not counted |
+
 Object traffic is counted in body bytes. Copies stay inside Ingot and count
 as neither:
 

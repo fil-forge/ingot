@@ -319,7 +319,10 @@ Internal:
   no-ops. So are the catalog usage gauges (`ingot.catalog.*`: each bucket's
   shipped catalog bytes and how much was dead on arrival, labeled by space
   DID, never bucket name), which a `server.go` sweep refreshes every five
-  minutes from `registry.CatalogUsageStore`.
+  minutes from `registry.CatalogUsageStore`. The request counter
+  (`ingot.s3.requests`, by S3 action and status class) is versitygw's
+  `metrics.Manager` (`requestmetrics.go`), which versitygw calls once per S3
+  request, including the ones it rejects before routing.
   versitygw passes
   the backend the bare `*fasthttp.RequestCtx` as its context, so the
   middleware stores the span as a request user value under the trace API's
