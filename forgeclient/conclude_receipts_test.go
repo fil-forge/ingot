@@ -202,6 +202,13 @@ func (f *fakeSprue) conclude(req *binding.Request[*ucancmds.ConcludeArguments], 
 // concludeFixture stands up a client pointed at a fake upload service.
 func concludeFixture(t *testing.T) (*Client, *fakeSprue) {
 	t.Helper()
+	return concludeFixtureVia(t, func(rt http.RoundTripper) http.RoundTripper { return rt })
+}
+
+// concludeFixtureVia is concludeFixture with the client's invocations sent
+// through wrap(the fake upload service).
+func concludeFixtureVia(t *testing.T, wrap func(http.RoundTripper) http.RoundTripper) (*Client, *fakeSprue) {
+	t.Helper()
 	service := randomIssuer(t)
 	node := randomIssuer(t)
 	fake := &fakeSprue{node: node, acceptFor: map[cid.Cid]cid.Cid{}, reject: map[cid.Cid]bool{}, omit: map[cid.Cid]bool{}}
@@ -216,7 +223,7 @@ func concludeFixture(t *testing.T) (*Client, *fakeSprue) {
 
 	serviceURL := mustURL(t, "http://upload.example")
 	c, err := New(randomIssuer(t), service.DID(), *serviceURL,
-		WithUCANClientOptions(client.WithHTTPClient(&http.Client{Transport: srv})),
+		WithUCANClientOptions(client.WithHTTPClient(&http.Client{Transport: wrap(srv)})),
 		WithReceiptsClient(receipt_client.NewClient(serviceURL.JoinPath("/receipt/"),
 			receipt_client.WithHTTPClient(&http.Client{Transport: fake}))))
 	require.NoError(t, err)

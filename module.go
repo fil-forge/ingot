@@ -49,6 +49,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"net/url"
 
 	"github.com/fil-forge/libforge/identity"
@@ -277,7 +278,8 @@ func provideTokenStore(cfg config.Config) (tokenstore.Store, error) {
 
 // provideForgeClient builds the edge-client to the upload service (sprue):
 // the agent identity issues invocations, the token store supplies proofs.
-// Invocations and receipt polls go through the tracing HTTP client.
+// Invocations and receipt polls go through the tracing HTTP transport,
+// retried while the upload service is unreachable.
 func provideForgeClient(cfg config.Config, id identity.Identity, store tokenstore.Store, logger *zap.Logger) (*forgeclient.Client, error) {
 	sprueURL, err := url.Parse(cfg.UploadServiceURL)
 	if err != nil {
@@ -294,12 +296,16 @@ func provideForgeClient(cfg config.Config, id identity.Identity, store tokenstor
 			return nil, fmt.Errorf("ingot: parse upload_receipts_url: %w", err)
 		}
 	}
-	httpClient := tracing.NewHTTPClient()
+	// Both ride out the upload service's deploys (see RetryTransport). Only
+	// invocations require a UCAN answer: the receipt API answers a receipt it
+	// does not have yet with a plain 404.
+	invocationClient := &http.Client{Transport: forgeclient.NewRetryTransport(tracing.NewTransport())}
+	receiptClient := &http.Client{Transport: &forgeclient.RetryTransport{Base: tracing.NewTransport()}}
 	return forgeclient.New(id, sprueDID, *sprueURL,
 		forgeclient.WithTokenStore(store),
 		forgeclient.WithLogger(logger),
-		forgeclient.WithUCANClientOptions(ucanclient.WithHTTPClient(httpClient)),
-		forgeclient.WithReceiptsClient(receipt.NewClient(rcptURL, receipt.WithHTTPClient(httpClient))),
+		forgeclient.WithUCANClientOptions(ucanclient.WithHTTPClient(invocationClient)),
+		forgeclient.WithReceiptsClient(receipt.NewClient(rcptURL, receipt.WithHTTPClient(receiptClient))),
 	)
 }
 

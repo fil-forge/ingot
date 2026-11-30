@@ -262,7 +262,9 @@ Internal:
   its own.
 - **`forgeclient/`** — carried-from-guppy sprue edge client: `/blob/add`
   (with a deferrable conclude, or by digest code for a streamed blob), `/ucan/conclude`, `/blob/abort`,
-  `/blob/remove`, `/index/add`, receipt polling. The `/access` login and
+  `/blob/remove`, `/index/add`, receipt polling; `retry.go` (Ingot's own,
+  not carried) retries the calls through sprue's deploys and names the HTTP
+  status of an answer it cannot decode. The `/access` login and
   `/provider/add` flows are dormant (no CLI drives them).
 - **`revocation/`** — the Swarf firehose consumer (optional,
   `revocation_service_url`/`_did`): streams UCAN revocations, records each

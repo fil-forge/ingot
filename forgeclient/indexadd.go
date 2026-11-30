@@ -56,6 +56,7 @@ func (c *Client) IndexAdd(ctx context.Context, space did.DID, indexCID cid.Cid, 
 		space,
 		&indexcmds.AddArguments{Index: indexCID},
 		invocation.WithAudience(c.serviceID),
+		withValidity(),
 		invocation.WithMetadata(datamodel.Map{
 			"retrievalAuth": append(retrievalProofLinks, retrievalAuth.Link()),
 		}),

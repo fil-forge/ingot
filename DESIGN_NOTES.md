@@ -169,6 +169,21 @@ at PUT time or a sealed catalog CAR from a `queue-bucket.ship`:
    range are recorded locally (`blob_locations` and `shard_inclusions`)
    before the segment is marked shipped.
 
+Sprue runs as a single instance, so each of its deploys leaves its load
+balancer with nothing to route to for several seconds (14 seconds on 2026-11-30),
+and every call gets an HTML 503 page. `forgeclient.RetryTransport` sends
+an invocation or a receipt poll again while the answer is a 502, 503 or
+504, with exponential backoff (500 ms doubling to 8 s, each delay jittered
+to between half and all of it) for up to 45 seconds or the request's
+deadline. Each attempt resends the same bytes, so the invocation keeps its
+CID and sprue answers a repeat of a call it already ran from that call's
+receipt; the invocations to sprue are valid for two minutes rather than
+ucantone's 30 seconds so that a late attempt is not expired. Any other
+answer to an invocation that is neither 2xx nor DAG-CBOR fails with an
+error naming the HTTP status and content type. The PUT to piri (step 2)
+streams the body and is never retried in the request; a failed PUT fails
+the S3 request.
+
 Multipart parts stop after step 2 (**parked**: durable, unaccepted) and
 each blob's `queue-space-shard.accept`, queued by the upload's
 `queue-multipart-upload.accept`, runs steps 3 and 4 in the background
