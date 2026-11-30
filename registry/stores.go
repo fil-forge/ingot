@@ -335,8 +335,12 @@ type IntentStore interface {
 	HasIntent(ctx context.Context, digest multihash.Multihash) (bool, error)
 	// StalledBytes sums the sizes of 'uploading' intents whose state last
 	// changed before before: bodies whose upload has outlasted any live
-	// request, which nothing reclaims.
+	// request, until their release reclaims them.
 	StalledBytes(ctx context.Context, before time.Time) (int64, error)
+	// StalledIntents lists up to limit of the 'uploading' intents whose
+	// state last changed before before, oldest first: the uploads
+	// StalledBytes sums, for the sweep that queues their releases.
+	StalledIntents(ctx context.Context, before time.Time, limit int) ([]UploadIntent, error)
 }
 
 // LocationStore is the local blob-location table (§8, appliance topology):

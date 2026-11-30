@@ -165,6 +165,23 @@ func (r *Postgres) StalledBytes(ctx context.Context, before time.Time) (int64, e
 	return n, nil
 }
 
+func (r *Postgres) StalledIntents(ctx context.Context, before time.Time, limit int) ([]UploadIntent, error) {
+	// The state literal matches the partial index upload_intents_stalled_idx,
+	// as in StalledBytes.
+	rows, err := r.pool.Query(ctx,
+		`SELECT `+intentColumns+`
+		   FROM ingot.upload_intents i
+		  WHERE i.state = 'uploading'
+		    AND i.updated_at < $1
+		  ORDER BY i.updated_at
+		  LIMIT $2`,
+		before, limit)
+	if err != nil {
+		return nil, fmt.Errorf("registry: list stalled intents: %w", err)
+	}
+	return scanIntents(rows)
+}
+
 // intentColumns is the column list scanIntents reads, qualified for the
 // alias i (unqualified names resolve against it too).
 const intentColumns = `i.space, i.digest, i.size, i.state, i.bucket, i.updated_at`

@@ -312,8 +312,10 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 // bodyMD5Source); ingest reads it after the body and stamps it onto Body.MD5.
 //
 // On any error the blobs already streamed are left for the provider's
-// expiry, and the references already taken for their expiry; no manifest is
-// written, so no catalog entry ever references a non-durable blob.
+// expiry, and the references already taken for their expiry; a blob whose
+// own add failed after its conclude was sent is released at once
+// (spaceshardqueue.Queue.Add). No manifest is written, so no catalog entry
+// ever references a non-durable blob.
 //
 // size is the body's declared length (see splitBody); plaintext stores the
 // body as received (see storesPlaintext).

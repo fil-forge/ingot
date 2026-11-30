@@ -109,7 +109,10 @@ func (s LocalBlobSweepStats) LogFields() []zap.Field {
 //
 // Every run also sums the bodies whose upload has stalled: intents still
 // uploading an hour after their last state change, which no live request
-// holds that long. The stalled_bytes gauge reports the sum.
+// holds that long. The stalled_bytes gauge reports the sum. On the orphan
+// pass's cadence, the sweep queues a release of each stalled upload that has
+// none pending (spaceshardqueue.Queue.ReleaseStalled), which removes the blob
+// from the network, should the provider hold it, and drops the intent.
 //
 // Called periodically by the daemon's local blob sweeper, and directly by tests.
 func (b *Backend) SweepLocalBlobs(ctx context.Context) (LocalBlobSweepStats, error) {
@@ -150,7 +153,8 @@ func (b *Backend) SweepLocalBlobs(ctx context.Context) (LocalBlobSweepStats, err
 		b.overBudgetWarned = false
 		b.timeLimitLogged = false
 	}
-	if b.lastOrphanPass.IsZero() || now.Sub(b.lastOrphanPass) >= orphanPassInterval {
+	hourly := b.lastOrphanPass.IsZero() || now.Sub(b.lastOrphanPass) >= orphanPassInterval
+	if hourly {
 		orphanCtx, cancel := context.WithTimeout(ctx, orphanPassTimeLimit)
 		orphanCtx, span := tracing.Start(orphanCtx, "local_blobs.orphan_pass")
 		files, bytes, err := b.removeOrphans(orphanCtx, now)
@@ -174,6 +178,13 @@ func (b *Backend) SweepLocalBlobs(ctx context.Context) (LocalBlobSweepStats, err
 				zap.Int64("bytes", bytes))
 		case err != nil:
 			errs = append(errs, fmt.Errorf("s3frontend: local blob orphan pass: %w", err))
+		}
+	}
+	if hourly {
+		if n, err := b.blobs.ReleaseStalled(ctx, now.Add(-stalledUploadAge)); err != nil {
+			errs = append(errs, fmt.Errorf("s3frontend: release stalled uploads: %w", err))
+		} else if n > 0 {
+			b.logger.Info("queued the releases of stalled uploads", zap.Int("uploads", n))
 		}
 	}
 	// The stalled_bytes gauge reads this sum, so the metric callback never

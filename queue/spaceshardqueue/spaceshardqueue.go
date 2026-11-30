@@ -545,6 +545,9 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 		// A release of the blob ran, or waited to retry, past the limit.
 		return uuid.Nil, ErrBusy
 	case err != nil:
+		if mode == Streamed {
+			q.releaseStranded(ctx, space, digest, release)
+		}
 		return uuid.Nil, err
 	}
 	res, err := decodeAddResult(out)
@@ -555,6 +558,91 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 		q.abandon(ctx, space, *sb)
 	}
 	return res.ref, nil
+}
+
+// releaseStranded queues, due at once, the release of a streamed blob whose
+// add failed after recording its intent as uploading (addConclude): the
+// conclude failed, or recording its outcome did. The add's failure discarded
+// the write's pending reference and that reference's expiry, so nothing else
+// would ever release the blob, and the provider may hold it: the upload
+// service can accept a conclude whose answer is then lost. The release
+// removes the blob from the network and drops the intent. It carries the
+// write's authority, and runs after the request has gone, so it is queued
+// with a context of its own. A release this fails to queue is left to
+// ReleaseStalled.
+func (q *Queue) releaseStranded(ctx context.Context, space did.DID, digest multihash.Multihash, release ReleaseTask) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeLimit)
+	defer cancel()
+	in, err := q.intents.GetIntent(ctx, space, digest)
+	switch {
+	case errors.Is(err, registry.ErrNotFound):
+		return // the add failed before it recorded the intent
+	case err != nil:
+		q.logger.Warn("queuing the release of a failed upload: lookup intent failed; the stalled upload sweep queues it",
+			zap.Stringer("space", space), zap.String("digest", hex.EncodeToString(digest)), zap.Error(err))
+		return
+	case in.State != registry.IntentUploading:
+		return // the provider's acceptance was recorded, or the add never sent a conclude
+	}
+	spec, err := release.Spec(space, digest, registry.DueNow())
+	if err == nil {
+		_, err = q.tasks.Submit(ctx, spec)
+	}
+	if err != nil {
+		q.logger.Warn("queuing the release of a failed upload failed; the stalled upload sweep queues it",
+			zap.Stringer("space", space), zap.String("digest", hex.EncodeToString(digest)), zap.Error(err))
+	}
+}
+
+// stalledSweepLimit is the most stalled uploads one ReleaseStalled pass
+// queues releases for; the rest wait for the next pass.
+const stalledSweepLimit = 1000
+
+// ReleaseStalled queues, due at once, a release of every upload left
+// uploading since before (see registry.IntentStore.StalledIntents), up to
+// stalledSweepLimit of them, and returns how many it queued. A blob with a
+// release pending already is left to that one: a release waiting to retry is
+// not replaced by a new submission, so each pass would otherwise add another.
+//
+// It reclaims what releaseStranded could not queue, and uploads stranded
+// before it existed or by a crash between an add's conclude and its commit.
+// The releases carry no authority of their own: they run with the space's
+// captured authority, from its latest write, and a release that finds none
+// retries until a write to the space brings one. A stalled upload no live
+// add holds: an add records its outcome within its request, and one still
+// running holds the blob's subject, which the release waits for, then finds
+// the add's pending reference and does nothing.
+func (q *Queue) ReleaseStalled(ctx context.Context, before time.Time) (int, error) {
+	stalled, err := q.intents.StalledIntents(ctx, before, stalledSweepLimit)
+	if err != nil {
+		return 0, err
+	}
+	if len(stalled) == 0 {
+		return 0, nil
+	}
+	subjects := make([]string, len(stalled))
+	for i, in := range stalled {
+		subjects[i] = Subject(in.Space, in.Digest)
+	}
+	pending, err := q.tasks.Pending(ctx, Name, subjects, taskrunner.WithActions(ReleaseAction))
+	if err != nil {
+		return 0, fmt.Errorf("spaceshardqueue: pending releases of stalled uploads: %w", err)
+	}
+	var specs []taskrunner.Spec
+	for i, in := range stalled {
+		if len(pending[subjects[i]]) > 0 {
+			continue
+		}
+		spec, err := ReleaseTask{}.Spec(in.Space, in.Digest, registry.DueNow())
+		if err != nil {
+			return 0, err
+		}
+		specs = append(specs, spec)
+	}
+	if _, err := q.tasks.SubmitAll(ctx, specs); err != nil {
+		return 0, fmt.Errorf("spaceshardqueue: queue releases of stalled uploads: %w", err)
+	}
+	return len(specs), nil
 }
 
 // runAdd is queue-space-shard.add: it makes the write's blob durable for the
@@ -898,10 +986,10 @@ func parkedBlob(digest multihash.Multihash, park *registry.BlobPark) (uploader.U
 //
 // The location is written first, so a failure between the two writes leaves
 // the intent in its earlier state with a location row, never accepted
-// without one. An intent left uploading counts as a stalled upload, and a
-// release of it, if one runs, finds the location and removes the blob from
-// the provider. An accepted intent with no location is neither evictable nor
-// counted as stalled.
+// without one. An intent left uploading counts as a stalled upload, whose
+// release (releaseStranded, or ReleaseStalled after an hour) finds the
+// location and removes the blob from the provider. An accepted intent with no
+// location is neither evictable nor counted as stalled.
 func (q *Queue) recordAccepted(ctx context.Context, space did.DID, digest multihash.Multihash, loc uploader.BlobLocation) error {
 	if err := q.locations.PutLocation(ctx, registry.BlobLocation{
 		Space:    space,

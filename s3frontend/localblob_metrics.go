@@ -78,7 +78,7 @@ func registerLocalBlobGauges(meter metric.Meter, b *Backend) (metric.Registratio
 		return nil, err
 	}
 	stalled, err := meter.Int64ObservableGauge("ingot.local_blobs.stalled_bytes", metric.WithUnit("By"),
-		metric.WithDescription("Bytes of bodies whose upload has stalled, by state: uploading (may have reached its provider) for over an hour; a provider expires an allocation never concluded within a day, and one accepted before a crash stays until reconciled"))
+		metric.WithDescription("Bytes of bodies whose upload has stalled, by state: uploading (may have reached its provider) for over an hour, which the local blob sweeper queues releases of every hour; growth that stays means those releases are failing"))
 	if err != nil {
 		return nil, err
 	}
