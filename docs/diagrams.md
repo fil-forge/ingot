@@ -54,7 +54,7 @@ flowchart LR
     idx["indexing-service"]
 
     client -->|"S3 REST"| ingot
-    ingot -->|"/s3/request/authorize (every request on a local-cache miss)<br/>/s3/bucket/info (lazy chain completion)<br/>/s3/bucket/create, delete, list<br/>/s3/bucket/policy (?policy, the signed request)<br/>/s3/usage/report (egress counts, on ingot's own authority)"| hilt
+    ingot -->|"/s3/request/authorize (every request on a local-cache miss)<br/>/s3/bucket/create, delete, list<br/>/s3/bucket/policy (?policy, the signed request)<br/>/s3/usage/report (egress counts, on ingot's own authority)"| hilt
     ingot -->|"/blob/add, /ucan/conclude, GET /receipt/:task<br/>/blob/abort, /blob/remove, /index/add"| sprue
     ingot -->|"HTTP PUT blob bytes (allocated URL)"| piri
     ingot -->|"content/retrieve (UCAN, on read miss)"| piri
@@ -942,7 +942,7 @@ flowchart TB
         ak -->|"re-delegation per authorize<br/>(expires next UTC midnight)"| agent
     end
 
-    hilt["hilt did:web:hilt"] -->|"/s3/request/authorize and<br/>/s3/bucket/info responses"| kp
+    hilt["hilt did:web:hilt"] -->|"/s3/request/authorize<br/>responses"| kp
     hilt -->|"the same, for a listing the<br/>command signs with an access key"| walk
 
     subgraph stores["proof stores"]
@@ -1062,11 +1062,11 @@ sequenceDiagram
         end
     else hilt authorize
         I->>H: /s3/request/authorize (the signed request)
-        H-->>I: account, derived SigV4 key,<br/>effective action set, fresh delegations
-        I->>K: cacheProofs (re-delegations, bucket info<br/>per bucket) + the action set, keyed by each bucket hilt named<br/>(the addressed bucket and a copy's source)
-        opt chain incomplete
-            I->>H: /s3/bucket/info
-            I->>K: cache the bucket chain
+        H-->>I: account, derived SigV4 key,<br/>effective action set, fresh delegations<br/>and the chain from each bucket they rest on
+        alt response names a revoked delegation
+            I->>I: authorize this request from it,<br/>cache nothing
+        else
+            I->>K: delegations + the action set, keyed by each bucket hilt named<br/>(the addressed bucket and a copy's source)
         end
     end
     I-->>G: auth.Account with SigningKey (RoleAdmin)
@@ -1097,7 +1097,7 @@ sequenceDiagram
   leaves in a reqscope holder, and a GET's JSON content type.
 
 Sources: `iam/service.go` (GetUserAccountForRequest, authorizeLocal,
-cacheProofs, mapAuthError), `iam/proofcache.go` (PutPermissions, Permits),
+warnOfShortChains, mapAuthError), `iam/proofcache.go` (PutPermissions, Permits),
 `server.go` (buildS3API middleware, policyHeaders), `s3frontend/policy.go`.
 Review when `iam/`, `s3frontend/policy.go` or the hilt client changes.
 
