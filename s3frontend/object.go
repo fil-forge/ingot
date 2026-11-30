@@ -286,6 +286,7 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 	}
 
 	size := mf.Body.Size
+	b.transferMetrics.recordObject(ctx, size, false)
 	out := s3response.PutObjectOutput{
 		ETag:                 mf.QuotedETag(),
 		Size:                 &size,

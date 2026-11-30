@@ -238,6 +238,14 @@ blob by a `queue-space-shard.accept` task the upload's
 | `ingot.multipart.accept_passes` | Part blobs concluded, by `outcome`: `accepted` or `failed` (the blob's accept retries; a timed-out conclude included) |
 | `ingot.multipart.complete_deferred` | CompleteMultipartUpload requests answered OperationAborted because the parts' accepts did not finish in time. Botocore clients (the AWS CLI) treat that as a failed upload |
 
+Upload sizes are histograms, with bucket bounds at powers of 4. Failed
+uploads, copies and a repeated CompleteMultipartUpload record nothing:
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.s3.object_size` | Sizes of the objects uploads committed, by `upload`: `single` (PutObject) or `multipart` (CompleteMultipartUpload). Bounds run from 1 KiB to 1 TiB |
+| `ingot.multipart.part_size` | Sizes of the parts UploadPart stored. Bounds run from 1 MiB to 4 GiB |
+
 Object traffic is counted in body bytes. Copies stay inside Ingot and count
 as neither:
 
