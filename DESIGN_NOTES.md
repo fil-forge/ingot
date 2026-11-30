@@ -147,7 +147,8 @@ full lifecycle):
   queues a `queue-bucket.ship` on the bucket's subject. The ship sends the
   bucket's unshipped sealed segments oldest first, stops at the first
   failure and fails the task, which retries with no attempt limit (1 s
-  doubling to 5 minutes). A ship and the bucket's commits share the subject,
+  doubling to 5 minutes, each delay a random time between half and all of
+  that, so ships that failed together do not reach the provider at once). A ship and the bucket's commits share the subject,
   so no commit journals blocks under a segment while that segment ships.
 - **The catalog is location-free**: manifests and MST nodes reference
   content by CID only; byte location resolves at read time through the
@@ -247,8 +248,9 @@ the same bytes recorded since by another write names another allocation,
 and stays for its own conclude. A failed conclude fails the blob's accept,
 and nothing it wrote is recorded; the retry concludes again, which the
 upload service treats as a repeat. A blob's accept retries with no attempt
-limit, from 5 s, doubling, up to 5 minutes (`acceptRetry`), as does the
-upload's accept that queues it: once the client has sent its last part
+limit, from 5 s, doubling, up to 5 minutes, each delay jittered to between
+half and all of that (`acceptRetry`), as does the upload's accept that
+queues it, without jitter: once the client has sent its last part
 nothing else queues an accept again, and a provider expires an allocation
 that is not accepted within a day. The retries end when the conclude
 succeeds, or when the blob's park or its references go, as an abort takes
