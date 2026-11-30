@@ -421,20 +421,20 @@ func TestValidate_AcceptsZeroBucketQueueWorkersAsTheDefault(t *testing.T) {
 	require.NoError(t, cfg.Validate(), "Validate")
 }
 
-func TestLoad_BlobPutIdleConnsFromEnv(t *testing.T) {
-	t.Setenv("INGOT_BLOB_PUT_IDLE_CONNS", "256")
+func TestLoad_BlobPutMaxIdleConnsPerHostFromEnv(t *testing.T) {
+	t.Setenv("INGOT_BLOB_PUT_MAX_IDLE_CONNS_PER_HOST", "256")
 	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(cfgFile, []byte("data_dir: /any-dir\n"), 0o600), "write config")
 	cfg, err := Load(cfgFile)
 	require.NoError(t, err, "Load")
-	require.Equal(t, 256, cfg.BlobPutIdleConns, "blob_put_idle_conns")
+	require.Equal(t, 256, cfg.BlobPutMaxIdleConnsPerHost, "blob_put_max_idle_conns_per_host")
 }
 
-func TestValidate_RejectsNegativeBlobPutIdleConns(t *testing.T) {
+func TestValidate_RejectsNegativeBlobPutMaxIdleConnsPerHost(t *testing.T) {
 	cfg := validConfig(t)
-	cfg.BlobPutIdleConns = -1
+	cfg.BlobPutMaxIdleConnsPerHost = -1
 	err := cfg.Validate()
-	require.ErrorContains(t, err, "blob_put_idle_conns -1: must not be negative")
+	require.ErrorContains(t, err, "blob_put_max_idle_conns_per_host -1: must not be negative")
 }
 
 func TestValidate_PprofAddr(t *testing.T) {

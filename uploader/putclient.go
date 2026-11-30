@@ -6,12 +6,12 @@ import (
 	"github.com/fil-forge/ingot/internal/tracing"
 )
 
-// DefaultPutIdleConns is how many idle connections the PUT transport keeps to
-// one storage provider when the caller picks none. It is sized for a gateway
-// writing to several providers, each taking a share of the concurrent PUTs; a
-// gateway writing to one busy provider sets the blob_put_idle_conns option
-// higher.
-const DefaultPutIdleConns = 32
+// DefaultPutMaxIdleConnsPerHost is how many idle connections the PUT
+// transport keeps to each host when the caller picks none. It is sized for a
+// gateway writing to several providers, each taking a share of the concurrent
+// PUTs; a gateway writing to one busy provider sets the
+// blob_put_max_idle_conns_per_host option higher.
+const DefaultPutMaxIdleConnsPerHost = 32
 
 // NewPutClient returns the HTTP client for the blob PUTs to storage providers:
 // traced like every outbound client, over NewPutTransport.
@@ -30,12 +30,12 @@ func NewPutClient(idleConnsPerHost int) *nethttp.Client {
 // drains. Over HTTP/1.1 each PUT in flight has a connection of its own.
 //
 // It keeps up to idleConnsPerHost idle connections per host (0 picks
-// DefaultPutIdleConns), where http.DefaultTransport keeps 2, so each PUT
+// DefaultPutMaxIdleConnsPerHost), where http.DefaultTransport keeps 2, so each PUT
 // reuses a connection a finished one left instead of opening a new TCP
 // connection and TLS session. There is no total limit across hosts.
 func NewPutTransport(idleConnsPerHost int) *nethttp.Transport {
 	if idleConnsPerHost == 0 {
-		idleConnsPerHost = DefaultPutIdleConns
+		idleConnsPerHost = DefaultPutMaxIdleConnsPerHost
 	}
 	transport := nethttp.DefaultTransport.(*nethttp.Transport).Clone()
 	var protocols nethttp.Protocols

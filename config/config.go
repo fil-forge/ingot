@@ -75,13 +75,15 @@ type Config struct {
 	// ReadCacheBytes bounds the in-memory block cache fronting the
 	// network-backed read tier. 0 -> default (256 MiB); negative -> disabled.
 	ReadCacheBytes int64 `mapstructure:"read_cache_bytes" yaml:"read_cache_bytes"`
-	// BlobPutIdleConns is how many idle connections the blob PUT client keeps
-	// to each storage provider, for later PUTs to reuse instead of opening a
-	// new TCP connection and TLS session. A PUT beyond it closes its
-	// connection when it finishes; it does not limit concurrent PUTs. Set it
-	// near the peak number of concurrent PUTs to one provider. 0 -> default
-	// (uploader.DefaultPutIdleConns, 32); negative is an error.
-	BlobPutIdleConns int `mapstructure:"blob_put_idle_conns" yaml:"blob_put_idle_conns"`
+	// BlobPutMaxIdleConnsPerHost is how many idle connections the blob PUT
+	// client keeps to each host, that is to each storage provider's
+	// hostname, for later PUTs to reuse instead of opening a new TCP
+	// connection and TLS session (Go's http.Transport.MaxIdleConnsPerHost).
+	// A PUT beyond it closes its connection when it finishes; it does not
+	// limit concurrent PUTs. Set it near the peak number of concurrent PUTs
+	// to one host. 0 -> default (uploader.DefaultPutMaxIdleConnsPerHost, 32);
+	// negative is an error.
+	BlobPutMaxIdleConnsPerHost int `mapstructure:"blob_put_max_idle_conns_per_host" yaml:"blob_put_max_idle_conns_per_host"`
 	// UploadServiceURL / UploadServiceDID address the Forge upload service
 	// (sprue): the control-plane peer ingot invokes /blob/add, /ucan/conclude,
 	// and /index/add against as a guppy-style edge client.
@@ -619,8 +621,8 @@ func (c *Config) Validate() error {
 	if c.DataDir == "" {
 		errs = multierr.Append(errs, errors.New("data_dir is required"))
 	}
-	if c.BlobPutIdleConns < 0 {
-		errs = multierr.Append(errs, fmt.Errorf("blob_put_idle_conns %d: must not be negative (0 means the default)", c.BlobPutIdleConns))
+	if c.BlobPutMaxIdleConnsPerHost < 0 {
+		errs = multierr.Append(errs, fmt.Errorf("blob_put_max_idle_conns_per_host %d: must not be negative (0 means the default)", c.BlobPutMaxIdleConnsPerHost))
 	}
 	if c.TaskWorkers.Bucket < 0 {
 		errs = multierr.Append(errs, fmt.Errorf("task_workers.bucket %d: must not be negative", c.TaskWorkers.Bucket))
