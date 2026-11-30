@@ -123,8 +123,9 @@ func TestInvalidatedStoreSkipsRevoked(t *testing.T) {
 }
 
 // TestRequestScopedStoreKeepsRevoked: a request authorized from a response
-// Hilt served after a failed commit still needs that response's delegations
-// for its onward retrieval, so a store built outside KeyProofs adds them.
+// that arrived after the revocation of its grants still needs that
+// response's delegations for its onward retrieval, so a store built outside
+// KeyProofs adds them.
 func TestRequestScopedStoreKeepsRevoked(t *testing.T) {
 	kp := iam.NewKeyProofs()
 	dlg, _ := grant(t)
