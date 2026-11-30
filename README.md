@@ -239,7 +239,8 @@ blob by a `queue-space-shard.accept` task the upload's
 | `ingot.multipart.complete_deferred` | CompleteMultipartUpload requests answered OperationAborted because the parts' accepts did not finish in time. Botocore clients (the AWS CLI) treat that as a failed upload |
 
 Upload sizes are histograms, with bucket bounds at powers of 4. Failed
-uploads, copies and a repeated CompleteMultipartUpload record nothing:
+uploads, CopyObject, UploadPartCopy and a repeated CompleteMultipartUpload
+record nothing, though an object completed from copied parts is recorded:
 
 | Metric | Meaning |
 | -- | -- |
