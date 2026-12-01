@@ -74,6 +74,8 @@ type Deps struct {
 	AddWait         time.Duration
 	AttemptLimit    time.Duration
 	ConcludeTimeout time.Duration
+	// StalledPage replaces stalledPage (zero keeps it).
+	StalledPage int
 }
 
 // Queue runs queue-space-shard.
@@ -94,6 +96,7 @@ type Queue struct {
 	addWait         time.Duration
 	attemptLimit    time.Duration
 	concludeTimeout time.Duration
+	stalledPage     int
 }
 
 // New registers the queue-space-shard handlers with r: a write's add and its
@@ -117,6 +120,7 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		addWait:         cmp.Or(d.AddWait, defaultAddWait),
 		attemptLimit:    cmp.Or(d.AttemptLimit, defaultAttemptLimit),
 		concludeTimeout: cmp.Or(d.ConcludeTimeout, defaultConcludeTimeout),
+		stalledPage:     cmp.Or(d.StalledPage, stalledPage),
 	}
 	if q.concluded == nil {
 		q.concluded = func(context.Context, error) {}
@@ -561,15 +565,20 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 }
 
 // releaseStranded queues, due at once, the release of a streamed blob whose
-// add failed after recording its intent as uploading (addConclude): the
-// conclude failed, or recording its outcome did. The add's failure discarded
-// the write's pending reference and that reference's expiry, so nothing else
-// would ever release the blob, and the provider may hold it: the upload
-// service can accept a conclude whose answer is then lost. The release
-// removes the blob from the network and drops the intent. It carries the
-// write's authority, and runs after the request has gone, so it is queued
-// with a context of its own. A release this fails to queue is left to
-// ReleaseStalled.
+// add failed after recording its intent (addUse): the conclude failed, or
+// recording its outcome did, or the add failed after the provider's
+// acceptance was recorded. The add's failure discarded the write's pending
+// reference and that reference's expiry, so nothing else would ever release
+// the blob, and the provider may hold it: the upload service can accept a
+// conclude whose answer is then lost. The release removes the blob from the
+// network and drops the intent; a blob another write references stays, as
+// the release finds the reference and does nothing. A release that has not
+// started yet, as one a commit queued after its reader grace, keeps its later
+// due time: the submission replaces it, and the later NotBefore wins. The
+// release carries the write's authority, and
+// runs after the request has gone, so it is queued with a context of its
+// own. ReleaseStalled queues an uploading blob's release this fails to queue;
+// an accepted blob's stays unreleased.
 func (q *Queue) releaseStranded(ctx context.Context, space did.DID, digest multihash.Multihash, release ReleaseTask) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeLimit)
 	defer cancel()
@@ -578,31 +587,35 @@ func (q *Queue) releaseStranded(ctx context.Context, space did.DID, digest multi
 	case errors.Is(err, registry.ErrNotFound):
 		return // the add failed before it recorded the intent
 	case err != nil:
-		q.logger.Warn("queuing the release of a failed upload: lookup intent failed; the stalled upload sweep queues it",
+		q.logger.Warn("queuing the release of a failed upload: lookup intent failed",
 			zap.Stringer("space", space), zap.String("digest", hex.EncodeToString(digest)), zap.Error(err))
 		return
-	case in.State != registry.IntentUploading:
-		return // the provider's acceptance was recorded, or the add never sent a conclude
+	case in.State != registry.IntentUploading && in.State != registry.IntentAccepted:
+		return
 	}
 	spec, err := release.Spec(space, digest, registry.DueNow())
 	if err == nil {
 		_, err = q.tasks.Submit(ctx, spec)
 	}
 	if err != nil {
-		q.logger.Warn("queuing the release of a failed upload failed; the stalled upload sweep queues it",
-			zap.Stringer("space", space), zap.String("digest", hex.EncodeToString(digest)), zap.Error(err))
+		q.logger.Warn("queuing the release of a failed upload failed",
+			zap.Stringer("space", space), zap.String("digest", hex.EncodeToString(digest)),
+			zap.String("state", in.State), zap.Error(err))
 	}
 }
 
-// stalledSweepLimit is the most stalled uploads one ReleaseStalled pass
-// queues releases for; the rest wait for the next pass.
-const stalledSweepLimit = 1000
+// stalledPage is how many stalled uploads ReleaseStalled reads at a time, and
+// the most it queues releases for in one pass; the rest wait for the next
+// pass.
+const stalledPage = 1000
 
 // ReleaseStalled queues, due at once, a release of every upload left
 // uploading since before (see registry.IntentStore.StalledIntents), up to
-// stalledSweepLimit of them, and returns how many it queued. A blob with a
-// release pending already is left to that one: a release waiting to retry is
-// not replaced by a new submission, so each pass would otherwise add another.
+// stalledPage of them, and returns how many it queued. A blob with a release
+// pending already is left to that one: a release waiting to retry is not
+// replaced by a new submission, so each pass would otherwise add another.
+// The pass pages past such blobs, so releases that keep retrying never hide
+// the uploads stalled after them.
 //
 // It reclaims what releaseStranded could not queue, and uploads stranded
 // before it existed or by a crash between an add's conclude and its commit.
@@ -613,10 +626,26 @@ const stalledSweepLimit = 1000
 // running holds the blob's subject, which the release waits for, then finds
 // the add's pending reference and does nothing.
 func (q *Queue) ReleaseStalled(ctx context.Context, before time.Time) (int, error) {
-	stalled, err := q.intents.StalledIntents(ctx, before, stalledSweepLimit)
-	if err != nil {
-		return 0, err
+	queued := 0
+	var after *registry.UploadIntent
+	for queued < q.stalledPage {
+		stalled, err := q.intents.StalledIntents(ctx, before, after, q.stalledPage)
+		if err != nil {
+			return queued, err
+		}
+		n, err := q.releaseUnpending(ctx, stalled, q.stalledPage-queued)
+		queued += n
+		if err != nil || len(stalled) < q.stalledPage {
+			return queued, err
+		}
+		after = &stalled[len(stalled)-1]
 	}
+	return queued, nil
+}
+
+// releaseUnpending queues, due at once, a release of each of up to limit of
+// the stalled uploads that has none pending, and returns how many it queued.
+func (q *Queue) releaseUnpending(ctx context.Context, stalled []registry.UploadIntent, limit int) (int, error) {
 	if len(stalled) == 0 {
 		return 0, nil
 	}
@@ -630,6 +659,9 @@ func (q *Queue) ReleaseStalled(ctx context.Context, before time.Time) (int, erro
 	}
 	var specs []taskrunner.Spec
 	for i, in := range stalled {
+		if len(specs) == limit {
+			break
+		}
 		if len(pending[subjects[i]]) > 0 {
 			continue
 		}

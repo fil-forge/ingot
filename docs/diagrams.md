@@ -771,14 +771,17 @@ flowchart TB
   generation's claim lands before the old one's drops in the same
   transaction, so the digest keeps a claim throughout and no release is
   queued.
-- A streamed add that fails after recording its intent `uploading` (its
-  conclude failed, or recording the provider's acceptance did) loses its
-  pending reference and expiry with the failed task, so `Queue.Add` queues
-  the blob's release itself, due at once, with the write's authority. Every
-  hour `SweepLocalBlobs` also queues a release of each intent stalled
+- A streamed add that fails after recording its intent `uploading` or
+  `accepted` (its conclude failed, recording the provider's acceptance did,
+  or the add failed after that) loses its pending reference and expiry with
+  the failed task, so `Queue.Add` queues the blob's release itself, due at
+  once, with the write's authority; a release already queued for later keeps
+  its due time.
+  Every hour `SweepLocalBlobs` also queues a release of each intent stalled
   `uploading` for over an hour that has none pending
-  (`Queue.ReleaseStalled`), with the space's captured authority: the
-  release retries until a write to the space captures one.
+  (`Queue.ReleaseStalled`, paging past the ones with a release pending),
+  with the space's captured authority: the release retries until a write to
+  the space captures one. An `accepted` intent a crash strands is not swept.
 - Parked-blob reclamation is guarded: a digest live in another session, part,
   committed object or write's pending reference is left alone.
 - A write's pending reference is taken by its `queue-space-shard.add` on the

@@ -165,17 +165,26 @@ func (r *Postgres) StalledBytes(ctx context.Context, before time.Time) (int64, e
 	return n, nil
 }
 
-func (r *Postgres) StalledIntents(ctx context.Context, before time.Time, limit int) ([]UploadIntent, error) {
+func (r *Postgres) StalledIntents(ctx context.Context, before time.Time, after *UploadIntent, limit int) ([]UploadIntent, error) {
 	// The state literal matches the partial index upload_intents_stalled_idx,
-	// as in StalledBytes.
+	// as in StalledBytes. Intents can share updated_at, so the page order and
+	// its cursor take space and digest too.
+	var afterAt *time.Time
+	var afterSpace *string
+	var afterDigest []byte
+	if after != nil {
+		space := after.Space.String()
+		afterAt, afterSpace, afterDigest = &after.UpdatedAt, &space, after.Digest
+	}
 	rows, err := r.pool.Query(ctx,
 		`SELECT `+intentColumns+`
 		   FROM ingot.upload_intents i
 		  WHERE i.state = 'uploading'
 		    AND i.updated_at < $1
-		  ORDER BY i.updated_at
-		  LIMIT $2`,
-		before, limit)
+		    AND ($2::timestamptz IS NULL OR (i.updated_at, i.space, i.digest) > ($2, $3::text, $4::bytea))
+		  ORDER BY i.updated_at, i.space, i.digest
+		  LIMIT $5`,
+		before, afterAt, afterSpace, afterDigest, limit)
 	if err != nil {
 		return nil, fmt.Errorf("registry: list stalled intents: %w", err)
 	}
