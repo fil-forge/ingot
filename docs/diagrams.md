@@ -727,7 +727,7 @@ flowchart TB
     parked -->|"queue-space-shard.accept (queued by the upload's accept, in the background<br/>or run by Complete): /ucan/conclude; its commit swaps the blob_parks row for blob_locations"| accepted
     uploading -->|"queue-space-shard.release, queued due at once by a streamed add<br/>that failed after its conclude, or by SweepLocalBlobs<br/>for one stalled over an hour: /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit"| gone([deleted])
     parked -->|"queue-space-shard.release: /blob/abort (cause AddTask),<br/>or /blob/remove if the provider says accepted;<br/>rows deleted in the task's commit"| gone
-    accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
+    accepted -->|"queue-space-shard.release (never committed; queued by an expiry,<br/>a failed streamed add, or SweepLocalBlobs for one<br/>unreferenced for over an hour): /blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
     published -->|"queue-space-shard.release (committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
 
     accepted -->|"queue-bucket.commit: the claim, with the root's advance"| published
@@ -781,7 +781,12 @@ flowchart TB
   `uploading` for over an hour that has none pending
   (`Queue.ReleaseStalled`, paging past the ones with a release pending),
   with the space's captured authority: the release retries until a write to
-  the space captures one. An `accepted` intent a crash strands is not swept.
+  the space captures one. It does the same for each `accepted` intent
+  unchanged for over an hour that nothing in its space references (no claim,
+  pending reference or part of an open multipart upload) and that has no
+  release pending (`Queue.ReleaseUnreferenced`): a failed add whose own
+  release could not be queued, or a crash between the add's accept and its
+  commit, leaves one.
 - Parked-blob reclamation is guarded: a digest live in another session, part,
   committed object or write's pending reference is left alone.
 - A write's pending reference is taken by its `queue-space-shard.add` on the
@@ -808,8 +813,8 @@ Sources: `registry/stores.go` (state consts), `s3frontend/object.go`
 `s3frontend/multipart.go` (parkBlobs),
 `queue/multipartqueue/multipartqueue.go` (sessionReleases),
 `queue/multipartqueue/accept.go`, `registry/accept.go`, `queue/spaceshardqueue/spaceshardqueue.go`
-(Add, releaseStranded, ReleaseStalled, runRelease, runAdd, runExpire),
-`registry/stores_postgres.go` (CountReferences, PendingRefByExpiry),
+(Add, releaseStranded, ReleaseStalled, ReleaseUnreferenced, runRelease, runAdd, runExpire),
+`registry/stores_postgres.go` (CountReferences, PendingRefByExpiry, UnreferencedIntents),
 `registry/bucketcommit.go` (claimWrites, dropWrites), `registry/multipartqueue.go`
 (refWrites),
 `registry/release.go` (ReleasedRows, ReleasedIntent, PendingRef),
@@ -1181,7 +1186,7 @@ erDiagram
         bigint size
         text state "uploading, parked, accepted, published (claimed by a commit)"
         text bucket
-        timestamptz updated_at "last state change: dates a stalled upload"
+        timestamptz updated_at "last state change: dates a stalled upload or an unreferenced accepted blob"
     }
     blob_locations {
         text space PK

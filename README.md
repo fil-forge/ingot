@@ -228,6 +228,11 @@ every one it finds.
 | `ingot.local_blobs.removals`, `ingot.local_blobs.removed_bytes` | Files and bytes removed, by `reason`: `released`, `expired` (its `cache_ttl` ran out), `budget`, `orphan` (an unfinished write's temporary file) |
 | `ingot.local_blobs.reads` | Body-blob reads, by `tier`: `local` or `network` (the local hit ratio) |
 
+The same hourly pass queues a release of each blob accepted over an hour ago
+that nothing references, as a failed or crashed write leaves one. No gauge
+counts these blobs; the sweeper logs how many releases it queued
+("queued the releases of unreferenced accepted blobs").
+
 Multipart uploads' parts are accepted while the client uploads them, each
 blob by a `queue-space-shard.accept` task the upload's
 `queue-multipart-upload.accept` queues (see DESIGN_NOTES), and report:

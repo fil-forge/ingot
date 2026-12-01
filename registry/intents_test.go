@@ -123,3 +123,37 @@ func runIntentSuite(t *testing.T, fresh func(t *testing.T) intentStore) {
 		require.Equal(t, byte(1), park.AddTask[0], "the first space's park after the other's delete = %+v", park)
 	})
 }
+
+// UnreferencedIntents pages through accepted intents that share updated_at,
+// as rows written in one transaction do, by space and digest, so each page
+// starts past the last and none is listed twice.
+func TestUnreferencedIntentsPagesPastEqualTimestamps(t *testing.T) {
+	ctx := t.Context()
+	pool := pgtest.New(t)
+	st := registry.NewPostgres(pool)
+	space := testutil.RandomDID(t)
+	var want []string
+	for _, body := range []string{"a", "b", "c"} {
+		d := intentDigest(t, body)
+		want = append(want, d.HexString())
+		require.NoError(t, st.PutIntent(ctx, registry.UploadIntent{Space: space, Digest: d, Size: 7, State: registry.IntentAccepted}), "PutIntent")
+	}
+	_, err := pool.Exec(ctx, `UPDATE ingot.upload_intents SET updated_at = now() - interval '2 hours'`)
+	require.NoError(t, err, "age intents")
+
+	var got []string
+	var after *registry.UploadIntent
+	for range len(want) + 1 {
+		page, err := st.UnreferencedIntents(ctx, time.Now().Add(-time.Hour), after, 2)
+		require.NoError(t, err, "UnreferencedIntents")
+		for _, in := range page {
+			got = append(got, in.Digest.HexString())
+		}
+		if len(page) < 2 {
+			break
+		}
+		after = &page[len(page)-1]
+	}
+
+	require.ElementsMatch(t, want, got)
+}

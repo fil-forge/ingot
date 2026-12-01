@@ -581,8 +581,8 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 // due time: the submission replaces it, and the later NotBefore wins. The
 // release carries the write's authority, and
 // runs after the request has gone, so it is queued with a context of its
-// own. ReleaseStalled queues an uploading blob's release this fails to queue;
-// an accepted blob's stays unreleased.
+// own. A release this fails to queue, the hourly sweep queues: ReleaseStalled
+// for an uploading blob, ReleaseUnreferenced for an accepted one.
 func (q *Queue) releaseStranded(ctx context.Context, space did.DID, digest multihash.Multihash, release ReleaseTask) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeLimit)
 	defer cancel()
@@ -608,9 +608,9 @@ func (q *Queue) releaseStranded(ctx context.Context, space did.DID, digest multi
 	}
 }
 
-// stalledPage is how many stalled uploads ReleaseStalled reads at a time, and
-// the most it queues releases for in one pass; the rest wait for the next
-// pass.
+// stalledPage is how many intents ReleaseStalled and ReleaseUnreferenced each
+// read at a time, and the most each queues releases for in one pass; the rest
+// wait for the next pass.
 const stalledPage = 1000
 
 // ReleaseStalled queues, due at once, a release of every upload left
@@ -630,39 +630,64 @@ const stalledPage = 1000
 // running holds the blob's subject, which the release waits for, then finds
 // the add's pending reference and does nothing.
 func (q *Queue) ReleaseStalled(ctx context.Context, before time.Time) (int, error) {
+	return q.releasePaged(ctx, before, q.intents.StalledIntents)
+}
+
+// ReleaseUnreferenced queues, due at once, a release of every accepted blob
+// that nothing in its space has referenced since before (see
+// registry.IntentStore.UnreferencedIntents), up to stalledPage of them, and
+// returns how many it queued. It skips and pages past blobs with a release
+// pending, as ReleaseStalled does.
+//
+// Such a blob is on the network with nothing pointing at it. A failed add
+// leaves one when releaseStranded cannot queue its release, or cannot read
+// its intent, and a crash between recordAccepted and the add's commit leaves
+// one too. The releases run with the space's captured authority, as
+// ReleaseStalled's do. A live add that has marked the blob accepted holds its
+// subject until its pending reference commits, so the release waits for it,
+// finds the reference and does nothing; a multipart part's accepted blob is
+// referenced by its part row until the session ends.
+func (q *Queue) ReleaseUnreferenced(ctx context.Context, before time.Time) (int, error) {
+	return q.releasePaged(ctx, before, q.intents.UnreferencedIntents)
+}
+
+// releasePaged queues, due at once, a release of each intent list pages
+// through that has none pending, up to stalledPage of them, and returns how
+// many it queued.
+func (q *Queue) releasePaged(ctx context.Context, before time.Time, list func(ctx context.Context, before time.Time, after *registry.UploadIntent, limit int) ([]registry.UploadIntent, error)) (int, error) {
 	queued := 0
 	var after *registry.UploadIntent
 	for queued < q.stalledPage {
-		stalled, err := q.intents.StalledIntents(ctx, before, after, q.stalledPage)
+		page, err := list(ctx, before, after, q.stalledPage)
 		if err != nil {
 			return queued, err
 		}
-		n, err := q.releaseUnpending(ctx, stalled, q.stalledPage-queued)
+		n, err := q.releaseUnpending(ctx, page, q.stalledPage-queued)
 		queued += n
-		if err != nil || len(stalled) < q.stalledPage {
+		if err != nil || len(page) < q.stalledPage {
 			return queued, err
 		}
-		after = &stalled[len(stalled)-1]
+		after = &page[len(page)-1]
 	}
 	return queued, nil
 }
 
 // releaseUnpending queues, due at once, a release of each of up to limit of
-// the stalled uploads that has none pending, and returns how many it queued.
-func (q *Queue) releaseUnpending(ctx context.Context, stalled []registry.UploadIntent, limit int) (int, error) {
-	if len(stalled) == 0 {
+// the intents' blobs that has none pending, and returns how many it queued.
+func (q *Queue) releaseUnpending(ctx context.Context, intents []registry.UploadIntent, limit int) (int, error) {
+	if len(intents) == 0 {
 		return 0, nil
 	}
-	subjects := make([]string, len(stalled))
-	for i, in := range stalled {
+	subjects := make([]string, len(intents))
+	for i, in := range intents {
 		subjects[i] = Subject(in.Space, in.Digest)
 	}
 	pending, err := q.tasks.Pending(ctx, Name, subjects, taskrunner.WithActions(ReleaseAction))
 	if err != nil {
-		return 0, fmt.Errorf("spaceshardqueue: pending releases of stalled uploads: %w", err)
+		return 0, fmt.Errorf("spaceshardqueue: pending releases: %w", err)
 	}
 	var specs []taskrunner.Spec
-	for i, in := range stalled {
+	for i, in := range intents {
 		if len(specs) == limit {
 			break
 		}
@@ -676,7 +701,7 @@ func (q *Queue) releaseUnpending(ctx context.Context, stalled []registry.UploadI
 		specs = append(specs, spec)
 	}
 	if _, err := q.tasks.SubmitAll(ctx, specs); err != nil {
-		return 0, fmt.Errorf("spaceshardqueue: queue releases of stalled uploads: %w", err)
+		return 0, fmt.Errorf("spaceshardqueue: queue releases: %w", err)
 	}
 	return len(specs), nil
 }
@@ -1025,7 +1050,9 @@ func parkedBlob(digest multihash.Multihash, park *registry.BlobPark) (uploader.U
 // without one. An intent left uploading counts as a stalled upload, whose
 // release (releaseStranded, or ReleaseStalled after an hour) finds the
 // location and removes the blob from the provider. An accepted intent with no
-// location is neither evictable nor counted as stalled.
+// location is neither evictable nor counted as stalled. An accepted intent
+// that the add's failure or a crash leaves with no reference is released by
+// releaseStranded, or by ReleaseUnreferenced after an hour.
 func (q *Queue) recordAccepted(ctx context.Context, space did.DID, digest multihash.Multihash, loc uploader.BlobLocation) error {
 	if err := q.locations.PutLocation(ctx, registry.BlobLocation{
 		Space:    space,

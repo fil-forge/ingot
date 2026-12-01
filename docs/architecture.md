@@ -1248,13 +1248,13 @@ harness (`make itest`); unit tests cover libraries and pure logic only:
   treats as final. Abort and the
   auto-abort unwind parked blobs with `/blob/abort` and accepted ones with `/blob/remove`
   ([§7.2](#72-multipart)–[7.3](#73-one-change-per-upload-the-abortcomplete-race)).
-- **Crash recovery is not built.** A write that dies after its `queue-space-shard.add` tasks commit
+- **Crash recovery is partial.** A write that dies after its `queue-space-shard.add` tasks commit
   leaves pending references, which expire after 24 h and release the blobs; one that dies inside an
-  add, after the conclude and before the add's commit, leaves an accepted blob with no reference.
+  add, after the conclude and before the add's commit, leaves an accepted blob with no reference,
+  which the hourly sweep releases once its intent is an hour old (`Queue.ReleaseUnreferenced`).
   One that dies before its add commits leaves a parked allocation with no reference, for the
-  provider to expire ([§7.5](#75-concurrency-durability-and-failure-modes)). A reconciliation of
-  `upload_intents` against references (abort a parked blob nothing references, remove an accepted
-  one) is a later phase.
+  provider to expire ([§7.5](#75-concurrency-durability-and-failure-modes)). Aborting a parked
+  blob nothing references is a later phase.
 - **Indexer retraction on delete** is unimplemented (no-op). `ListParts` and
   `ListMultipartUploads` are implemented (paginated, prefix/delimiter/marker semantics;
   in-flight sessions only).

@@ -343,6 +343,13 @@ type IntentStore interface {
 	// releases. after is the last intent of the previous page, nil for the
 	// first; the page starts past it.
 	StalledIntents(ctx context.Context, before time.Time, after *UploadIntent, limit int) ([]UploadIntent, error)
+	// UnreferencedIntents lists up to limit of the 'accepted' intents whose
+	// state last changed earlier than before and that nothing in their space
+	// references: no claim, no pending reference and no part of an open
+	// multipart session (the references CountReferences counts). Such a blob
+	// is on the network with nothing pointing at it, as a failed add whose
+	// release was never queued leaves one. Pages run as StalledIntents' do.
+	UnreferencedIntents(ctx context.Context, before time.Time, after *UploadIntent, limit int) ([]UploadIntent, error)
 }
 
 // LocationStore is the local blob-location table (§8, appliance topology):

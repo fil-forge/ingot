@@ -67,7 +67,8 @@ func (r *Postgres) PendingRefByExpiry(ctx context.Context, expire taskrunner.Tas
 // countReferencesSQL counts a space's references to a digest in one
 // statement, so one snapshot reads them all: a row that takes another's
 // reference over in one transaction (a claim or a part row taking a pending
-// reference) is counted before or after, never neither.
+// reference) is counted before or after, never neither. UnreferencedIntents
+// excludes the same three references and must stay in step with it.
 const countReferencesSQL = `SELECT
 	  (SELECT count(*) FROM ingot.blob_refs WHERE space = $1 AND digest = $2)
 	+ (SELECT count(*) FROM ingot.blob_pending_refs WHERE space = $1 AND digest = $2 AND add_task <> $3)
@@ -167,21 +168,14 @@ func (r *Postgres) StalledBytes(ctx context.Context, before time.Time) (int64, e
 
 func (r *Postgres) StalledIntents(ctx context.Context, before time.Time, after *UploadIntent, limit int) ([]UploadIntent, error) {
 	// The state literal matches the partial index upload_intents_stalled_idx,
-	// as in StalledBytes. Intents can share updated_at, so the page order and
-	// its cursor take space and digest too.
-	var afterAt *time.Time
-	var afterSpace *string
-	var afterDigest []byte
-	if after != nil {
-		space := after.Space.String()
-		afterAt, afterSpace, afterDigest = &after.UpdatedAt, &space, after.Digest
-	}
+	// as in StalledBytes.
+	afterAt, afterSpace, afterDigest := intentCursor(after)
 	rows, err := r.pool.Query(ctx,
 		`SELECT `+intentColumns+`
 		   FROM ingot.upload_intents i
 		  WHERE i.state = 'uploading'
 		    AND i.updated_at < $1
-		    AND ($2::timestamptz IS NULL OR (i.updated_at, i.space, i.digest) > ($2, $3::text, $4::bytea))
+		    AND `+intentPageAfter+`
 		  ORDER BY i.updated_at, i.space, i.digest
 		  LIMIT $5`,
 		before, afterAt, afterSpace, afterDigest, limit)
@@ -189,6 +183,49 @@ func (r *Postgres) StalledIntents(ctx context.Context, before time.Time, after *
 		return nil, fmt.Errorf("registry: list stalled intents: %w", err)
 	}
 	return scanIntents(rows)
+}
+
+func (r *Postgres) UnreferencedIntents(ctx context.Context, before time.Time, after *UploadIntent, limit int) ([]UploadIntent, error) {
+	// The state literal matches the partial index
+	// upload_intents_accepted_idx. The three NOT EXISTS clauses are the
+	// references countReferencesSQL counts, and must stay in step with it.
+	afterAt, afterSpace, afterDigest := intentCursor(after)
+	rows, err := r.pool.Query(ctx,
+		`SELECT `+intentColumns+`
+		   FROM ingot.upload_intents i
+		  WHERE i.state = 'accepted'
+		    AND i.updated_at < $1
+		    AND `+intentPageAfter+`
+		    AND NOT EXISTS (SELECT 1 FROM ingot.blob_refs r
+		                     WHERE r.space = i.space AND r.digest = i.digest)
+		    AND NOT EXISTS (SELECT 1 FROM ingot.blob_pending_refs pr
+		                     WHERE pr.space = i.space AND pr.digest = i.digest)
+		    AND NOT EXISTS (SELECT 1 FROM ingot.multipart_parts p
+		                      JOIN ingot.multipart_sessions s ON s.upload_id = p.upload_id
+		                     WHERE p.blob_digests @> ARRAY[i.digest] AND s.space = i.space AND s.state = $6)
+		  ORDER BY i.updated_at, i.space, i.digest
+		  LIMIT $5`,
+		before, afterAt, afterSpace, afterDigest, limit, SessionOpen)
+	if err != nil {
+		return nil, fmt.Errorf("registry: list unreferenced intents: %w", err)
+	}
+	return scanIntents(rows)
+}
+
+// intentPageAfter is the condition that starts a page of intents past the
+// cursor in $2, $3 and $4 (intentCursor), or at the start when $2 is null.
+// Intents can share updated_at, so the page order and its cursor take space
+// and digest too.
+const intentPageAfter = `($2::timestamptz IS NULL OR (i.updated_at, i.space, i.digest) > ($2, $3::text, $4::bytea))`
+
+// intentCursor is the query arguments of intentPageAfter for after, the
+// last intent of the previous page, or nil for the first.
+func intentCursor(after *UploadIntent) (*time.Time, *string, []byte) {
+	if after == nil {
+		return nil, nil, nil
+	}
+	space := after.Space.String()
+	return &after.UpdatedAt, &space, after.Digest
 }
 
 // intentColumns is the column list scanIntents reads, qualified for the

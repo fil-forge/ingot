@@ -112,7 +112,9 @@ func (s LocalBlobSweepStats) LogFields() []zap.Field {
 // holds that long. The stalled_bytes gauge reports the sum. On the orphan
 // pass's cadence, the sweep queues a release of each stalled upload that has
 // none pending (spaceshardqueue.Queue.ReleaseStalled), which removes the blob
-// from the network, should the provider hold it, and drops the intent.
+// from the network, should the provider hold it, and drops the intent. It
+// does the same for each blob accepted over an hour ago that nothing in its
+// space references (spaceshardqueue.Queue.ReleaseUnreferenced).
 //
 // Called periodically by the daemon's local blob sweeper, and directly by tests.
 func (b *Backend) SweepLocalBlobs(ctx context.Context) (LocalBlobSweepStats, error) {
@@ -185,6 +187,11 @@ func (b *Backend) SweepLocalBlobs(ctx context.Context) (LocalBlobSweepStats, err
 			errs = append(errs, fmt.Errorf("s3frontend: release stalled uploads: %w", err))
 		} else if n > 0 {
 			b.logger.Info("queued the releases of stalled uploads", zap.Int("uploads", n))
+		}
+		if n, err := b.blobs.ReleaseUnreferenced(ctx, now.Add(-stalledUploadAge)); err != nil {
+			errs = append(errs, fmt.Errorf("s3frontend: release unreferenced accepted blobs: %w", err))
+		} else if n > 0 {
+			b.logger.Info("queued the releases of unreferenced accepted blobs", zap.Int("blobs", n))
 		}
 	}
 	// The stalled_bytes gauge reads this sum, so the metric callback never

@@ -714,13 +714,17 @@ draws the chains and the stores.
   `local_blob_max_bytes` set, the sweeper evicts cached blobs down to the
   budget. A delete frees its blobs' cached copies once their release runs,
   and a multipart part keeps none.
-- **Crash recovery is not built**: a write that dies after its
+- **Crash recovery runs hourly**: a write that dies after its
   `queue-space-shard.add` tasks commit leaves pending references, which
   expire after 24 hours and release the blobs, but one that dies inside an
   add, after the conclude and before the add's commit, leaves an accepted
-  blob with no reference. Reconciling `upload_intents` against the
-  references after such a crash is a later phase; the window leaks rather
-  than loses referenced data. A failed upload's intent stays `uploading`. It holds no local bytes (a
+  blob with no reference. So does a failed add whose own release could not
+  be queued. Every hour the sweeper queues a release of each `accepted`
+  intent unchanged for an hour that has no claim, no pending reference and
+  no part of an open multipart upload naming it, and no release pending
+  (`Queue.ReleaseUnreferenced`). A release that finds a reference does
+  nothing, so the window costs an hour of a blob on the network, never
+  referenced data. A failed upload's intent stays `uploading`. It holds no local bytes (a
   crashed write's unfinished `.tmp-*` file goes at startup or in the
   sweeper's orphan pass), and the provider expires an allocation that is
   never concluded. The sweeper sums those intents each run, counting one
