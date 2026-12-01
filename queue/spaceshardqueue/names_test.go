@@ -10,6 +10,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// New refuses a negative StalledPage, which would make ReleaseStalled queue
+// nothing.
+func TestNewRefusesNegativeStalledPage(t *testing.T) {
+	_, err := New(nil, Deps{StalledPage: -1})
+	require.ErrorContains(t, err, "StalledPage must not be negative")
+}
+
 // A subject parses back to the space and digest it was made from, and falls
 // under its space's pattern.
 func TestSubjectRoundTrips(t *testing.T) {

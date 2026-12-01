@@ -334,11 +334,11 @@ type IntentStore interface {
 	// release's eviction leaves it.
 	HasIntent(ctx context.Context, digest multihash.Multihash) (bool, error)
 	// StalledBytes sums the sizes of 'uploading' intents whose state last
-	// changed before before: bodies whose upload has outlasted any live
+	// changed earlier than before: bodies whose upload has outlasted any live
 	// request, until their release reclaims them.
 	StalledBytes(ctx context.Context, before time.Time) (int64, error)
 	// StalledIntents lists up to limit of the 'uploading' intents whose
-	// state last changed before before, oldest first and then by space and
+	// state last changed earlier than before, oldest first and then by space and
 	// digest: the uploads StalledBytes sums, for the sweep that queues their
 	// releases. after is the last intent of the previous page, nil for the
 	// first; the page starts past it.

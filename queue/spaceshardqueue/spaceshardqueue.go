@@ -74,7 +74,8 @@ type Deps struct {
 	AddWait         time.Duration
 	AttemptLimit    time.Duration
 	ConcludeTimeout time.Duration
-	// StalledPage replaces stalledPage (zero keeps it).
+	// StalledPage replaces stalledPage (zero keeps it; New refuses a
+	// negative one).
 	StalledPage int
 }
 
@@ -103,6 +104,9 @@ type Queue struct {
 // expiry, the release, a parked blob's accept, and the no-op flush. Call it
 // before r starts.
 func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
+	if d.StalledPage < 0 {
+		return nil, fmt.Errorf("spaceshardqueue: StalledPage must not be negative, got %d", d.StalledPage)
+	}
 	q := &Queue{
 		tasks:           r,
 		intents:         d.Intents,
