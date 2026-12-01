@@ -11,7 +11,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	jsg "github.com/alanshaw/dag-json-gen"
 	"github.com/fil-forge/swarf/pkg/api"
 	swarfclient "github.com/fil-forge/swarf/pkg/client"
 	"github.com/fil-forge/ucantone/did"
@@ -44,7 +43,7 @@ func record(t *testing.T, name string, at time.Time) swarfclient.Event {
 			Revoke:     testCid(t, name),
 			Cause:      testCid(t, "cause-"+name),
 			Authority:  testAuthority,
-			RecordedAt: jsg.DagJsonTime(at),
+			RecordedAt: api.Time(at),
 		},
 		Cursor: swarfclient.Cursor("cursor-" + name),
 	}
