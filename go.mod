@@ -14,7 +14,7 @@ require (
 	github.com/fil-forge/hilt v0.0.1-0.20261127120533-4e5c40e05163
 	github.com/fil-forge/indexing-service v1.13.5-0.20260820151722-9eb620409a4e
 	github.com/fil-forge/libforge v0.0.0-20261127141527-27569dc193f6
-	github.com/fil-forge/smelt v0.0.0-20261123163211-a0554b227952
+	github.com/fil-forge/smelt v0.0.0-20261130152327-3cb706481f7f
 	github.com/fil-forge/swarf v0.0.1-0.20261201153232-4b46b3dc2949
 	github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66
 	github.com/fil-forge/versitygw v0.0.0-20261113114807-ac2b4117c1f3

@@ -181,11 +181,11 @@ func withMultipartTTLConfig() stack.Option {
 	return stack.WithServiceConfig("ingot", "testdata/config-mpttl.yaml")
 }
 
-// withShortReleaseGraceConfig mounts testdata/config-releasegrace.yaml —
-// smelt's default config with release_grace at 10s, so a test that waits for
-// released blobs to be shredded waits seconds rather than a minute.
-func withShortReleaseGraceConfig() stack.Option {
-	return stack.WithServiceConfig("ingot", "testdata/config-releasegrace.yaml")
+// withShortReleaseGrace sets ingot's release_grace to 10s, leaving the rest of
+// smelt's default config, so a test that waits for released blobs to be
+// shredded waits seconds rather than a minute.
+func withShortReleaseGrace() stack.Option {
+	return stack.WithServiceEnv("ingot", map[string]string{"INGOT_RELEASE_GRACE": "10s"})
 }
 
 // withLocalBlobBudgetConfig mounts testdata/config-localblobbudget.yaml — a
