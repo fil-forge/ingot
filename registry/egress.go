@@ -180,17 +180,17 @@ func (r *Postgres) AcknowledgeEgress(ctx context.Context, reported []EgressCount
 }
 
 func (r *Postgres) PruneEgress(ctx context.Context, before time.Time) (int64, error) {
+	// One statement, so the counts and the flushes are pruned together. The
+	// rows affected are the counts': the outer statement's.
 	tag, err := r.pool.Exec(ctx, `
+		WITH forgotten AS (
+			DELETE FROM ingot.egress_flushes WHERE added_at < $1
+		)
 		DELETE FROM ingot.egress_usage
 		WHERE bytes_sent = bytes_reported AND reported_at < $1
 	`, before.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("registry: prune egress: %w", err)
-	}
-	if _, err := r.pool.Exec(ctx, `
-		DELETE FROM ingot.egress_flushes WHERE added_at < $1
-	`, before.UTC()); err != nil {
-		return 0, fmt.Errorf("registry: prune egress flushes: %w", err)
 	}
 	return tag.RowsAffected(), nil
 }

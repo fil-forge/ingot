@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	hiltclient "github.com/fil-forge/hilt/pkg/client"
@@ -75,8 +74,10 @@ type Service struct {
 	batch     int
 	retention time.Duration
 
-	// flushMu serializes the flushes: the sweeper's and the one Stop makes.
-	flushMu sync.Mutex
+	// flushing holds a token while a flush runs, serializing the sweeper's
+	// flushes and the one Stop makes. A channel rather than a mutex, so a
+	// flush waiting behind a stuck one gives up when its context ends.
+	flushing chan struct{}
 	// pending is the flush whose add failed, retried as it was by the next.
 	pending *egressFlush
 
@@ -108,6 +109,7 @@ func New(cfg Config) (*Service, error) {
 		batch:     cfg.ReportBatch,
 		retention: cfg.Retention,
 		warnings:  noop.Int64Counter{},
+		flushing:  make(chan struct{}, 1),
 	}
 	if s.logger == nil {
 		s.logger = zap.NewNop()
@@ -139,8 +141,12 @@ func New(cfg Config) (*Service, error) {
 // each flush's ID with its counts and adds a flush it has recorded no more, so
 // the retry counts nothing twice.
 func (s *Service) Flush(ctx context.Context) error {
-	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
+	select {
+	case s.flushing <- struct{}{}:
+		defer func() { <-s.flushing }()
+	case <-ctx.Done():
+		return fmt.Errorf("usage: flush: waiting for the flush in progress: %w", ctx.Err())
+	}
 	if s.pending != nil {
 		if err := s.store.AddEgress(ctx, s.pending.id, s.pending.counts); err != nil {
 			return fmt.Errorf("usage: flush: retry %s: %w", s.pending.id, err)
