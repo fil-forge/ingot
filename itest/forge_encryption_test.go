@@ -31,7 +31,10 @@ import (
 // encryption-specific behaviors the round-trip and conformance tests don't
 // pin, against a forge-mode stack under the DEFAULT config (~254 MiB
 // max_blob_size, aesstream's 256 KiB chunks) — the tamper subtests depend on
-// a blob holding several chunks, which the smallblob config collapses.
+// a blob holding several chunks, which the smallblob config collapses. The
+// one change is a 10s release grace (testdata/config-releasegrace.yaml): the
+// shred subtests wait for released blobs, which the default 60s grace would
+// hold back for a minute each.
 //
 // Related coverage lives elsewhere: round trips and cross-part range GETs
 // in TestForgeScenarios and the versity tables, abort blob-cleanup in
@@ -40,7 +43,7 @@ import (
 // TestForgeMaxSizePart.
 func TestForgeEncryption(t *testing.T) {
 	ctx := t.Context()
-	s, endpoint := forgeStack(t)
+	s, endpoint := forgeStack(t, withShortReleaseGraceConfig())
 	accessKey, secretKey := hiltProvisionTenant(t, ctx, s, "encryption")
 	cl := sdkClient(forgeS3Conf(endpoint, accessKey, secretKey))
 
@@ -271,7 +274,7 @@ func TestForgeEncryption(t *testing.T) {
 
 		// The claims drop synchronously with the delete; the shred (enc-params
 		// + location rows) and the cache cleanup are deferred behind the
-		// release grace (60s default) and executed by the release task —
+		// release grace (10s on this stack) and executed by the release task —
 		// poll them through.
 		refsQ := fmt.Sprintf(`SELECT count(*) FROM ingot.blob_refs WHERE bucket = '%s' AND object_key = '%s'`, bucket, key)
 		out := ingotSQL(t, ctx, s, refsQ)

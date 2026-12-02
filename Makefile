@@ -36,7 +36,7 @@ itest:
 # are the time each test takes with its stack boot included; rebalance here
 # when `go test -tags itest -v` shows one has moved. The first test to run in
 # a group also absorbs the runner's image pulls, about a minute.
-GROUP_encryption  := TestForgeEncryption                  # 5m26
+GROUP_encryption  := TestForgeEncryption                  # ~2m40
 GROUP_conformance := TestForgeVersity                     # 4m08
 GROUP_conformance += TestForgeAWSCLI                      # 2m05
 GROUP_uploads     := TestForgeMaxSizePart                 # 2m45, needs INGOT_ITEST_BIG
