@@ -36,6 +36,7 @@ func (c *Client) BlobRemove(ctx context.Context, space did.DID, digest multihash
 		// arguments.
 		&blobcmds.RemoveArguments{Digest: digest},
 		invocation.WithAudience(c.serviceID),
+		withValidity(),
 		invocation.WithProofs(proofLinks...),
 	)
 	if err != nil {

@@ -309,11 +309,13 @@ const defaultAttemptLimit = 2 * time.Minute
 // limit: dropping it would leave a blob nothing references on the network.
 // A retry holds the subject, so an add of the same blob waits behind it: a
 // failed attempt may already have removed the blob from the provider, and
-// the add must then find it unlocated rather than reuse it.
+// the add must then find it unlocated rather than reuse it. The jitter
+// spreads out releases that failed together across the provider's recovery.
 var defaultReleaseRetry = taskrunner.RetryPolicy{
 	First:        time.Second,
 	Max:          5 * time.Minute,
 	Multiplier:   2,
+	Jitter:       0.5,
 	HoldsSubject: true,
 }
 
@@ -786,8 +788,9 @@ const defaultConcludeTimeout = 2 * time.Minute
 // left parked is lost when the provider expires its allocation. The retries
 // end when the conclude succeeds, when the provider says the allocation is
 // gone, or when the blob's park or references go, as an abort's release
-// takes them.
-var acceptRetry = taskrunner.RetryPolicy{First: 5 * time.Second, Max: 5 * time.Minute, Multiplier: 2}
+// takes them. The jitter spreads out accepts that failed together, as when
+// the storage provider restarts, so they do not all reach it at once.
+var acceptRetry = taskrunner.RetryPolicy{First: 5 * time.Second, Max: 5 * time.Minute, Multiplier: 2, Jitter: 0.5}
 
 // runAccept is queue-space-shard.accept: it concludes the blob its
 // subject names, if it is still parked, and marks accepted, with its commit,

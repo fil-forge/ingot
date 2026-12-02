@@ -147,7 +147,8 @@ full lifecycle):
   queues a `queue-bucket.ship` on the bucket's subject. The ship sends the
   bucket's unshipped sealed segments oldest first, stops at the first
   failure and fails the task, which retries with no attempt limit (1 s
-  doubling to 5 minutes). A ship and the bucket's commits share the subject,
+  doubling to 5 minutes, each delay a random time between half and all of
+  that, so ships that failed together do not reach the provider at once). A ship and the bucket's commits share the subject,
   so no commit journals blocks under a segment while that segment ships.
 - **The catalog is location-free**: manifests and MST nodes reference
   content by CID only; byte location resolves at read time through the
@@ -168,6 +169,21 @@ at PUT time or a sealed catalog CAR from a `queue-bucket.ship`:
    indexing-service). The shard's location and every inner block's byte
    range are recorded locally (`blob_locations` and `shard_inclusions`)
    before the segment is marked shipped.
+
+Sprue runs as a single instance, so each of its deploys leaves its load
+balancer with nothing to route to for several seconds (14 seconds on 2026-11-30),
+and every call gets an HTML 503 page. `forgeclient.RetryTransport` sends
+an invocation or a receipt poll again while the answer is a 502, 503 or
+504, with exponential backoff (500 ms doubling to 8 s, each delay jittered
+to between half and all of it) for up to 45 seconds or the request's
+deadline. Each attempt resends the same bytes, so the invocation keeps its
+CID and sprue answers a repeat of a call it already ran from that call's
+receipt; the invocations to sprue are valid for two minutes rather than
+ucantone's 30 seconds so that a late attempt is not expired. Any other
+answer to an invocation that is neither 2xx nor DAG-CBOR fails with an
+error naming the HTTP status and content type. The PUT to piri (step 2)
+streams the body and is never retried in the request; a failed PUT fails
+the S3 request.
 
 Multipart parts stop after step 2 (**parked**: durable, unaccepted) and
 each blob's `queue-space-shard.accept`, queued by the upload's
@@ -247,8 +263,9 @@ the same bytes recorded since by another write names another allocation,
 and stays for its own conclude. A failed conclude fails the blob's accept,
 and nothing it wrote is recorded; the retry concludes again, which the
 upload service treats as a repeat. A blob's accept retries with no attempt
-limit, from 5 s, doubling, up to 5 minutes (`acceptRetry`), as does the
-upload's accept that queues it: once the client has sent its last part
+limit, from 5 s, doubling, up to 5 minutes, each delay jittered to between
+half and all of that (`acceptRetry`), as does the upload's accept that
+queues it, without jitter: once the client has sent its last part
 nothing else queues an accept again, and a provider expires an allocation
 that is not accepted within a day. The retries end when the conclude
 succeeds, or when the blob's park or its references go, as an abort takes

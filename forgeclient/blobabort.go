@@ -37,6 +37,7 @@ func (c *Client) BlobAbort(ctx context.Context, space did.DID, add cid.Cid, opti
 		// arguments.
 		&blobcmds.AbortArguments{Add: add},
 		invocation.WithAudience(c.serviceID),
+		withValidity(),
 		invocation.WithProofs(proofLinks...),
 	)
 	if err != nil {

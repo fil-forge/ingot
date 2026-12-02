@@ -254,6 +254,7 @@ func (c *Client) invokeAdd(ctx context.Context, space did.DID, blob blobcmds.Blo
 		c.signer, space,
 		&blobcmds.AddArguments{Blob: blob},
 		invocation.WithAudience(c.serviceID),
+		withValidity(),
 		invocation.WithProofs(proofLinks...),
 	)
 	if err != nil {
@@ -474,6 +475,7 @@ func (c *Client) concludePuts(ctx context.Context, added []AddedBlob, idx []int)
 		c.signer, c.signer.DID(),
 		&ucancmds.ConcludeArguments{Receipts: links},
 		invocation.WithAudience(c.serviceID),
+		withValidity(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("generating invocation: %w", err)

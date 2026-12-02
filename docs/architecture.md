@@ -251,7 +251,7 @@ manifest and the MST nodes added by the splice — never MST nodes that already 
 durable. The catalog plane is the per-operation delta. A commit also copies its blocks into
 `catalog_journal` in its own transaction; when a segment seals, a `queue-bucket.ship` on the
 bucket's subject ships every sealed, unshipped segment, oldest first, and drops their journal rows.
-A ship that fails retries with no attempt limit, backing off from 1 s to 5 min, unless it has no authority to ship with: no retry can find any before the bucket's next write captures some, so it fails for good, and that write's commit queues the ship again rather than wait for its seal.
+A ship that fails retries with no attempt limit, backing off from 1 s to 5 min with each delay jittered to between half and all of that, unless it has no authority to ship with: no retry can find any before the bucket's next write captures some, so it fails for good, and that write's commit queues the ship again rather than wait for its seal.
 
 Because many tiny blocks share a CAR, catalog retrieval uses the indexer's **index-claim /
 sharded-dag-index path** (block CID → byte range within its CAR shard). This two-level lookup is
@@ -1263,7 +1263,7 @@ harness (`make itest`); unit tests cover libraries and pure logic only:
   against content-addressed sharing with other sessions and committed objects), and wait up to
   10 s for the runner's workers to run those releases before answering. The release shreds the blob's key, unwinds it
   on the network as its state requires, then removes its intent; the task runner
-  retries a release that fails, with no attempt limit, backing off from 1 s to 5 min, and the retry
+  retries a release that fails, with no attempt limit, backing off from 1 s to 5 min with each delay jittered to between half and all of that, and the retry
   holds the blob's subject, so a write's `queue-space-shard.add` of the same blob waits behind it. Each
   upload's create schedules its `queue-multipart-upload.abort` one `multipart_session_ttl` out
   (default 7d), which aborts it if it is still open. A successful Complete retains its session in
