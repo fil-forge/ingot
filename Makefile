@@ -40,44 +40,51 @@ itest:
 # `itest-build`), with the ingot binary the harness mounts
 # (INGOT_ITEST_INGOT_BINARY, itest/stack_test.go).
 #
-# Groups are balanced by measured runtime, not by file or theme. The comments
-# are the time each test takes with its stack boot included; rebalance here
-# when `go test -tags itest -v` shows one has moved. The first test to run in
-# a group also absorbs the runner's image pulls, about 25 seconds.
+# Groups follow the suite's themes, split where one theme would push a runner
+# past 5 minutes. The comments are each test's time in CI with its own stack
+# boot included; a test marked (shared) runs on the shared stack, whose ~35s
+# boot falls to the group's first shared test. The first test to run in a
+# group also absorbs the runner's image pulls, about 40 seconds. A group
+# mixing the two keeps the shared stack in the tests that run last (source
+# order: file name, then position), since it stays up until the run ends and
+# a test booting its own stack beside it runs slower. Rebalance here when a
+# group's CI job moves past 5 minutes.
 ifdef ITEST_BIN
 itest-list = cd itest && $(abspath $(ITEST_BIN)) -test.list '.*'
 else
 itest-list = GOWORK=off $(GO) test -tags itest -list '.*' ./itest
 endif
-GROUP_encryption  := TestForgeEncryption                  # ~2m40
-GROUP_conformance := TestForgeVersity                     # 4m08
-GROUP_conformance += TestForgeAWSCLI                      # 2m05
-GROUP_uploads     := TestForgeMaxSizePart                 # 2m45, needs INGOT_ITEST_BIG
-GROUP_uploads     += TestForgeScenarios                   # 1m56
-GROUP_uploads     += TestForgeMultipartExpiryShred        # 1m17
-GROUP_releases    := TestForgeDeleteReleasesNetworkBlob   # 2m14, waits on piri's removal sweep
-GROUP_releases    += TestForgeDeleteBucketReleases        # 1m59
-GROUP_releases    += TestForgeObjectCount                 # 0m47
-GROUP_auth        := TestForgeAccessKeyExpiry             # 2m24, waits for the key to lapse
-GROUP_auth        += TestForgeCopyAuthorization           # 0m46
-GROUP_auth        += TestForgeRoutePermissions            # 0m46
-GROUP_auth        += TestForgeBucketEncryptionPermissions # 0m46
-GROUP_auth        += TestForgeBucketPolicy                # 0m46
-GROUP_auth        += TestForgeTenantStatusReachesCachedKeys # 1m09
-GROUP_localdisk   := TestForgeCatalogUsage                # 1m23
-GROUP_localdisk   += TestForgeLocalBlobBudget             # 1m16
-GROUP_localdisk   += TestForgeRebuildAfterLostVolume      # 0m52
-GROUP_localdisk   += TestForgeReadAfterCatalogRetention   # 0m51
-GROUP_localdisk   += TestForgeReadAfterEviction           # 0m45
+GROUP_encryption  := TestForgeEncryption                  # 1m18
+GROUP_encryption  += TestForgeMultipartExpiryShred        # 1m11
+GROUP_encryption  += TestForgeBucketEncryption            # 0m57
+GROUP_conformance := TestForgeVersity                     # 3m07 (shared)
+GROUP_conformance += TestForgeAWSCLI                      # 0m01 (shared)
+GROUP_uploads     := TestForgeMaxSizePart                 # 1m02, needs INGOT_ITEST_BIG
+GROUP_uploads     += TestForgeScenarios                   # 1m19
+GROUP_releases    := TestForgeDeleteReleasesNetworkBlob   # 0m12 (shared), waits on piri's removal sweep
+GROUP_releases    += TestForgeDeleteBucketReleases        # 0m54 (shared)
+GROUP_releases    += TestForgeObjectCount                 # 0m01 (shared)
+GROUP_auth        := TestForgeAccessKeyExpiry             # 0m12 (shared), waits for the key to lapse
+GROUP_auth        += TestForgeCopyAuthorization           # 0m01 (shared)
+GROUP_auth        += TestForgeRoutePermissions            # 0m01 (shared)
+GROUP_auth        += TestForgeBucketEncryptionPermissions # 0m01 (shared)
+GROUP_auth        += TestForgeBucketPolicy                # 0m01 (shared)
+GROUP_auth        += TestForgeTenantStatusReachesCachedKeys # 0m02 (shared)
+GROUP_eviction    := TestForgeReadAfterEviction           # 0m43
+GROUP_eviction    += TestForgeLocalBlobBudget             # 1m16
+GROUP_eviction    += TestForgeUncachedWrites              # 0m46
+GROUP_catalog     := TestForgeCatalogUsage                # 1m10
+GROUP_catalog     += TestForgeRebuildAfterLostVolume      # 0m52
+GROUP_catalog     += TestForgeReadAfterCatalogRetention   # 0m50
 
 # TestForgeS3Compat runs in its own CI job and belongs to no group.
-GROUP_CLAIMED := $(GROUP_encryption) $(GROUP_conformance) $(GROUP_uploads) $(GROUP_releases) $(GROUP_auth) $(GROUP_localdisk) TestForgeS3Compat
+GROUP_CLAIMED := $(GROUP_encryption) $(GROUP_conformance) $(GROUP_uploads) $(GROUP_releases) $(GROUP_auth) $(GROUP_eviction) $(GROUP_catalog) TestForgeS3Compat
 
 # `rest` is the complement, so a test added to itest/ runs there rather than
-# matching no group and silently never running: BucketEncryption (2m01), and
-# CompleteKeepalive, UncachedWrites, DeferredMultipart and NativeProvision at
-# ~0m45 each (~5m00 in total); MultipartManyParts skips unless
-# INGOT_ITEST_MP_BENCH=1.
+# matching no group and silently never running: CompleteKeepalive (0m46),
+# DeferredMultipart, WriteLockedTenantIsReadOnly and NativeProvision (0m01
+# each, shared);
+# MultipartManyParts skips unless INGOT_ITEST_MP_BENCH=1.
 GROUP_ALL  = $(filter Test%,$(shell $(itest-list)))
 GROUP_rest = $(filter-out $(GROUP_CLAIMED),$(GROUP_ALL))
 
@@ -88,9 +95,9 @@ empty :=
 space := $(empty) $(empty)
 group-regex = ^($(subst $(space),|,$(strip $(GROUP_$(1)))))$$
 
-## itest-group: run one group of the integration suite (GROUP=encryption|conformance|uploads|releases|auth|localdisk|rest)
+## itest-group: run one group of the integration suite (GROUP=encryption|conformance|uploads|releases|auth|eviction|catalog|rest)
 itest-group:
-	@test -n "$(strip $(GROUP))" || { echo "itest-group: set GROUP=encryption|conformance|uploads|releases|auth|localdisk|rest"; exit 2; }
+	@test -n "$(strip $(GROUP))" || { echo "itest-group: set GROUP=encryption|conformance|uploads|releases|auth|eviction|catalog|rest"; exit 2; }
 	@test -n "$(strip $(GROUP_$(GROUP)))" || { echo "itest-group: GROUP=$(GROUP) selects no tests (unknown group, or 'go test -list' failed above)"; exit 2; }
 ifdef ITEST_BIN
 	cd itest && $(abspath $(ITEST_BIN)) -test.v -test.timeout 20m -test.run '$(call group-regex,$(GROUP))'

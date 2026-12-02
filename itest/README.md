@@ -28,10 +28,10 @@ ingot's local disk, say), calls `forgeStack(t)` and boots its own (~40s of its
 runtime).
 
 CI splits the tests into groups, one runner each, defined in the Makefile
-beside `itest-group` and balanced by measured runtime. `rest` is the
-complement of the others, so a test added here runs in CI without being
-assigned anywhere. Rebalance the lists when `go test -tags itest -v` shows a
-duration has moved.
+beside `itest-group` and grouped by theme, with a theme split where it would
+push a runner past 5 minutes. `rest` is the complement of the others, so a test
+added here runs in CI without being assigned anywhere. Rebalance the lists when
+a group's CI job moves past 5 minutes.
 
 ## Hilt-era provisioning and credentials
 
