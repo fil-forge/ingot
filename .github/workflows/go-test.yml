@@ -5,7 +5,7 @@ name: Go Test
 # passes — a broken test fails the PR in a few minutes instead of tying up
 # runners booting the Forge stack.
 #
-# The Docker-backed work spreads over eight runners: seven `itest-groups` and
+# The Docker-backed work spreads over nine runners: eight `itest-groups` and
 # `s3compat`, which runs the compatibility corpus (the groups leave
 # INGOT_S3COMPAT unset, so TestForgeS3Compat skips itself there). Group
 # membership lives in the Makefile, target `itest-group`; job `itest`
