@@ -305,6 +305,45 @@ func TestRebuild_SegmentsStayUnderSealBytes(t *testing.T) {
 	}
 }
 
+// TestRebuild_SegmentsStayUnderSealBlocks: a lost segment's blocks are split
+// into rebuilt segments of at most SealBlocks, across the journal's pages.
+func TestRebuild_SegmentsStayUnderSealBlocks(t *testing.T) {
+	ctx := context.Background()
+	mem := newPGMeta(t)
+	if err := mem.Create(ctx, "bk", testutil.RandomDID(t), registry.CreateState{Tenant: testutil.RandomDID(t)}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// More blocks than one journal page (256) holds, and a SealBlocks that
+	// fills a rebuilt segment exactly at the end of a page.
+	_, lost := journalSegment(t, mem, "bk", 310)
+
+	m, err := logstore.OpenManager(ctx, logstore.ManagerConfig{
+		Dir:      t.TempDir(),
+		Meta:     mem,
+		Catalog:  logstore.PlaneConfig{SealBlocks: 128, SealAge: time.Hour, Ship: true},
+		FlushFor: (&shipRecorder{}).forBucket,
+		Logger:   zaptest.NewLogger(t),
+	})
+	if err != nil {
+		t.Fatalf("OpenManager: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close(ctx) })
+
+	requireReadable(t, m, lost)
+	rows, err := mem.ListSegments(ctx, blockstore.PlaneCatalog, "bk")
+	if err != nil {
+		t.Fatalf("ListSegments: %v", err)
+	}
+	var got []int
+	for _, r := range rows {
+		// Nothing shipped, so the journal still files each rebuilt segment's blocks.
+		got = append(got, len(mem.JournaledBlocks(t, r.Seq)))
+	}
+	if want := []int{128, 128, 54}; !slices.Equal(got, want) {
+		t.Fatalf("rebuilt segments hold %v blocks, want %v", got, want)
+	}
+}
+
 // TestRebuild_JournalOnlyBucket: a bucket whose lost segment's row is already
 // gone (an older recovery deleted it) is found from the journal alone.
 func TestRebuild_JournalOnlyBucket(t *testing.T) {
@@ -780,4 +819,103 @@ func TestRecover_SeveralOpenSegments(t *testing.T) {
 	m, err := openRebuildManager(t, dir, newPGMeta(t), &shipRecorder{})
 	require.NoError(t, err, "OpenManager over two open segments")
 	requireReadable(t, m, written)
+}
+
+// TestRebuild_OversizedSegmentRemovedByHand: a sealed, unshipped segment
+// written before SealBlocks was set holds more blocks than the limit. With its
+// files removed and SealBlocks set, the next start rebuilds its blocks from
+// the journal into segments within the limit, retires its row, and ships them.
+func TestRebuild_OversizedSegmentRemovedByHand(t *testing.T) {
+	ctx := context.Background()
+	mem := newPGMeta(t)
+	if err := mem.Create(ctx, "bk", testutil.RandomDID(t), registry.CreateState{Tenant: testutil.RandomDID(t)}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	dir := t.TempDir()
+	open := func(sealBlocks int, ship *shipRecorder) *logstore.Manager {
+		m, err := logstore.OpenManager(ctx, logstore.ManagerConfig{
+			Dir:      dir,
+			Meta:     mem,
+			Catalog:  logstore.PlaneConfig{SealBlocks: sealBlocks, SealAge: time.Hour, Ship: true, Retain: 100},
+			FlushFor: ship.forBucket,
+			Logger:   zaptest.NewLogger(t),
+		})
+		if err != nil {
+			t.Fatalf("OpenManager: %v", err)
+		}
+		return m
+	}
+
+	// No limit: one commit of 300 blocks lands in one segment, which can't ship.
+	blocks := make([]block.Block, 300)
+	for i := range blocks {
+		blocks[i] = block.NewBlock([]byte(fmt.Sprintf("oversized/block-%04d", i)))
+	}
+	m := open(0, &shipRecorder{refuse: true})
+	appended, err := m.AppendBatch(ctx, blocks, blockstore.OpRoot{Bucket: "bk", Root: blocks[len(blocks)-1].Cid()})
+	if err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	if len(appended) != 1 {
+		t.Fatalf("the batch went into %d segments, want 1", len(appended))
+	}
+	old := appended[0].Segment
+	mem.commitJournaled(t, "bk", old, blocks)
+	if err := m.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// A start with the files in place seals the segment and keeps it whole.
+	m = open(128, &shipRecorder{refuse: true})
+	if err := m.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := len(mem.JournaledBlocks(t, old)); got != 300 {
+		t.Fatalf("a restart left %d journal rows under the oversized segment, want all 300", got)
+	}
+
+	catalog := filepath.Join(dir, "bk", blockstore.PlaneCatalog.String())
+	for _, ext := range []string{".car", ".idx", ".ops"} {
+		matches, _ := filepath.Glob(filepath.Join(catalog, "seg-*"+ext))
+		if len(matches) != 1 {
+			t.Fatalf("%d %s files, want the oversized segment's one", len(matches), ext)
+		}
+		if err := os.Remove(matches[0]); err != nil {
+			t.Fatalf("remove: %v", err)
+		}
+	}
+
+	ship := &shipRecorder{}
+	m = open(128, ship)
+	t.Cleanup(func() { _ = m.Close(ctx) })
+	requireReadable(t, m, blocks)
+
+	rows, err := mem.ListSegments(ctx, blockstore.PlaneCatalog, "bk")
+	if err != nil {
+		t.Fatalf("ListSegments: %v", err)
+	}
+	var got []int
+	for _, r := range rows {
+		got = append(got, len(mem.JournaledBlocks(t, r.Seq)))
+	}
+	if want := []int{128, 128, 44}; !slices.Equal(got, want) {
+		t.Fatalf("rebuilt segments hold %v blocks, want %v", got, want)
+	}
+	retired, err := mem.ListRetiredSegments(ctx, blockstore.PlaneCatalog, "bk")
+	if err != nil {
+		t.Fatalf("ListRetiredSegments: %v", err)
+	}
+	if len(retired) != 1 || retired[0].Seq != old {
+		t.Fatalf("retired rows = %+v, want the oversized segment %d", retired, old)
+	}
+
+	if err := m.ShipBucket(ctx, "bk"); err != nil {
+		t.Fatalf("ShipBucket: %v", err)
+	}
+	stats, err := mem.CatalogJournalStats(ctx)
+	if err != nil {
+		t.Fatalf("CatalogJournalStats: %v", err)
+	}
+	if len(ship.shipped()) != 3 || stats.Blocks != 0 {
+		t.Fatalf("shipped %v with %d journal rows left, want 3 segments and none", ship.shipped(), stats.Blocks)
+	}
 }

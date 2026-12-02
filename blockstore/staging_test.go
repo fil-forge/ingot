@@ -169,10 +169,9 @@ func TestLayeredAndStagingHappyPath(t *testing.T) {
 	appended, err := stage.Commit(context.Background(), makeRoot(t, "alpha"))
 	require.NoError(t, err, "Commit")
 	// The commit journals what the log took, under the segment it went into.
-	require.NotZero(t, appended.Segment, "Commit reported no segment")
-	require.Len(t, appended.Blocks, 2, "Commit reported blocks")
-	require.Equal(t, a.Cid(), appended.Blocks[0].Cid(), "Commit reported blocks out of put order")
-	require.Equal(t, b.Cid(), appended.Blocks[1].Cid(), "Commit reported blocks out of put order")
+	require.Len(t, appended, 1, "Commit reported parts")
+	require.NotZero(t, appended[0].Segment, "Commit reported no segment")
+	require.Equal(t, []block.Block{a, b}, appended[0].Blocks, "Commit reported blocks out of put order")
 
 	for _, blk := range []block.Block{a, b} {
 		got, err := bs.GetBlock(context.Background(), did.Undef, blk.Cid())
