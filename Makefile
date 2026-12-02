@@ -47,7 +47,7 @@ itest-list = cd itest && $(abspath $(ITEST_BIN)) -test.list '.*'
 else
 itest-list = GOWORK=off $(GO) test -tags itest -list '.*' ./itest
 endif
-GROUP_encryption  := TestForgeEncryption                  # 5m26
+GROUP_encryption  := TestForgeEncryption                  # ~2m40
 GROUP_conformance := TestForgeVersity                     # 4m08
 GROUP_conformance += TestForgeAWSCLI                      # 2m05
 GROUP_uploads     := TestForgeMaxSizePart                 # 2m45, needs INGOT_ITEST_BIG
