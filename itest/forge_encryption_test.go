@@ -32,7 +32,7 @@ import (
 // pin, against a forge-mode stack under the DEFAULT config (~254 MiB
 // max_blob_size, aesstream's 256 KiB chunks) — the tamper subtests depend on
 // a blob holding several chunks, which the smallblob config collapses. The
-// one change is a 10s release grace (testdata/config-releasegrace.yaml): the
+// one change is a 10s release grace (withShortReleaseGrace): the
 // shred subtests wait for released blobs, which the default 60s grace would
 // hold back for a minute each.
 //
@@ -43,7 +43,7 @@ import (
 // TestForgeMaxSizePart.
 func TestForgeEncryption(t *testing.T) {
 	ctx := t.Context()
-	s, endpoint := forgeStack(t, withShortReleaseGraceConfig())
+	s, endpoint := forgeStack(t, withShortReleaseGrace())
 	accessKey, secretKey := hiltProvisionTenant(t, ctx, s, "encryption")
 	cl := sdkClient(forgeS3Conf(endpoint, accessKey, secretKey))
 
