@@ -147,6 +147,9 @@ var shared struct {
 	// means go test is repeating the run (-count, -cpu): the tenants and
 	// buckets it creates already exist here, so the repeat gets a new stack.
 	users map[string]bool
+	// failed records that a test using this stack failed, so its logs are
+	// written when it closes, including when a repeated pass replaces it.
+	failed bool
 }
 
 // sharedForgeStack returns the default-config stack that the tests calling it
@@ -184,6 +187,17 @@ func sharedForgeStack(t *testing.T) (*stack.Stack, string) {
 			}
 		}
 	}
+	used := shared.stack
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		shared.mu.Lock()
+		defer shared.mu.Unlock()
+		if used != nil && shared.stack == used {
+			shared.failed = true
+		}
+	})
 	require.NoError(t, shared.err)
 	shared.users[t.Name()] = true
 	t.Logf("forge-mode ingot S3 endpoint (shared stack): %s", shared.endpoint)
@@ -191,7 +205,8 @@ func sharedForgeStack(t *testing.T) (*stack.Stack, string) {
 }
 
 // closeSharedForgeStack tears down the shared stack, if a test booted one,
-// writing its containers' logs first when a test failed.
+// writing its containers' logs first when failed is set or a test using it
+// failed.
 func closeSharedForgeStack(failed bool) {
 	shared.mu.Lock()
 	defer shared.mu.Unlock()
@@ -201,8 +216,8 @@ func closeSharedForgeStack(failed bool) {
 // closeSharedForgeStackLocked is closeSharedForgeStack with shared.mu held.
 // It leaves shared empty, so the next sharedForgeStack call boots afresh.
 func closeSharedForgeStackLocked(failed bool) {
-	s := shared.stack
-	shared.stack, shared.endpoint, shared.err, shared.users = nil, "", nil, nil
+	s, failed := shared.stack, failed || shared.failed
+	shared.stack, shared.endpoint, shared.err, shared.users, shared.failed = nil, "", nil, nil, false
 	if s == nil {
 		return
 	}
