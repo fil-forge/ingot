@@ -79,6 +79,15 @@ func CountRead(ctx context.Context, src ReadSource) {
 	}
 }
 
+// Reads returns how many reads in ctx's request so far were served from src;
+// 0 for a context outside any request.
+func Reads(ctx context.Context, src ReadSource) int64 {
+	if rc, ok := ctx.Value(readCountsKey{}).(*readCounts); ok {
+		return rc[src].Load()
+	}
+	return 0
+}
+
 func attachReadCounts(rc *fasthttp.RequestCtx) *readCounts {
 	counts := new(readCounts)
 	rc.SetUserValue(readCountsKey{}, counts)

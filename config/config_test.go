@@ -421,6 +421,22 @@ func TestValidate_AcceptsZeroBucketQueueWorkersAsTheDefault(t *testing.T) {
 	require.NoError(t, cfg.Validate(), "Validate")
 }
 
+func TestLoad_BlobMaxIdleConnsPerHostFromEnv(t *testing.T) {
+	t.Setenv("INGOT_BLOB_MAX_IDLE_CONNS_PER_HOST", "256")
+	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(cfgFile, []byte("data_dir: /any-dir\n"), 0o600), "write config")
+	cfg, err := Load(cfgFile)
+	require.NoError(t, err, "Load")
+	require.Equal(t, 256, cfg.BlobMaxIdleConnsPerHost, "blob_max_idle_conns_per_host")
+}
+
+func TestValidate_RejectsNegativeBlobMaxIdleConnsPerHost(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.BlobMaxIdleConnsPerHost = -1
+	err := cfg.Validate()
+	require.ErrorContains(t, err, "blob_max_idle_conns_per_host -1: must not be negative")
+}
+
 func TestValidate_PprofAddr(t *testing.T) {
 	cases := []struct {
 		pprofAddr string

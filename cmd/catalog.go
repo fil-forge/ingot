@@ -29,8 +29,8 @@ import (
 	"github.com/fil-forge/ingot/cars"
 	"github.com/fil-forge/ingot/config"
 	"github.com/fil-forge/ingot/iam"
+	"github.com/fil-forge/ingot/internal/blobhttp"
 	"github.com/fil-forge/ingot/internal/reqscope"
-	"github.com/fil-forge/ingot/internal/tracing"
 	"github.com/fil-forge/ingot/logstore"
 	"github.com/fil-forge/ingot/registry"
 )
@@ -283,7 +283,7 @@ func newForgeSegments(cfg config.Config, pg *registry.Postgres, key accessKey) (
 	forge, err := blockstore.NewForge(blockstore.ForgeConfig{
 		Locator:    registry.NewLocalLocator(pg, pg),
 		Signer:     id,
-		HTTPClient: tracing.NewHTTPClient(),
+		HTTPClient: blobhttp.NewClient(cfg.BlobMaxIdleConnsPerHost),
 		Logger:     logger,
 	})
 	if err != nil {

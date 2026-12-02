@@ -49,6 +49,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"net/url"
 
 	"github.com/fil-forge/libforge/identity"
@@ -68,6 +69,7 @@ import (
 	"github.com/fil-forge/ingot/config"
 	"github.com/fil-forge/ingot/forgeclient"
 	"github.com/fil-forge/ingot/iam"
+	"github.com/fil-forge/ingot/internal/blobhttp"
 	"github.com/fil-forge/ingot/internal/tracing"
 	"github.com/fil-forge/ingot/logstore"
 	"github.com/fil-forge/ingot/migrations"
@@ -111,6 +113,7 @@ func Module(cfg config.Config) fx.Option {
 		fx.Provide(
 			provideRegistry,
 			provideTaskRunner,
+			provideBlobHTTPClient,
 			provideForgeReader,
 			provideTokenStore,
 			provideForgeClient,
@@ -610,17 +613,27 @@ func provideMigrationHook(pool *pgxpool.Pool, tasks *taskrunner.Runner, logger *
 // read of the shipped shard. Per-space retrieval authority is the
 // request-scoped proof store the IAM service stashes on the context; Forge
 // reads it from there, so this reader takes no proof dependency.
-func provideForgeReader(cfg config.Config, id identity.Identity, locations registry.LocationStore, inclusions registry.InclusionStore, logger *zap.Logger) (blockstore.BlockReader, error) {
+func provideForgeReader(cfg config.Config, blobClient blobHTTPClient, id identity.Identity, locations registry.LocationStore, inclusions registry.InclusionStore, logger *zap.Logger) (blockstore.BlockReader, error) {
 	forge, err := blockstore.NewForge(blockstore.ForgeConfig{
 		Locator:    registry.NewLocalLocator(locations, inclusions),
 		Signer:     id,
-		HTTPClient: tracing.NewHTTPClient(),
+		HTTPClient: blobClient.Client,
 		Logger:     logger,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return blockstore.NewCached(forge, config.ResolveReadCacheBytes(cfg.ReadCacheBytes)), nil
+}
+
+// blobHTTPClient is the one HTTP client for blob transfers with storage
+// providers, so the uploader's PUTs and the read tier's retrieval GETs share
+// its idle connections. A named type keeps it apart from other *http.Client
+// values in the graph.
+type blobHTTPClient struct{ *http.Client }
+
+func provideBlobHTTPClient(cfg config.Config) blobHTTPClient {
+	return blobHTTPClient{blobhttp.NewClient(cfg.BlobMaxIdleConnsPerHost)}
 }
 
 // uploaderResult exposes the one *uploader.Forge under every upload seam:
@@ -640,8 +653,8 @@ type uploaderResult struct {
 // the upload service (/blob/add → /ucan/conclude → /blob/accept → /index/add).
 // The same client both ships sealed catalog shards (Uploader) and streams
 // individual body blobs (Streaming).
-func provideUploader(c *forgeclient.Client, logger *zap.Logger) (uploaderResult, error) {
-	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: tracing.NewHTTPClient(), Logger: logger})
+func provideUploader(blobClient blobHTTPClient, c *forgeclient.Client, logger *zap.Logger) (uploaderResult, error) {
+	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: blobClient.Client, Logger: logger})
 	if err != nil {
 		return uploaderResult{}, err
 	}

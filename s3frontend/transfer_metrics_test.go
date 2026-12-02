@@ -80,3 +80,69 @@ func TestTransferMetrics(t *testing.T) {
 	got = collectTransferMetrics(t, reader)
 	require.Equal(t, int64(1000+backend.MinPartSize), got["ingot.s3.object_ingress_bytes"], "after UploadPart: ingress")
 }
+
+// histogram is one size histogram data point: its bounds, count and sum.
+type histogram struct {
+	bounds []float64
+	count  uint64
+	sum    int64
+}
+
+// collectSizeHistograms reads the size histograms, keyed by name and upload
+// attribute ("" for none).
+func collectSizeHistograms(t *testing.T, reader *sdkmetric.ManualReader) map[[2]string]histogram {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm), "collect")
+	got := map[[2]string]histogram{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			d, ok := m.Data.(metricdata.Histogram[int64])
+			if !ok {
+				continue
+			}
+			for _, dp := range d.DataPoints {
+				upload, _ := dp.Attributes.Value("upload")
+				got[[2]string{m.Name, upload.AsString()}] = histogram{bounds: dp.Bounds, count: dp.Count, sum: dp.Sum}
+			}
+		}
+	}
+	return got
+}
+
+// TestSizeHistograms: a committed PutObject records its object's size as a
+// single upload and a committed CompleteMultipartUpload as a multipart one,
+// each part UploadPart stores records its size, and a failed put, a copy and
+// a repeated Complete record nothing.
+func TestSizeHistograms(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	b, _ := newSweepBackend(t, meteredBackend(reader))
+	ctx := t.Context()
+
+	bucket, key := sweepBucket, "obj"
+	body := bytes.Repeat([]byte{'a'}, 1000)
+	_, err := b.PutObject(ctx, s3response.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(body), ContentLength: byteLen(body)})
+	require.NoError(t, err, "PutObject")
+	missing := "no-such-bucket"
+	_, err = b.PutObject(ctx, s3response.PutObjectInput{Bucket: &missing, Key: &key, Body: bytes.NewReader(body), ContentLength: byteLen(body)})
+	require.Error(t, err, "PutObject to a missing bucket")
+	dst, src := "copy", bucket+"/"+key
+	_, err = b.CopyObject(ctx, s3response.CopyObjectInput{Bucket: &bucket, Key: &dst, CopySource: &src})
+	require.NoError(t, err, "CopyObject")
+
+	uploadID := mpCreate(t, b, "mp", "", "")
+	parts := uploadDistinctParts(t, b, "mp", uploadID, 2)
+	_, err = mpComplete(t, b, "mp", uploadID, parts, nil)
+	require.NoError(t, err, "CompleteMultipartUpload")
+	_, err = mpComplete(t, b, "mp", uploadID, parts, nil)
+	require.NoError(t, err, "repeated CompleteMultipartUpload")
+
+	objectBounds := []float64{1 << 10, 1 << 12, 1 << 14, 1 << 16, 1 << 18, 1 << 20, 1 << 22, 1 << 24,
+		1 << 26, 1 << 28, 1 << 30, 1 << 32, 1 << 34, 1 << 36, 1 << 38, 1 << 40}
+	partBounds := []float64{1 << 20, 1 << 22, 1 << 24, 1 << 26, 1 << 28, 1 << 30, 1 << 32}
+	require.Equal(t, map[[2]string]histogram{
+		{"ingot.s3.object_size", "single"}:    {bounds: objectBounds, count: 1, sum: 1000},
+		{"ingot.s3.object_size", "multipart"}: {bounds: objectBounds, count: 1, sum: 2 * backend.MinPartSize},
+		{"ingot.multipart.part_size", ""}:     {bounds: partBounds, count: 2, sum: 2 * backend.MinPartSize},
+	}, collectSizeHistograms(t, reader))
+}
