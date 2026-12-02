@@ -4,6 +4,7 @@
 package blobhttp
 
 import (
+	"crypto/tls"
 	"net/http"
 
 	"github.com/fil-forge/ingot/internal/tracing"
@@ -45,6 +46,16 @@ func NewTransport(maxIdleConnsPerHost int) *http.Transport {
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
 	transport.Protocols = &protocols
+	// Clone copies the TLS config that configuring HTTP/2 on
+	// http.DefaultTransport left behind, whose ALPN list offers "h2". With
+	// HTTP/2 off, the transport never removes it, so a server that supports
+	// HTTP/2 picks it and answers HTTP/1.1 requests with HTTP/2 frames. The
+	// config is nil when GODEBUG=http2client=0 kept HTTP/2 off
+	// http.DefaultTransport.
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	transport.MaxIdleConns = 0
 	transport.MaxIdleConnsPerHost = maxIdleConnsPerHost
 	return transport

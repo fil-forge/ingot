@@ -26,20 +26,23 @@ func TestTransportProtocol(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name+" sends "+tc.wantProto+" to a server offering HTTP/2", func(t *testing.T) {
-			protos := make(chan string, 1)
-			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				protos <- r.Proto
-			}))
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 			server.EnableHTTP2 = true
 			server.StartTLS()
 			t.Cleanup(server.Close)
 
 			transport := tc.transport()
-			transport.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig
+			// Trust the server's certificate and keep the rest of the
+			// transport's TLS config: its NextProtos decide what ALPN offers.
+			transport.TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 			t.Cleanup(transport.CloseIdleConnections)
-			send(t, transport, http.MethodPut, server.URL)
+			req, err := http.NewRequest(http.MethodPut, server.URL, strings.NewReader("blob"))
+			require.NoError(t, err)
+			resp, err := transport.RoundTrip(req)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
 
-			require.Equal(t, tc.wantProto, <-protos)
+			require.Equal(t, tc.wantProto, resp.Proto)
 		})
 	}
 }
