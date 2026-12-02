@@ -30,7 +30,7 @@ import (
 //	go test -tags itest ./itest -run TestForgeAccessKeyExpiry -v -timeout 900s
 func TestForgeAccessKeyExpiry(t *testing.T) {
 	ctx := t.Context()
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 
 	const tenant, bucket, key = "keyexpiry", "keyexpiry", "obj"
 	ak, sk := hiltProvisionTenant(t, ctx, s, tenant)

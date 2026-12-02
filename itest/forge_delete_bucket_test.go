@@ -43,7 +43,7 @@ import (
 // on.
 func TestForgeDeleteBucketReleases(t *testing.T) {
 	ctx := t.Context()
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 	const tenant = "delbucketrel"
 	accessKey, secretKey := hiltProvisionTenant(t, ctx, s, tenant)
 	cl := sdkClient(forgeS3Conf(endpoint, accessKey, secretKey))

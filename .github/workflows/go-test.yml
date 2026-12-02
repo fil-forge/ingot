@@ -12,7 +12,8 @@ name: Go Test
 # aggregates the groups into the one check the branch ruleset requires.
 #
 # A runner per group is what makes the split pay: itest/ is a single Go
-# package, so its tests run serially and each one boots its own Forge stack.
+# package, so its tests run serially, each on a Forge stack it boots or on
+# the one the default-config tests share.
 # Two of them also cannot share a Docker host, because itest/'s TestMain
 # sweeps every leaked `smeltery-*` container on startup — which would take
 # out the other run's live stack.

@@ -53,7 +53,8 @@ import (
 const forgeRegion = "us-west-1"
 
 // TestMain sweeps containers/volumes leaked by prior crashed itest runs (same
-// smeltery- project prefix as any smelt-SDK stack). Best-effort: a missing
+// smeltery- project prefix as any smelt-SDK stack), runs the tests, then tears
+// down the stack sharedForgeStack booted, if any. Best-effort: a missing
 // docker only matters once a test actually boots a stack.
 func TestMain(m *testing.M) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -61,7 +62,9 @@ func TestMain(m *testing.M) {
 		log.Printf("itest: pre-test sweep warning: %v", err)
 	}
 	cancel()
-	os.Exit(m.Run())
+	code := m.Run()
+	closeSharedForgeStack(code != 0)
+	os.Exit(code)
 }
 
 var (
@@ -117,12 +120,80 @@ func localIngotBinary(t *testing.T) string {
 // forgeStack boots the smelt stack with the working tree's ingot injected
 // (plus any extra stack options), waits for ingot's S3 listener, and returns
 // the stack and ingot's host endpoint. Callers must provision a hilt tenant
-// first (hiltProvisionTenant) and sign with its credentials. The stack lives until the calling test —
-// including all of its subtests — completes; share it across categories by
-// booting in a parent test and passing the conf into t.Run subtests.
+// first (hiltProvisionTenant) and sign with its credentials. The stack lives
+// until the calling test — including all of its subtests — completes. A test
+// that runs on the default config and leaves nothing behind that another test
+// could trip over uses sharedForgeStack instead, which saves the boot.
 func forgeStack(t *testing.T, extra ...stack.Option) (*stack.Stack, string) {
 	t.Helper()
 	t.Logf("booting the smelt Forge stack (~1-2 min; first run also compiles ingot and pulls images)")
+	s := stack.NewTestStack(t, forgeStackOptions(t, extra...)...)
+	endpoint := s.IngotEndpoint()
+	waitHTTPOK(t, endpoint+"/health", 2*time.Minute)
+	t.Logf("forge-mode ingot S3 endpoint: %s", endpoint)
+	return s, endpoint
+}
+
+// shared is the stack sharedForgeStack boots on first use and TestMain tears
+// down once every test has run.
+var shared struct {
+	once     sync.Once
+	stack    *stack.Stack
+	endpoint string
+	err      error
+}
+
+// sharedForgeStack returns the default-config stack that the tests calling it
+// share, and ingot's host endpoint on it. The first caller boots it; TestMain
+// tears it down after the last test. A test using it shares hilt, ingot and
+// piri with the others, so it provisions its own tenant under an id no other
+// test uses, names its buckets uniquely (bucket names are global), and asserts
+// only on its own buckets, objects and blobs: never totals over ingot's tables
+// or local disk, nor piri log lines that do not name its own blobs. A test that
+// needs another config, or leaves the stack different for the tests after it
+// (wiping ingot's local disk, say), calls forgeStack.
+func sharedForgeStack(t *testing.T) (*stack.Stack, string) {
+	t.Helper()
+	opts := forgeStackOptions(t)
+	shared.once.Do(func() {
+		t.Logf("booting the shared smelt Forge stack (~1-2 min; first run also compiles ingot and pulls images)")
+		s, err := stack.NewStack(context.Background(), "shared", opts...)
+		if err != nil {
+			shared.err = fmt.Errorf("boot the shared Forge stack: %w", err)
+			return
+		}
+		shared.stack = s
+		shared.endpoint = s.IngotEndpoint()
+		if err := waitHealthy(shared.endpoint+"/health", 2*time.Minute); err != nil {
+			shared.err = fmt.Errorf("shared Forge stack: %w", err)
+		}
+	})
+	require.NoError(t, shared.err)
+	t.Logf("forge-mode ingot S3 endpoint (shared stack): %s", shared.endpoint)
+	return shared.stack, shared.endpoint
+}
+
+// closeSharedForgeStack tears down the shared stack, if a test booted one,
+// writing its containers' logs first when a test failed.
+func closeSharedForgeStack(failed bool) {
+	if shared.stack == nil {
+		return
+	}
+	if failed {
+		shared.stack.DumpLogs()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := shared.stack.Close(ctx); err != nil {
+		log.Printf("itest: shared stack teardown: %v", err)
+	}
+}
+
+// forgeStackOptions are the stack options forgeStack and sharedForgeStack
+// boot with: a Postgres-backed piri, the working tree's ingot, the env
+// overrides below, then extra.
+func forgeStackOptions(t *testing.T, extra ...stack.Option) []stack.Option {
+	t.Helper()
 	opts := []stack.Option{
 		// Postgres-backed piri: piri:main's curio PDP pipeline refuses
 		// sqlite ("curio PDP pipeline requires Postgres") as of 2026-07-24.
@@ -170,12 +241,7 @@ func forgeStack(t *testing.T, extra ...stack.Option) (*stack.Stack, string) {
 		t.Logf("using hilt binary override: %s", bin)
 		opts = append(opts, stack.WithServiceBinary("hilt", bin))
 	}
-	opts = append(opts, extra...)
-	s := stack.MustNewStack(t, opts...)
-	endpoint := s.IngotEndpoint()
-	waitHTTPOK(t, endpoint+"/health", 2*time.Minute)
-	t.Logf("forge-mode ingot S3 endpoint: %s", endpoint)
-	return s, endpoint
+	return append(opts, extra...)
 }
 
 // withSmallBlobConfig mounts testdata/config-smallblob.yaml over the ingot
@@ -314,18 +380,24 @@ func forgeS3ConfVersioned(endpoint, accessKey, secretKey string) *integration.S3
 // waitHTTPOK polls url until it returns 2xx or the timeout elapses.
 func waitHTTPOK(t *testing.T, url string, timeout time.Duration) {
 	t.Helper()
+	require.NoError(t, waitHealthy(url, timeout))
+}
+
+// waitHealthy polls url until it answers 2xx, or returns an error once
+// timeout has passed.
+func waitHealthy(url string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		resp, err := http.Get(url)
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				return
+				return nil
 			}
 		}
 		time.Sleep(time.Second)
 	}
-	require.FailNow(t, "not healthy", "%s after %s", url, timeout)
+	return fmt.Errorf("%s not healthy after %s", url, timeout)
 }
 
 // hiltAllPermissions is every S3 permission hilt recognizes (its pkg/s3perm

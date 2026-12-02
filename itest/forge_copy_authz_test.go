@@ -28,7 +28,7 @@ import (
 //	go test -tags itest ./itest -run TestForgeCopyAuthorization -v -timeout 900s
 func TestForgeCopyAuthorization(t *testing.T) {
 	ctx := t.Context()
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 
 	// Tenant A: two buckets, an object in the first, and three keys: every
 	// permission on every bucket; PutObject only; every permission but scoped
