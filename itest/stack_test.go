@@ -163,6 +163,9 @@ func sharedForgeStack(t *testing.T) (*stack.Stack, string) {
 	opts := forgeStackOptions(t)
 	shared.mu.Lock()
 	defer shared.mu.Unlock()
+	// A test name repeats only in a later pass of -count or -cpu, and go test
+	// finishes every test of one pass, parallel ones included, before starting
+	// the next. So no other test is using the stack when it closes here.
 	if shared.users[t.Name()] {
 		t.Logf("%s ran on the shared stack already: go test is repeating the run, so it gets a new stack", t.Name())
 		closeSharedForgeStackLocked(false)
