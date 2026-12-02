@@ -113,8 +113,8 @@ func SplitBody(ctx context.Context, w blockstore.BlobWriter, r io.Reader, maxBlo
 
 // lazyETagHash is the whole-body MD5 pass, started by the first byte. A
 // zero-byte body never starts it: no goroutine, and Sum reports the constant
-// empty digest. Once started it is an asyncHash over the body's own MD5 (see
-// newETagHash), and Sum is idempotent as there.
+// empty digest. Once started it is an asyncHash over the body's own MD5, and
+// Sum is idempotent as there.
 type lazyETagHash struct {
 	a *asyncHash
 }
@@ -124,7 +124,7 @@ func (l *lazyETagHash) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	if l.a == nil {
-		l.a = newAsyncHash(newETagHash())
+		l.a = newAsyncHash(md5.New())
 	}
 	return l.a.Write(p)
 }
@@ -148,7 +148,7 @@ type MD5Writer struct {
 }
 
 // NewMD5Writer returns an MD5Writer ready to receive the body.
-func NewMD5Writer() *MD5Writer { return &MD5Writer{a: newAsyncHash(newETagHash())} }
+func NewMD5Writer() *MD5Writer { return &MD5Writer{a: newAsyncHash(md5.New())} }
 
 // Write queues p for hashing; the caller may reuse p at once.
 func (m *MD5Writer) Write(p []byte) (int, error) { return m.a.Write(p) }
