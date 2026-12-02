@@ -44,8 +44,11 @@ itest:
 # past 5 minutes. The comments are each test's time in CI with its own stack
 # boot included; a test marked (shared) runs on the shared stack, whose ~35s
 # boot falls to the group's first shared test. The first test to run in a
-# group also absorbs the runner's image pulls, about 40 seconds. Rebalance
-# here when a group's CI job moves past 5 minutes.
+# group also absorbs the runner's image pulls, about 40 seconds. A group
+# mixing the two keeps the shared stack in the tests that run last (source
+# order: file name, then position), since it stays up until the run ends and
+# a test booting its own stack beside it runs slower. Rebalance here when a
+# group's CI job moves past 5 minutes.
 ifdef ITEST_BIN
 itest-list = cd itest && $(abspath $(ITEST_BIN)) -test.list '.*'
 else
@@ -58,7 +61,6 @@ GROUP_conformance := TestForgeVersity                     # 3m07 (shared)
 GROUP_conformance += TestForgeAWSCLI                      # 0m01 (shared)
 GROUP_uploads     := TestForgeMaxSizePart                 # 1m02, needs INGOT_ITEST_BIG
 GROUP_uploads     += TestForgeScenarios                   # 1m19
-GROUP_uploads     += TestForgeDeferredMultipart           # 0m01 (shared)
 GROUP_releases    := TestForgeDeleteReleasesNetworkBlob   # 0m12 (shared), waits on piri's removal sweep
 GROUP_releases    += TestForgeDeleteBucketReleases        # 0m54 (shared)
 GROUP_releases    += TestForgeObjectCount                 # 0m01 (shared)
@@ -80,7 +82,8 @@ GROUP_CLAIMED := $(GROUP_encryption) $(GROUP_conformance) $(GROUP_uploads) $(GRO
 
 # `rest` is the complement, so a test added to itest/ runs there rather than
 # matching no group and silently never running: CompleteKeepalive (0m46),
-# WriteLockedTenantIsReadOnly and NativeProvision (0m01 each, shared);
+# DeferredMultipart, WriteLockedTenantIsReadOnly and NativeProvision (0m01
+# each, shared);
 # MultipartManyParts skips unless INGOT_ITEST_MP_BENCH=1.
 GROUP_ALL  = $(filter Test%,$(shell $(itest-list)))
 GROUP_rest = $(filter-out $(GROUP_CLAIMED),$(GROUP_ALL))
