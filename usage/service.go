@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	hiltclient "github.com/fil-forge/hilt/pkg/client"
 	usagecmds "github.com/fil-forge/libforge/commands/s3/usage"
 	"github.com/fil-forge/ucantone/did"
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -73,8 +75,19 @@ type Service struct {
 	batch     int
 	retention time.Duration
 
+	// flushMu serializes the flushes: the sweeper's and the one Stop makes.
+	flushMu sync.Mutex
+	// pending is the flush whose add failed, retried as it was by the next.
+	pending *egressFlush
+
 	warnings metric.Int64Counter
 	gauges   metric.Registration
+}
+
+// egressFlush is one flush's counts and the ID the store records it by.
+type egressFlush struct {
+	id     uuid.UUID
+	counts []registry.EgressCount
 }
 
 // New creates the service and registers its instruments.
@@ -116,21 +129,32 @@ func New(cfg Config) (*Service, error) {
 }
 
 // Flush adds what the responses have counted since the last flush to the
-// store. If the store cannot take it, the counts stay in memory and go with
-// the next flush.
+// store, as a flush with an ID of its own. If the store cannot take it, the
+// flush stays in memory as it is, and the next one adds it again under the
+// same ID before it takes what was counted since.
 //
-// A write the database committed can still look like a failure here, when its
-// reply is lost, and its counts are then added a second time. That overstates
-// egress by at most one flush interval of this instance's traffic, which is
-// accepted: preventing it takes a record of what each instance has added.
+// An add that failed here may still have committed: its reply was lost, or the
+// deadline cancelled its commit while the commit waited for a synchronous
+// standby, which PostgreSQL then keeps committed locally. The store records
+// each flush's ID with its counts and adds a flush it has recorded no more, so
+// the retry counts nothing twice.
 func (s *Service) Flush(ctx context.Context) error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	if s.pending != nil {
+		if err := s.store.AddEgress(ctx, s.pending.id, s.pending.counts); err != nil {
+			return fmt.Errorf("usage: flush: retry %s: %w", s.pending.id, err)
+		}
+		s.pending = nil
+	}
 	counts := s.counter.take()
 	if len(counts) == 0 {
 		return nil
 	}
-	if err := s.store.AddEgress(ctx, counts); err != nil {
-		s.counter.restore(counts)
-		return fmt.Errorf("usage: flush: %w", err)
+	flush := &egressFlush{id: uuid.New(), counts: counts}
+	if err := s.store.AddEgress(ctx, flush.id, flush.counts); err != nil {
+		s.pending = flush
+		return fmt.Errorf("usage: flush %s: %w", flush.id, err)
 	}
 	return nil
 }

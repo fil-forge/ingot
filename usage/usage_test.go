@@ -14,6 +14,7 @@ import (
 	usagecmds "github.com/fil-forge/libforge/commands/s3/usage"
 	"github.com/fil-forge/libforge/testutil"
 	"github.com/fil-forge/ucantone/did"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
@@ -431,6 +432,45 @@ func TestFlushKeepsCountsItCouldNotStore(t *testing.T) {
 	require.Error(t, f.svc.Flush(ctx), "Flush succeeded on a cancelled context")
 	f.send(t, space, 5)
 	f.flush(t)
+
+	due, err := f.store.DueEgress(context.Background(), 10)
+	require.NoError(t, err)
+	wantCounts(t, due, registry.EgressCount{Space: space, Hour: hour0, Bytes: 105})
+}
+
+// lostReplyStore commits each add and then reports it failed, while fail is
+// set, as when the reply to a commit is lost or the commit is cancelled while
+// it waits for a synchronous standby.
+type lostReplyStore struct {
+	*registry.Postgres
+	fail bool
+}
+
+func (s *lostReplyStore) AddEgress(ctx context.Context, flush uuid.UUID, sent []registry.EgressCount) error {
+	if err := s.Postgres.AddEgress(ctx, flush, sent); err != nil {
+		return err
+	}
+	if s.fail {
+		return errors.New("reply lost")
+	}
+	return nil
+}
+
+// A flush whose add committed but failed at the service is retried as it was,
+// and the store adds it once: the counts are stored once, with what was counted
+// after it.
+func TestFlushCountsACommittedFlushOnceWhenItsReplyIsLost(t *testing.T) {
+	f := newFixture(t, Config{})
+	store := &lostReplyStore{Postgres: f.store, fail: true}
+	svc, err := New(Config{Counter: f.counter, Store: store, Reporter: f.reporter})
+	require.NoError(t, err)
+	space := testutil.RandomDID(t)
+	f.send(t, space, 100)
+
+	require.Error(t, svc.Flush(context.Background()), "Flush succeeded though its reply was lost")
+	store.fail = false
+	f.send(t, space, 5)
+	require.NoError(t, svc.Flush(context.Background()), "Flush")
 
 	due, err := f.store.DueEgress(context.Background(), 10)
 	require.NoError(t, err)

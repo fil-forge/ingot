@@ -11,6 +11,7 @@ import (
 	hiltclient "github.com/fil-forge/hilt/pkg/client"
 	usagecmds "github.com/fil-forge/libforge/commands/s3/usage"
 	"github.com/fil-forge/libforge/testutil"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -70,7 +71,7 @@ func TestServerReportsUsage(t *testing.T) {
 	ctx := t.Context()
 	space := testutil.RandomDID(t)
 	hour := time.Now().UTC().Truncate(time.Hour)
-	require.NoError(t, store.AddEgress(ctx, []registry.EgressCount{{Space: space, Hour: hour, Bytes: 4096}}))
+	require.NoError(t, store.AddEgress(ctx, uuid.New(), []registry.EgressCount{{Space: space, Hour: hour, Bytes: 4096}}))
 
 	require.NoError(t, s.Start(ctx))
 	stopped := false
@@ -141,7 +142,7 @@ func TestServerFlushesUsageWhileAReportIsStuck(t *testing.T) {
 	ctx := t.Context()
 	waiting, counted := testutil.RandomDID(t), testutil.RandomDID(t)
 	hour := time.Now().UTC().Truncate(time.Hour)
-	require.NoError(t, store.AddEgress(ctx, []registry.EgressCount{{Space: waiting, Hour: hour, Bytes: 1}}))
+	require.NoError(t, store.AddEgress(ctx, uuid.New(), []registry.EgressCount{{Space: waiting, Hour: hour, Bytes: 1}}))
 
 	require.NoError(t, s.Start(ctx))
 	t.Cleanup(func() { _ = s.Stop(context.Background()) })

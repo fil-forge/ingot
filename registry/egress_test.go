@@ -10,6 +10,7 @@ import (
 	"github.com/fil-forge/ingot/internal/pgtest"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/testutil"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -56,9 +57,15 @@ func backlogAge(oldest time.Time) string {
 	}
 }
 
+// addEgress adds the counts as a flush of their own.
 func addEgress(t *testing.T, r *registry.Postgres, counts ...registry.EgressCount) {
 	t.Helper()
-	require.NoError(t, r.AddEgress(context.Background(), counts), "AddEgress")
+	addEgressFlush(t, r, uuid.New(), counts...)
+}
+
+func addEgressFlush(t *testing.T, r *registry.Postgres, flush uuid.UUID, counts ...registry.EgressCount) {
+	t.Helper()
+	require.NoError(t, r.AddEgress(context.Background(), flush, counts), "AddEgress")
 }
 
 func dueEgress(t *testing.T, r *registry.Postgres, limit int) []registry.EgressCount {
@@ -116,7 +123,7 @@ func TestAddEgressIgnoresNothingAndRefusesANegativeCount(t *testing.T) {
 	addEgress(t, r, registry.EgressCount{Space: space, Hour: egressHour0, Bytes: 0})
 	wantDue(t, dueEgress(t, r, 10))
 
-	require.Error(t, r.AddEgress(context.Background(), []registry.EgressCount{{Space: space, Hour: egressHour0, Bytes: -1}}), "AddEgress accepted a negative count")
+	require.Error(t, r.AddEgress(context.Background(), uuid.New(), []registry.EgressCount{{Space: space, Hour: egressHour0, Bytes: -1}}), "AddEgress accepted a negative count")
 }
 
 // Due counts come oldest hour first, within the limit, so a backlog is worked
@@ -313,4 +320,56 @@ func TestPruneEgress(t *testing.T) {
 	require.Equal(t, int64(1), prune(time.Now().Add(time.Hour)), "pruned counts, want the 1 that is settled")
 	wantDue(t, dueEgress(t, r, 10), registry.EgressCount{Space: due, Hour: egressHour0, Bytes: 20})
 
+}
+
+// A flush added again, as one whose add failed at the caller but committed
+// is retried, adds nothing more; another flush with the same counts adds them.
+func TestAddEgressAddsEachFlushOnce(t *testing.T) {
+	cases := map[string]struct {
+		second func(first uuid.UUID) uuid.UUID
+		want   int64
+	}{
+		"the same flush is added twice": {second: func(first uuid.UUID) uuid.UUID { return first }, want: 10},
+		"two flushes are added":         {second: func(uuid.UUID) uuid.UUID { return uuid.New() }, want: 20},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := egressStore(t)
+			space := testutil.RandomDID(t)
+			count := registry.EgressCount{Space: space, Hour: egressHour0, Bytes: 10}
+			first := uuid.New()
+
+			addEgressFlush(t, r, first, count)
+			addEgressFlush(t, r, tc.second(first), count)
+
+			wantDue(t, dueEgress(t, r, 10), registry.EgressCount{Space: space, Hour: egressHour0, Bytes: tc.want})
+		})
+	}
+}
+
+// Pruning forgets the flushes added before the given time, and only those: a
+// flush added again after it was forgotten adds its counts again.
+func TestPruneEgressForgetsOldFlushes(t *testing.T) {
+	cases := map[string]struct {
+		before time.Time
+		want   int64
+	}{
+		"the flush was added after the prune time":  {before: time.Now().Add(-time.Hour), want: 10},
+		"the flush was added before the prune time": {before: time.Now().Add(time.Hour), want: 20},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := egressStore(t)
+			space := testutil.RandomDID(t)
+			count := registry.EgressCount{Space: space, Hour: egressHour0, Bytes: 10}
+			flush := uuid.New()
+			addEgressFlush(t, r, flush, count)
+
+			_, err := r.PruneEgress(context.Background(), tc.before)
+			require.NoError(t, err, "PruneEgress")
+			addEgressFlush(t, r, flush, count)
+
+			wantDue(t, dueEgress(t, r, 10), registry.EgressCount{Space: space, Hour: egressHour0, Bytes: tc.want})
+		})
+	}
 }
