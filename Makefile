@@ -61,6 +61,7 @@ GROUP_auth        += TestForgeCopyAuthorization           # 0m46
 GROUP_auth        += TestForgeRoutePermissions            # 0m46
 GROUP_auth        += TestForgeBucketEncryptionPermissions # 0m46
 GROUP_auth        += TestForgeBucketPolicy                # 0m46
+GROUP_auth        += TestForgeTenantStatusReachesCachedKeys # 1m09
 GROUP_localdisk   := TestForgeCatalogUsage                # 1m23
 GROUP_localdisk   += TestForgeLocalBlobBudget             # 1m16
 GROUP_localdisk   += TestForgeRebuildAfterLostVolume      # 0m52
