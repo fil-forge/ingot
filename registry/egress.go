@@ -25,8 +25,10 @@ type EgressBacklog struct {
 	// Counts is how many counts have changed since they were last
 	// acknowledged.
 	Counts int64
-	// Oldest is when the longest-waiting of them became due. It is the zero
-	// time when Counts is zero.
+	// Oldest is when the longest-waiting of them became due: when it was
+	// first added to since its last acknowledgement, or, for a count that
+	// grew while it was being reported, when that report was acknowledged.
+	// It is the zero time when Counts is zero.
 	Oldest time.Time
 }
 
@@ -45,8 +47,9 @@ type EgressUsageStore interface {
 	// last acknowledged, each with its hour's total, oldest hour first.
 	DueEgress(ctx context.Context, limit int) ([]EgressCount, error)
 	// AcknowledgeEgress records that the service holds each count's total.
-	// A count that has grown since it was read stays due. A total below the
-	// one already acknowledged changes nothing: the service holds the larger.
+	// A count that has grown since it was read stays due, as of the
+	// acknowledgement. A total below the one already acknowledged changes
+	// nothing: the service holds the larger.
 	AcknowledgeEgress(ctx context.Context, reported []EgressCount) error
 	// PruneEgress deletes the counts that are up to date and were last
 	// acknowledged before the given time, and returns how many it deleted.
@@ -137,15 +140,18 @@ func (r *Postgres) AcknowledgeEgress(ctx context.Context, reported []EgressCount
 		hours[i] = c.Hour.UTC()
 		bytes[i] = c.Bytes
 	}
-	// A row that grew after it was read keeps its dirty_since: it has been
-	// due since before this report went out. Only a larger total is
-	// recorded, as the service keeps only a larger one, so another
+	// A row that grew after it was read stays due, from now: the service
+	// holds all but what was added since the read, and the backlog's age
+	// counts how long that remainder waits, not how long the row has been
+	// busy. now() is the acknowledgement's time, a report's round trip after
+	// the read, so the age it starts is that much short. Only a larger total
+	// is recorded, as the service keeps only a larger one, so another
 	// instance's older report, acknowledged late, leaves the row alone.
 	_, err := r.pool.Exec(ctx, `
 		UPDATE ingot.egress_usage AS u
 		SET bytes_reported = c.bytes,
 		    reported_at = now(),
-		    dirty_since = CASE WHEN u.bytes_sent = c.bytes THEN NULL ELSE u.dirty_since END
+		    dirty_since = CASE WHEN u.bytes_sent = c.bytes THEN NULL ELSE now() END
 		FROM unnest($1::text[], $2::timestamptz[], $3::bigint[]) AS c(space, hour, bytes)
 		WHERE u.space = c.space AND u.hour = c.hour
 		  AND c.bytes > u.bytes_reported AND c.bytes <= u.bytes_sent

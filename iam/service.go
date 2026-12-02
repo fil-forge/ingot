@@ -26,14 +26,15 @@
 // space — authorizes with THIS access key's chain, never another's.
 //
 // A response carrying a delegation the revocation consumer has seen revoked
-// ([KeyProofs.Revoked]) authorizes the one request it answers and is not
+// under the authority of an issuer in the key's chains (see
+// [DelegationCache.Add]) authorizes the one request it answers and is not
 // cached. Hilt reads the grants a response carries in the snapshot it
-// decides in, and every change to what a key may do revokes the key's
-// grants, so a response built just before a change, arriving after the
-// change's revocations, names revoked grants. One arriving before them is
-// cached and then dropped when they arrive. The request still gets a store
-// of its own holding the response's delegations, so its onward retrieval
-// has a chain.
+// decides in, and every change to what a
+// key may do revokes the key's grants, so a response built just before a
+// change, arriving after the change's revocations, names revoked grants. One
+// arriving before them is cached and then dropped when they arrive. The
+// request still gets a store of its own holding the response's delegations,
+// so its onward retrieval has a chain.
 //
 // A local fast path (the RFC's "local cache" authorization) avoids the Hilt
 // round-trip when everything needed is already cached, mirroring Hilt's own

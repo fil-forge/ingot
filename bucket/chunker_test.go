@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"fmt"
 	"io"
+	"sync"
 	"testing"
 
 	"github.com/fil-forge/ucantone/did"
@@ -193,9 +195,7 @@ func BenchmarkSplitBody(b *testing.B) {
 }
 
 // BenchmarkSplitBodyParallel measures aggregate throughput with GOMAXPROCS
-// streams in flight, which is where the shared md5-simd server pays on
-// amd64 (its lanes pack concurrent MD5 streams onto one core); on other
-// architectures it tracks crypto/md5.
+// streams in flight.
 func BenchmarkSplitBodyParallel(b *testing.B) {
 	const size = 16 << 20
 	data := makeData(size)
@@ -208,6 +208,39 @@ func BenchmarkSplitBodyParallel(b *testing.B) {
 			require.NoError(b, err)
 		}
 	})
+}
+
+// BenchmarkETagHashStreams measures aggregate ETag hashing with a fixed
+// number of bodies in flight, each written in 256 KiB reads as the encryptor
+// delivers them. A gateway under load runs far more bodies at once than it
+// has cores, so the count is set here rather than taken from GOMAXPROCS; the
+// aggregate should grow with the cores available and not fall as the count
+// rises.
+func BenchmarkETagHashStreams(b *testing.B) {
+	const size = 16 << 20
+	const write = 256 << 10
+	data := makeData(size)
+	for _, streams := range []int{8, 32, 128} {
+		b.Run(fmt.Sprintf("streams=%d", streams), func(b *testing.B) {
+			b.SetBytes(int64(streams) * size)
+			b.ReportAllocs()
+			for b.Loop() {
+				var wg sync.WaitGroup
+				for range streams {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						var h lazyETagHash
+						for i := 0; i < size; i += write {
+							h.Write(data[i:min(i+write, size)])
+						}
+						h.Sum()
+					}()
+				}
+				wg.Wait()
+			}
+		})
+	}
 }
 
 // WithoutMD5 leaves Body.MD5 nil and changes nothing else about the split.

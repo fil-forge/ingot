@@ -151,6 +151,63 @@ func TestAcknowledgeObjectsKeepsTheLargestReported(t *testing.T) {
 	require.True(t, b.Oldest.IsZero(), "backlog %+v, want none", b)
 }
 
+// The backlog's age counts as AcknowledgeEgress's does: from the
+// acknowledgement for a count that grew while it was being reported, and
+// unchanged by an older report acknowledged late.
+func TestAcknowledgeObjectsSetsTheBacklogAge(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, f *objectFixture)
+		want string
+	}{{
+		name: "left unacknowledged",
+		run: func(t *testing.T, f *objectFixture) {
+			f.count(t, 3, 0)
+			backdateDue(t, f.pool, "object_usage")
+		},
+		want: "an hour",
+	}, {
+		name: "acknowledged in full",
+		run: func(t *testing.T, f *objectFixture) {
+			f.count(t, 3, 0)
+			backdateDue(t, f.pool, "object_usage")
+			f.acknowledge(t, f.due(t)...)
+		},
+		want: "none",
+	}, {
+		name: "grew between the read and the acknowledgement",
+		run: func(t *testing.T, f *objectFixture) {
+			f.count(t, 3, 0)
+			read := f.due(t)
+			backdateDue(t, f.pool, "object_usage")
+			f.count(t, 1, 2)
+			f.acknowledge(t, read...)
+		},
+		want: "a moment",
+	}, {
+		name: "acknowledged late at lower totals",
+		run: func(t *testing.T, f *objectFixture) {
+			f.count(t, 3, 0)
+			older := f.due(t)
+			f.count(t, 1, 2)
+			f.acknowledge(t, f.due(t)...)
+			f.count(t, 1, 0)
+			backdateDue(t, f.pool, "object_usage")
+			f.acknowledge(t, older...)
+		},
+		want: "an hour",
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newObjectFixture(t)
+			tc.run(t, f)
+			b, err := f.r.ObjectBacklog(context.Background())
+			require.NoError(t, err, "ObjectBacklog")
+			require.Equal(t, tc.want, backlogAge(b.Oldest), "backlog age")
+		})
+	}
+}
+
 func TestObjectBacklogCountsWhatIsDue(t *testing.T) {
 	f := newObjectFixture(t)
 	before := time.Now().Add(-time.Minute)

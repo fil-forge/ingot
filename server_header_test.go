@@ -29,7 +29,7 @@ func TestBuildS3API_ServerHeader(t *testing.T) {
 
 	cfg := config.ServerConfig{Region: "us-east-1", MaxConnections: 16, MaxRequests: 16}
 	// No backend: none of these requests reaches a backend handler.
-	api, err := buildS3API(ctx, nil, cfg, svc, id, zap.NewNop())
+	api, err := buildS3API(nil, cfg, svc, id, zap.NewNop())
 	require.NoError(t, err)
 	addr := serveS3API(t, api)
 
