@@ -25,6 +25,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/blockstore/locator"
+	"github.com/fil-forge/ingot/internal/blobhttp"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/internal/tracing"
 	"github.com/fil-forge/ingot/internal/ucanexec"
@@ -78,7 +79,7 @@ type ForgeConfig struct {
 	// Signer is the upload-service identity; issuer of /content/retrieve invocations.
 	Signer ucan.Issuer
 	// HTTPClient is used for indexer queries and piri retrievals. Optional;
-	// defaults to http.DefaultClient.
+	// defaults to blobhttp.NewClient(0).
 	HTTPClient *http.Client
 	// Logger is optional.
 	Logger *zap.Logger
@@ -94,7 +95,7 @@ func NewForge(cfg ForgeConfig) (*Forge, error) {
 
 	httpc := cfg.HTTPClient
 	if httpc == nil {
-		httpc = http.DefaultClient
+		httpc = blobhttp.NewClient(0)
 	}
 	logger := cfg.Logger
 	if logger == nil {
