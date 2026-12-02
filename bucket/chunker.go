@@ -61,11 +61,9 @@ func WithoutMD5() SplitOption { return func(c *splitConfig) { c.md5 = false } }
 // contiguously (the commit writes them into Body.Blobs; see BuildBlobList);
 // the whole-body BLAKE3 tree and md5 are computed in the same streaming pass
 // (see bodyHashes), the md5 on its own goroutine so the stream is not
-// serialized behind the slowest hash (see asyncHash) and on the shared
-// md5-simd server so concurrent bodies share vector lanes where the CPU has
-// them (see newETagHash). WithoutMD5 drops the md5 pass for a caller that
-// already holds the value. A zero-byte body yields a Body with no blobs (and
-// the well-known empty digests).
+// serialized behind the slowest hash (see asyncHash). WithoutMD5 drops the
+// md5 pass for a caller that already holds the value. A zero-byte body yields
+// a Body with no blobs (and the well-known empty digests).
 //
 // SplitBody itself is storage-agnostic. The write path, which knows each
 // body's length, uses SplitSizedBody.
@@ -114,9 +112,9 @@ func SplitBody(ctx context.Context, w blockstore.BlobWriter, r io.Reader, maxBlo
 }
 
 // lazyETagHash is the whole-body MD5 pass, started by the first byte. A
-// zero-byte body never starts it: no goroutine, no md5-simd lane, and Sum
-// reports the constant empty digest. Once started it is an asyncHash on the
-// shared ETag hasher (see newETagHash), and Sum is idempotent as there.
+// zero-byte body never starts it: no goroutine, and Sum reports the constant
+// empty digest. Once started it is an asyncHash over the body's own MD5 (see
+// newETagHash), and Sum is idempotent as there.
 type lazyETagHash struct {
 	a *asyncHash
 }
@@ -141,10 +139,10 @@ func (l *lazyETagHash) Sum() []byte {
 	return l.a.Sum()
 }
 
-// MD5Writer computes a body's MD5 off the caller's goroutine, on the shared
-// ETag hasher, for a caller that streams a body outside SplitBody (the copy
-// read pass). Write queues the bytes; Sum waits for the digest and is
-// idempotent, so a caller defers it to stop the goroutine on error paths.
+// MD5Writer computes a body's MD5 off the caller's goroutine, for a caller
+// that streams a body outside SplitBody (the copy read pass). Write queues the
+// bytes; Sum waits for the digest and is idempotent, so a caller defers it to
+// stop the goroutine on error paths.
 type MD5Writer struct {
 	a *asyncHash
 }
