@@ -26,8 +26,10 @@ test:
 itest:
 	$(GO) test -tags itest -v -timeout 30m ./itest
 
-# itest groups. The suite is one Go package, so its tests run serially and
-# every top-level test boots its own Forge stack (~40s of the runtime below).
+# itest groups. The suite is one Go package, so its tests run serially. Tests
+# on the default config share one Forge stack (sharedForgeStack in
+# itest/stack_test.go), which the first of them boots; the others boot their
+# own (~40s of the runtime below).
 # CI runs the groups on separate runners so the wall clock is the slowest
 # group rather than the sum (.github/workflows/go-test.yml, job
 # `itest-groups`).

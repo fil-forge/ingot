@@ -18,13 +18,20 @@ go test -tags itest ./itest -run 'TestForgeVersity/PutObject' -v          # one 
 go test -tags itest ./itest -run 'TestForgeVersity/PutObject/success' -v  # one case
 ```
 
-The suite is one Go package, so its tests run serially and each top-level
-test boots its own Forge stack (~40s of its runtime). CI therefore splits
-them across five runners; the shards are `encryption`, `conformance`,
-`uploads`, `releases` and `rest`, defined in the Makefile beside `itest-shard`
-and balanced by measured runtime. `rest` is the complement of the other four, so
-a test added here runs in CI without being assigned anywhere. Rebalance the
-lists when `go test -tags itest -v` shows a duration has moved.
+The suite is one Go package, so its tests run serially. A test on the default
+config calls `sharedForgeStack(t)` and shares one Forge stack with the others
+that do: the first boots it and `TestMain` tears it down after the last test.
+Such a test provisions its own tenant, gives its buckets names no other test
+uses, and asserts only on its own buckets, objects and blobs. A test that needs
+another config, or leaves the stack different for the tests after it (wiping
+ingot's local disk, say), calls `forgeStack(t)` and boots its own (~40s of its
+runtime).
+
+CI splits the tests into groups, one runner each, defined in the Makefile
+beside `itest-group` and balanced by measured runtime. `rest` is the
+complement of the others, so a test added here runs in CI without being
+assigned anywhere. Rebalance the lists when `go test -tags itest -v` shows a
+duration has moved.
 
 ## Hilt-era provisioning and credentials
 
