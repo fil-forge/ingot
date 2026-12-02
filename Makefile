@@ -32,10 +32,21 @@ itest:
 # group rather than the sum (.github/workflows/go-test.yml, job
 # `itest-groups`).
 #
+# ITEST_BIN names the suite's test binary built ahead
+# (`go test -c -tags itest ./itest`); the group then runs it from itest/
+# rather than compiling the package. CI builds it once for every group (job
+# `itest-build`), with the ingot binary the harness mounts
+# (INGOT_ITEST_INGOT_BINARY, itest/stack_test.go).
+#
 # Groups are balanced by measured runtime, not by file or theme. The comments
 # are the time each test takes with its stack boot included; rebalance here
 # when `go test -tags itest -v` shows one has moved. The first test to run in
-# a group also absorbs the runner's image pulls, about a minute.
+# a group also absorbs the runner's image pulls, about 25 seconds.
+ifdef ITEST_BIN
+itest-list = cd itest && $(abspath $(ITEST_BIN)) -test.list '.*'
+else
+itest-list = GOWORK=off $(GO) test -tags itest -list '.*' ./itest
+endif
 GROUP_encryption  := TestForgeEncryption                  # 5m26
 GROUP_conformance := TestForgeVersity                     # 4m08
 GROUP_conformance += TestForgeAWSCLI                      # 2m05
@@ -64,7 +75,7 @@ GROUP_CLAIMED := $(GROUP_encryption) $(GROUP_conformance) $(GROUP_uploads) $(GRO
 # CompleteKeepalive, UncachedWrites, DeferredMultipart and NativeProvision at
 # ~0m45 each (~5m00 in total); MultipartManyParts skips unless
 # INGOT_ITEST_MP_BENCH=1.
-GROUP_ALL  = $(filter Test%,$(shell GOWORK=off $(GO) test -tags itest -list '.*' ./itest))
+GROUP_ALL  = $(filter Test%,$(shell $(itest-list)))
 GROUP_rest = $(filter-out $(GROUP_CLAIMED),$(GROUP_ALL))
 
 # Space-to-pipe: make has no join function, so $(space) is the usual way to
@@ -78,7 +89,11 @@ group-regex = ^($(subst $(space),|,$(strip $(GROUP_$(1)))))$$
 itest-group:
 	@test -n "$(strip $(GROUP))" || { echo "itest-group: set GROUP=encryption|conformance|uploads|releases|auth|localdisk|rest"; exit 2; }
 	@test -n "$(strip $(GROUP_$(GROUP)))" || { echo "itest-group: GROUP=$(GROUP) selects no tests (unknown group, or 'go test -list' failed above)"; exit 2; }
+ifdef ITEST_BIN
+	cd itest && $(abspath $(ITEST_BIN)) -test.v -test.timeout 20m -test.run '$(call group-regex,$(GROUP))'
+else
 	$(GO) test -tags itest -v -timeout 20m -run '$(call group-regex,$(GROUP))' ./itest
+endif
 
 # s3compat knobs (all optional): make s3compat TAGS=tier-1 CONCURRENCY=8 OUT=/tmp/r.html
 S3COMPAT_OUT ?= $(CURDIR)/itest/ingot-s3compat.html
