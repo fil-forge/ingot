@@ -75,9 +75,21 @@ var (
 // image's /usr/bin/ingot. GOARCH follows the test host so the binary matches
 // the Docker host's container platform; GOWORK=off matches the Makefile
 // convention (the parent go.work may declare a newer Go than the toolchain).
+//
+// INGOT_ITEST_INGOT_BINARY names one built ahead with the same flags instead,
+// which is how CI builds it once for every runner (.github/workflows/go-test.yml,
+// job `itest-build`).
 func localIngotBinary(t *testing.T) string {
 	t.Helper()
 	buildOnce.Do(func() {
+		if bin := os.Getenv("INGOT_ITEST_INGOT_BINARY"); bin != "" {
+			if _, err := os.Stat(bin); err != nil {
+				buildErr = fmt.Errorf("INGOT_ITEST_INGOT_BINARY: %w", err)
+				return
+			}
+			builtBinary = bin
+			return
+		}
 		dir, err := os.MkdirTemp("", "ingot-itest-bin-")
 		if err != nil {
 			buildErr = err

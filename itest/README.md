@@ -113,10 +113,13 @@ Notes:
   every `smeltery-*` container, including another suite's live stack.
 - The other services run their published `:main` images — `docker pull` them
   occasionally; compose won't refresh an existing tag.
-- CI runs this suite on every PR after unit tests pass, five shards in
-  parallel (`.github/workflows/go-test.yml`, job `itest-shards`; job `itest`
-  aggregates them into one status check). The compatibility
-  corpus runs beside them on a sixth runner (job `s3compat`) — one stack per
+- CI runs this suite on every PR after unit tests pass, the Makefile's groups
+  in parallel (`.github/workflows/go-test.yml`, job `itest-groups`; job
+  `itest` aggregates them into one status check). No runner compiles: job
+  `itest-build` builds the test binary and the ingot binary once, and each
+  runner runs them (`make itest-group ITEST_BIN=…` with
+  `INGOT_ITEST_INGOT_BINARY` naming the ingot binary). The compatibility
+  corpus runs beside them on its own runner (job `s3compat`) — one stack per
   runner, since the sweep above makes two runs unable to share a Docker host
   — and uploads the `s3-compat-report` build artifact; on main it is also
   published to GitHub Pages at <https://fil-forge.github.io/ingot/> (job
