@@ -137,10 +137,16 @@ func forgeStack(t *testing.T, extra ...stack.Option) (*stack.Stack, string) {
 // shared is the stack sharedForgeStack boots on first use and TestMain tears
 // down once every test has run.
 var shared struct {
-	once     sync.Once
+	mu       sync.Mutex
 	stack    *stack.Stack
 	endpoint string
-	err      error
+	// err is the failed boot every later caller reports, rather than each
+	// booting again.
+	err error
+	// users holds the tests that have used this stack. A test asking again
+	// means go test is repeating the run (-count, -cpu): the tenants and
+	// buckets it creates already exist here, so the repeat gets a new stack.
+	users map[string]bool
 }
 
 // sharedForgeStack returns the default-config stack that the tests calling it
@@ -155,20 +161,28 @@ var shared struct {
 func sharedForgeStack(t *testing.T) (*stack.Stack, string) {
 	t.Helper()
 	opts := forgeStackOptions(t)
-	shared.once.Do(func() {
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	if shared.users[t.Name()] {
+		t.Logf("%s ran on the shared stack already: go test is repeating the run, so it gets a new stack", t.Name())
+		closeSharedForgeStackLocked(false)
+	}
+	if shared.stack == nil && shared.err == nil {
 		t.Logf("booting the shared smelt Forge stack (~1-2 min; first run also compiles ingot and pulls images)")
+		shared.users = map[string]bool{}
 		s, err := stack.NewStack(context.Background(), "shared", opts...)
 		if err != nil {
 			shared.err = fmt.Errorf("boot the shared Forge stack: %w", err)
-			return
+		} else {
+			shared.stack = s
+			shared.endpoint = s.IngotEndpoint()
+			if err := waitHealthy(shared.endpoint+"/health", 2*time.Minute); err != nil {
+				shared.err = fmt.Errorf("shared Forge stack: %w", err)
+			}
 		}
-		shared.stack = s
-		shared.endpoint = s.IngotEndpoint()
-		if err := waitHealthy(shared.endpoint+"/health", 2*time.Minute); err != nil {
-			shared.err = fmt.Errorf("shared Forge stack: %w", err)
-		}
-	})
+	}
 	require.NoError(t, shared.err)
+	shared.users[t.Name()] = true
 	t.Logf("forge-mode ingot S3 endpoint (shared stack): %s", shared.endpoint)
 	return shared.stack, shared.endpoint
 }
@@ -176,15 +190,25 @@ func sharedForgeStack(t *testing.T) (*stack.Stack, string) {
 // closeSharedForgeStack tears down the shared stack, if a test booted one,
 // writing its containers' logs first when a test failed.
 func closeSharedForgeStack(failed bool) {
-	if shared.stack == nil {
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	closeSharedForgeStackLocked(failed)
+}
+
+// closeSharedForgeStackLocked is closeSharedForgeStack with shared.mu held.
+// It leaves shared empty, so the next sharedForgeStack call boots afresh.
+func closeSharedForgeStackLocked(failed bool) {
+	s := shared.stack
+	shared.stack, shared.endpoint, shared.err, shared.users = nil, "", nil, nil
+	if s == nil {
 		return
 	}
 	if failed {
-		shared.stack.DumpLogs()
+		s.DumpLogs()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := shared.stack.Close(ctx); err != nil {
+	if err := s.Close(ctx); err != nil {
 		log.Printf("itest: shared stack teardown: %v", err)
 	}
 }
