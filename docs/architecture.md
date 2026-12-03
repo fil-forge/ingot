@@ -1064,6 +1064,14 @@ CREATE TABLE ingot.egress_usage (
     CHECK ((dirty_since IS NULL) = (bytes_sent = bytes_reported))
 );
 
+-- The egress flushes already added to egress_usage, by the ID an instance
+-- gives each flush. The add records the ID in the statement that adds the
+-- counts, so a flush retried after a failed write that committed adds nothing.
+CREATE TABLE ingot.egress_flushes (
+    id       uuid        PRIMARY KEY,
+    added_at timestamptz NOT NULL DEFAULT now()          -- deleted with the acknowledged counts
+);
+
 -- A bucket's object totals (buckets.objects_added, objects_removed) as of
 -- each hour in which they changed, by its space, and the totals the auth
 -- service last acknowledged. A commit copies the bucket's totals to the
@@ -1090,7 +1098,7 @@ references a `segments.seq` by value, deliberately. `blob_refs`, `segments`,
 `multipart_sessions` and `gc_candidates` reference a `buckets.name` by value,
 `shard_inclusions` joins `blob_locations` on `shard_digest`, and `blob_encryption_params` joins
 `blob_locations` on `(space, digest)` with deliberately no FK. `revocation_cursor` stands alone,
-as do `egress_usage` and `object_usage`, which outlive their bucket so its last hours can still be reported.
+as do `egress_flushes`, `egress_usage` and `object_usage`, which outlive their bucket so its last hours can still be reported.
 A space's references to a blob are its `blob_refs` claims, its `blob_pending_refs` rows, and the
 parts of its open multipart sessions, counted in one statement
 (`registry.CountReferences`). The drop of the last claim queues `remove(digest)`

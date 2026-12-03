@@ -1247,6 +1247,10 @@ erDiagram
         bigint bytes_reported "the total the auth service last acknowledged"
         timestamptz dirty_since "when its unreported part became due: its first change since the last ack, or the ack of a report it outgrew; NULL when up to date"
     }
+    egress_flushes {
+        uuid id PK "an egress flush already added to egress_usage"
+        timestamptz added_at "when it was added"
+    }
     object_usage {
         text space PK "bucket space DID"
         timestamptz hour PK "start of the hour"
@@ -1271,7 +1275,7 @@ erDiagram
 
 - The four solid relationships are the schema's only real foreign keys;
   dashed ones are soft joins the code performs. `revocation_cursor` stands
-  alone, and so do `egress_usage` and `object_usage`, which keep a bucket's
+  alone, and so do `egress_flushes`, `egress_usage` and `object_usage`, which keep a bucket's
   last hours after the bucket is deleted so they can still be reported. `blob_pending_refs` joins nothing: a release counts its rows with
   the `blob_refs` claims and the open sessions' parts by (space,
   digest).

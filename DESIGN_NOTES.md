@@ -617,10 +617,18 @@ counted.
 
 The usage sweeper (`server.go`) calls `usage.Service.Flush` every 5 seconds,
 which adds the counts to `ingot.egress_usage` (one row per space and hour;
-instances sharing the database add into the same rows) and puts them back in
-memory if the write fails. A write that was committed but whose reply was lost
-is therefore added twice, which overstates egress by at most one flush
-interval of one instance's traffic. That is accepted. Every `usage_report_interval` it calls
+instances sharing the database add into the same rows) as a flush with a
+random ID. If the write fails, the flush stays in memory as it was and the
+next one adds it again under the same ID, before it takes what was counted
+since. A failed write may have committed: its reply was lost, or the flush's
+5-second deadline cancelled the commit while it waited for a synchronous
+standby, which PostgreSQL then keeps committed locally. So the write records
+the flush's ID in `ingot.egress_flushes` in the same statement as the counts,
+and adds nothing for an ID it finds there. The IDs are deleted with the
+acknowledged counts, 7 days after they were added; a flush retried after that
+would be added again, but a running instance retries every 5 seconds. A crash
+still loses the counts not yet stored, a flush waiting for its retry
+included. Every `usage_report_interval` it calls
 `Service.Report`, which reads the rows whose `bytes_sent` differs from
 `bytes_reported`, oldest hour first, and sends them to the auth service with
 `/s3/usage/report`, up to 1,000 counts to a report and as many reports as the

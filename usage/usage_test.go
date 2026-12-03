@@ -14,6 +14,7 @@ import (
 	usagecmds "github.com/fil-forge/libforge/commands/s3/usage"
 	"github.com/fil-forge/libforge/testutil"
 	"github.com/fil-forge/ucantone/did"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
@@ -435,6 +436,80 @@ func TestFlushKeepsCountsItCouldNotStore(t *testing.T) {
 	due, err := f.store.DueEgress(context.Background(), 10)
 	require.NoError(t, err)
 	wantCounts(t, due, registry.EgressCount{Space: space, Hour: hour0, Bytes: 105})
+}
+
+// lostReplyStore commits each add and then reports it failed, while fail is
+// set, as when the reply to a commit is lost or the commit is cancelled while
+// it waits for a synchronous standby.
+type lostReplyStore struct {
+	*registry.Postgres
+	fail bool
+}
+
+func (s *lostReplyStore) AddEgress(ctx context.Context, flush uuid.UUID, sent []registry.EgressCount) error {
+	if err := s.Postgres.AddEgress(ctx, flush, sent); err != nil {
+		return err
+	}
+	if s.fail {
+		return errors.New("reply lost")
+	}
+	return nil
+}
+
+// A flush whose add committed but failed at the service is retried as it was,
+// and the store adds it once: the counts are stored once, with what was counted
+// after it.
+func TestFlushCountsACommittedFlushOnceWhenItsReplyIsLost(t *testing.T) {
+	f := newFixture(t, Config{})
+	store := &lostReplyStore{Postgres: f.store, fail: true}
+	svc, err := New(Config{Counter: f.counter, Store: store, Reporter: f.reporter})
+	require.NoError(t, err)
+	space := testutil.RandomDID(t)
+	f.send(t, space, 100)
+
+	require.Error(t, svc.Flush(context.Background()), "Flush succeeded though its reply was lost")
+	store.fail = false
+	f.send(t, space, 5)
+	require.NoError(t, svc.Flush(context.Background()), "Flush")
+
+	due, err := f.store.DueEgress(context.Background(), 10)
+	require.NoError(t, err)
+	wantCounts(t, due, registry.EgressCount{Space: space, Hour: hour0, Bytes: 105})
+}
+
+// blockingStore holds each add until release is closed, as a database that
+// has stopped answering does.
+type blockingStore struct {
+	*registry.Postgres
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingStore) AddEgress(ctx context.Context, flush uuid.UUID, sent []registry.EgressCount) error {
+	s.started <- struct{}{}
+	<-s.release
+	return s.Postgres.AddEgress(ctx, flush, sent)
+}
+
+// A flush that waits behind one that is stuck gives up when its context ends,
+// so a stuck flush cannot hold up Stop past its deadline.
+func TestFlushWaitingBehindAStuckFlushGivesUpWithItsContext(t *testing.T) {
+	f := newFixture(t, Config{})
+	store := &blockingStore{Postgres: f.store, started: make(chan struct{}), release: make(chan struct{})}
+	svc, err := New(Config{Counter: f.counter, Store: store, Reporter: f.reporter})
+	require.NoError(t, err)
+	f.send(t, testutil.RandomDID(t), 100)
+	stuck := make(chan error, 1)
+	go func() { stuck <- svc.Flush(context.Background()) }()
+	<-store.started
+	t.Cleanup(func() {
+		close(store.release)
+		<-stuck
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, svc.Flush(ctx), context.DeadlineExceeded, "Flush behind a stuck flush")
 }
 
 func TestBacklogGauges(t *testing.T) {
