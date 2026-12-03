@@ -49,9 +49,6 @@ type Deps struct {
 	Parks     registry.ParkStore
 	Claims    registry.BlobRefStore
 	Locations registry.LocationStore
-	// EncParams holds the blobs' encryption parameters, which a release
-	// deletes first (the crypto-shred).
-	EncParams registry.EncryptionParamsStore
 	Remover   uploader.BlobRemover
 	// Deferred concludes and aborts parked blobs.
 	Deferred uploader.DeferredBodyUploader
@@ -83,7 +80,6 @@ type Queue struct {
 	parks           registry.ParkStore
 	claims          registry.BlobRefStore
 	locations       registry.LocationStore
-	encParams       registry.EncryptionParamsStore
 	remover         uploader.BlobRemover
 	deferred        uploader.DeferredBodyUploader
 	streaming       uploader.StreamingBodyUploader
@@ -106,7 +102,6 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		parks:           d.Parks,
 		claims:          d.Claims,
 		locations:       d.Locations,
-		encParams:       d.EncParams,
 		remover:         d.Remover,
 		deferred:        d.Deferred,
 		streaming:       d.Streaming,
@@ -385,8 +380,14 @@ func (q *Queue) runRelease(ctx context.Context, ex *taskrunner.Exec, t taskrunne
 	netCtx, cancel := context.WithTimeout(netCtx, q.attemptLimit)
 	defer cancel()
 
-	if err := q.encParams.DeleteEncryptionParams(ctx, space, digest); err != nil {
-		return nil, fmt.Errorf("crypto-shred (delete encryption params): %w", err)
+	// The crypto-shred commits before the network step, at a checkpoint: a
+	// blob nothing references becomes unreadable at once, whether or not
+	// the remove lands.
+	if err := q.write(ctx, ex, registry.ShreddedEncryptionParams(space, digest)); err != nil {
+		return nil, err
+	}
+	if err := ex.Checkpoint(ctx); err != nil {
+		return nil, err
 	}
 	switch {
 	case located:
@@ -524,6 +525,10 @@ const releaseDrainTimeout = 30 * time.Second
 // streamed and part modes; when the space already held the blob, the stream's
 // allocation is given up. release is the authority an expiry of the
 // reference releases the blob with.
+//
+// A failed add may have taken its reference and sent its blob's conclude
+// (runAdd): the reference is dropped now rather than at its deadline, so the
+// blob is released at once, whatever the provider holds of it.
 func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest multihash.Multihash, size int64, mode string, sb *uploader.StreamedBlob, release ReleaseTask) (taskrunner.TaskID, error) {
 	var buf bytes.Buffer
 	if err := (&AddTask{Mode: mode, Bucket: bucket, Size: size, Release: release}).MarshalCBOR(&buf); err != nil {
@@ -533,18 +538,19 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 		ctx = context.WithValue(ctx, addStreamKey{}, sb)
 	}
 	expires := time.Now().Add(q.addWait)
-	out, err := q.tasks.Run(ctx, taskrunner.Spec{
+	id, out, err := q.tasks.RunTask(ctx, taskrunner.Spec{
 		Queue:   Name,
 		Subject: Subject(space, digest),
 		Action:  AddAction,
 		Args:    buf.Bytes(),
 		Expires: &expires,
 	})
-	switch {
-	case errors.Is(err, taskrunner.ErrExpired):
-		// A release of the blob ran, or waited to retry, past the limit.
-		return uuid.Nil, ErrBusy
-	case err != nil:
+	if err != nil {
+		q.DropRefsNow(ctx, space, []taskrunner.TaskID{id}, []multihash.Multihash{digest})
+		if errors.Is(err, taskrunner.ErrExpired) {
+			// A release of the blob ran, or waited to retry, past the limit.
+			return uuid.Nil, ErrBusy
+		}
 		return uuid.Nil, err
 	}
 	res, err := decodeAddResult(out)
@@ -557,10 +563,16 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 	return res.ref, nil
 }
 
-// runAdd is queue-space-shard.add: it makes the write's blob durable for the
-// space and takes the write's pending reference to it, due to expire at
-// pendingRefTTL. The reference and its expiry commit with the task; the
-// blob's rows are recorded as the steps that make them true finish.
+// runAdd is queue-space-shard.add: it takes the write's pending reference to
+// the blob, due to expire at pendingRefTTL, and makes the blob durable for
+// the space. Every row goes through the task's writes. A streamed blob's
+// conclude is an effect nothing but this task's rows would ever clean up,
+// so the reference, its expiry and the intent that says the blob may be on
+// the network commit first, at a checkpoint (addConclude): an add that then
+// fails, or a crash in it, leaves a reference its expiry drops, and the
+// release that follows removes whatever the provider holds of the blob,
+// with the write's authority. A part's stream is parked before the add runs
+// and a copy sends nothing, so their rows all commit with the task.
 func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
 	space, digest, err := ParseSubject(t.Subject)
 	if err != nil {
@@ -574,10 +586,6 @@ func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Ta
 	if sb == nil && args.Mode != Copy {
 		// The caller that held the stream has gone.
 		return nil, taskrunner.Permanent(fmt.Errorf("add of %x: no stream", digest))
-	}
-	reused, err := q.addUse(ctx, space, digest, args, sb)
-	if err != nil {
-		return nil, err
 	}
 	var release bytes.Buffer
 	if err := args.Release.MarshalCBOR(&release); err != nil {
@@ -594,33 +602,44 @@ func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Ta
 	if err != nil {
 		return nil, err
 	}
-	st := registry.PendingRef(t.ID, expire, space, digest, deadline)
-	if err := ex.Write(ctx, st.SQL, st.Args...); err != nil {
+	if err := q.write(ctx, ex, registry.PendingRef(t.ID, expire, space, digest, deadline)); err != nil {
+		return nil, err
+	}
+	reused, err := q.addUse(ctx, ex, space, digest, args, sb)
+	if err != nil {
 		return nil, err
 	}
 	return addResult{ref: t.ID, reused: reused}.encode(), nil
 }
 
-// addUse makes the blob durable for the space as the mode says, recording its
+// write lists statements for ex to commit.
+func (q *Queue) write(ctx context.Context, ex *taskrunner.Exec, statements ...registry.Statement) error {
+	for _, st := range statements {
+		if err := ex.Write(ctx, st.SQL, st.Args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addUse makes the blob durable for the space as the mode says, listing its
 // rows, and reports whether the space held it already.
-func (q *Queue) addUse(ctx context.Context, space did.DID, digest multihash.Multihash, args AddTask, sb *uploader.StreamedBlob) (bool, error) {
+func (q *Queue) addUse(ctx context.Context, ex *taskrunner.Exec, space did.DID, digest multihash.Multihash, args AddTask, sb *uploader.StreamedBlob) (bool, error) {
 	if loc, err := q.locations.GetLocation(ctx, space, digest); err == nil && loc != nil {
 		// Accepted for the space: the blob is reused. A copy's source
 		// already has its intent.
 		if args.Mode == Copy {
 			return true, nil
 		}
-		if err := q.putIntent(ctx, space, digest, args, registry.IntentAccepted); err != nil {
+		if err := q.write(ctx, ex, registry.IntentPut(q.intent(space, digest, args, registry.IntentAccepted))); err != nil {
 			return false, err
 		}
 		if args.Mode == Part {
 			// A located blob has no use for a park. One is still here when
 			// another write accepted the same bytes while a part's park
-			// stood; the upload's accept drops it otherwise, so a failure
-			// here is logged.
-			if err := q.parks.DeletePark(ctx, space, digest); err != nil {
-				q.logger.Warn("drop stale park row failed; the upload's accept will retry",
-					zap.Stringer("space", space), zap.Error(err))
+			// stood.
+			if err := q.write(ctx, ex, registry.ParkDeleted(space, digest)); err != nil {
+				return false, err
 			}
 		}
 		return true, nil
@@ -631,19 +650,20 @@ func (q *Queue) addUse(ctx context.Context, space did.DID, digest multihash.Mult
 	case Copy:
 		return false, ErrBlobGone
 	case Part:
-		return q.addPark(ctx, space, digest, args, *sb)
+		return q.addPark(ctx, ex, space, digest, args, *sb)
 	case Streamed:
-		return false, q.addConclude(ctx, space, digest, args, *sb)
+		return false, q.addConclude(ctx, ex, space, digest, args, *sb)
 	}
 	return false, taskrunner.Permanent(fmt.Errorf("add mode %q", args.Mode))
 }
 
-// addPark records the park a part blob's stream left on its provider, traced
+// addPark lists the park a part blob's stream left on its provider, traced
 // as a blob.park span, unless the space has the blob parked already: that
-// park stands, and the stream is surplus.
-func (q *Queue) addPark(ctx context.Context, space did.DID, digest multihash.Multihash, args AddTask, sb uploader.StreamedBlob) (_ bool, err error) {
+// park stands, and the stream is surplus. The add runs under the blob's
+// subject, so no other write parks the same bytes for the space meanwhile.
+func (q *Queue) addPark(ctx context.Context, ex *taskrunner.Exec, space did.DID, digest multihash.Multihash, args AddTask, sb uploader.StreamedBlob) (_ bool, err error) {
 	if _, err := q.parks.GetPark(ctx, space, digest); err == nil {
-		return true, q.putIntent(ctx, space, digest, args, registry.IntentParked)
+		return true, q.write(ctx, ex, registry.IntentPut(q.intent(space, digest, args, registry.IntentParked)))
 	} else if !errors.Is(err, registry.ErrNotFound) {
 		return false, fmt.Errorf("lookup park: %w", err)
 	}
@@ -653,64 +673,63 @@ func (q *Queue) addPark(ctx context.Context, space did.DID, digest multihash.Mul
 	)
 	defer func() { tracing.End(span, err) }()
 	parked := sb.Parked(digest)
-	recorded, err := q.parks.PutPark(ctx, registry.BlobPark{
-		Space:         space,
-		Digest:        digest,
-		AddTask:       parked.AddTask.Bytes(),
-		AcceptTask:    parked.AcceptTask.Bytes(),
-		PutInvocation: parked.PutInvocation,
-		Size:          parked.Size,
-	})
-	if err != nil {
-		return false, fmt.Errorf("record park: %w", err)
-	}
-	// Not recorded: a write in another instance parked the same bytes for
-	// the space first; its park stands.
-	return !recorded, q.putIntent(ctx, space, digest, args, registry.IntentParked)
+	return false, q.write(ctx, ex,
+		registry.ParkPut(registry.BlobPark{
+			Space:         space,
+			Digest:        digest,
+			AddTask:       parked.AddTask.Bytes(),
+			AcceptTask:    parked.AcceptTask.Bytes(),
+			PutInvocation: parked.PutInvocation,
+			Size:          parked.Size,
+		}),
+		registry.IntentPut(q.intent(space, digest, args, registry.IntentParked)),
+	)
 }
 
 // addConclude accepts an object blob that went to its provider as the body
-// arrived, traced as a blob.upload span, and records its location.
-func (q *Queue) addConclude(ctx context.Context, space did.DID, digest multihash.Multihash, args AddTask, sb uploader.StreamedBlob) (err error) {
+// arrived, traced as a blob.upload span, and lists its location. The intent
+// that says the blob may be on the network commits, with the write's
+// reference and its expiry, before the conclude is sent (runAdd): a conclude
+// the upload service accepts whose answer is then lost leaves a blob only
+// those rows would ever release.
+func (q *Queue) addConclude(ctx context.Context, ex *taskrunner.Exec, space did.DID, digest multihash.Multihash, args AddTask, sb uploader.StreamedBlob) (err error) {
 	ctx, span := tracing.Start(ctx, "blob.upload",
 		attribute.String("ingot.blob.result", "streamed"),
 		attribute.Int64("ingot.blob.bytes", sb.Size),
 	)
 	defer func() { tracing.End(span, err) }()
-	// The blob may be accepted from here on.
-	if err := q.putIntent(ctx, space, digest, args, registry.IntentUploading); err != nil {
+	if err := q.write(ctx, ex, registry.IntentPut(q.intent(space, digest, args, registry.IntentUploading))); err != nil {
+		return err
+	}
+	if err := ex.Checkpoint(ctx); err != nil {
 		return err
 	}
 	locations, err := q.streaming.ConcludeBlobs(ctx, space, []uploader.UploadedBlob{sb.Parked(digest)})
-	// An acceptance that came back is recorded before any error is acted on,
-	// as a part's accept does: the upload service ran the accept whether or not
-	// the batch then failed.
-	if len(locations) == 1 && locations[0] != nil {
-		if rerr := q.recordAccepted(ctx, space, digest, *locations[0]); rerr != nil {
-			return errors.Join(err, rerr)
-		}
-	}
 	if err != nil {
+		// An acceptance that came back with the error is not recorded: the
+		// failed add's reference expires, and its release removes the blob
+		// from the provider whether or not the accept landed.
 		return fmt.Errorf("conclude streamed blob: %w", err)
 	}
 	if len(locations) != 1 || locations[0] == nil {
 		return fmt.Errorf("conclude streamed blob %x: no location", digest)
 	}
-	return nil
+	return q.write(ctx, ex, registry.StreamedBlobAccepted(space, digest, registry.BlobLocation{
+		Provider: locations[0].Provider,
+		URL:      locations[0].URL,
+		Size:     locations[0].Size,
+	})...)
 }
 
-// putIntent records the space's upload intent for the blob in state.
-func (q *Queue) putIntent(ctx context.Context, space did.DID, digest multihash.Multihash, args AddTask, state string) error {
-	if err := q.intents.PutIntent(ctx, registry.UploadIntent{
+// intent is the space's upload intent for the blob in state.
+func (q *Queue) intent(space did.DID, digest multihash.Multihash, args AddTask, state string) registry.UploadIntent {
+	return registry.UploadIntent{
 		Space:  space,
 		Digest: digest,
 		Size:   args.Size,
 		State:  state,
 		Bucket: args.Bucket,
-	}); err != nil {
-		return fmt.Errorf("record intent: %w", err)
 	}
-	return nil
 }
 
 // runExpire is queue-space-shard.expire: it drops the pending reference whose
@@ -841,11 +860,14 @@ func (q *Queue) runAccept(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 		if errors.Is(err, uploader.ErrAllocationGone) {
 			// Only the park this attempt concluded: were the attempt to
 			// outlive its lease, a part uploaded again meanwhile has parked
-			// another allocation, which stays.
-			if derr := q.parks.DeleteParkOf(ctx, space, digest, park.AddTask); derr != nil {
-				// The park still stands, so the retry gets the same answer
-				// and drops it then.
-				return nil, fmt.Errorf("conclude blob: %w; drop its park: %w", err, derr)
+			// another allocation, which stays. The task fails, so the drop
+			// commits at a checkpoint; one that fails runs the task again,
+			// which gets the same answer and drops the park then.
+			if werr := q.write(ctx, ex, registry.ParkOfDeleted(space, digest, park.AddTask)); werr != nil {
+				return nil, werr
+			}
+			if cerr := ex.Checkpoint(ctx); cerr != nil {
+				return nil, cerr
 			}
 			q.logger.Warn("parked blob lost: its provider no longer holds the allocation; its parts must be uploaded again",
 				zap.Stringer("space", space), zap.String("digest", hex.EncodeToString(digest)), zap.Error(err))
@@ -890,32 +912,6 @@ func parkedBlob(digest multihash.Multihash, park *registry.BlobPark) (uploader.U
 		AcceptTask:    acceptTask,
 		PutInvocation: park.PutInvocation,
 	}, nil
-}
-
-// recordAccepted persists an accepted blob's location and marks its intent.
-// The location is the proof eviction requires that the provider holds the
-// blob, and where reads go once the local copy is gone.
-//
-// The location is written first, so a failure between the two writes leaves
-// the intent in its earlier state with a location row, never accepted
-// without one. An intent left uploading counts as a stalled upload, and a
-// release of it, if one runs, finds the location and removes the blob from
-// the provider. An accepted intent with no location is neither evictable nor
-// counted as stalled.
-func (q *Queue) recordAccepted(ctx context.Context, space did.DID, digest multihash.Multihash, loc uploader.BlobLocation) error {
-	if err := q.locations.PutLocation(ctx, registry.BlobLocation{
-		Space:    space,
-		Digest:   digest,
-		Provider: loc.Provider,
-		URL:      loc.URL,
-		Size:     loc.Size,
-	}); err != nil {
-		return fmt.Errorf("record location: %w", err)
-	}
-	if err := q.intents.SetIntentState(ctx, space, digest, registry.IntentAccepted); err != nil {
-		return fmt.Errorf("mark accepted: %w", err)
-	}
-	return nil
 }
 
 // abandon gives up a streamed upload whose blob the space holds

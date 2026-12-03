@@ -365,7 +365,6 @@ func New(d Deps) (*Backend, error) {
 			Parks:     d.Parks,
 			Claims:    d.Claims,
 			Locations: d.Locations,
-			EncParams: d.EncParams,
 			Remover:   d.Remover,
 			Deferred:  d.Deferred,
 			Streaming: d.Streaming,
