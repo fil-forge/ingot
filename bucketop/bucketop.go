@@ -274,8 +274,8 @@ type Appended struct {
 // (a delete, a tag change) captures none anywhere else.
 //
 // An append whose commit then fails leaves its op-root in the log with a
-// root the bucket never published; a ship advances forge_root_cid through
-// it, as MarkSegmentShipped's TODO describes.
+// root the bucket never published; MarkSegmentShipped's guard skips it, so
+// a ship never advances forge_root_cid to it.
 func (tx *Tx) Append(ctx context.Context) (_ Appended, ok bool, err error) {
 	if tx.state.Root == tx.start {
 		return Appended{}, false, nil
