@@ -27,7 +27,7 @@ modules in; ingot is a standalone module and must build on its own `go.mod`:
 make build      # the daemon binary, ./ingot (GOWORK=off go build -o ingot ./cmd/ingot)
 make test       # every package's tests, with Postgres and OpenBao in Docker
 make itest      # integration tests: boots the Forge stack in Docker (~20 min)
-make itest-group GROUP=auth   # one CI group: encryption|conformance|uploads|releases|auth|localdisk|rest
+make itest-group GROUP=auth   # one CI group: encryption|conformance|uploads|releases|auth|eviction|catalog|rest
 make s3compat   # the S3 compatibility corpus, written as an HTML report
 make gen        # regenerate the cbor-gen marshalers (go generate ./... runs gen/)
 make gen-check  # make gen, then fail if bucket/cbor_gen*.go changed
@@ -303,6 +303,10 @@ Internal:
   **`testing/`** — CAR codec, goose SQL (`ingot` schema), request-scoped ctx
   keys, generic `Execute[T]`, fasthttp adapters, CORS, the version stamp, the
   cborgen driver, S3-client test glue.
+- **`internal/blobhttp`** — the HTTP client for blob transfers with storage
+  providers (HTTP/1.1 only, `blob_max_idle_conns_per_host` idle connections
+  per host). One client serves the uploader's PUTs and the read tier's
+  retrieval GETs, so they share idle connections.
 - **`internal/tracing`** — OpenTelemetry: the per-request server span
   middleware and the instrumented HTTP client every outbound caller is built
   with. The daemon's exporter setup is `cmd/telemetry.go` (traces and, under
@@ -319,12 +323,24 @@ Internal:
   no-ops. So are the catalog usage gauges (`ingot.catalog.*`: each bucket's
   shipped catalog bytes and how much was dead on arrival, labeled by space
   DID, never bucket name), which a `server.go` sweep refreshes every five
-  minutes from `registry.CatalogUsageStore`.
+  minutes from `registry.CatalogUsageStore`. The request counter
+  (`ingot.s3.requests`, by S3 action and status class) is versitygw's
+  `metrics.Manager` (`requestmetrics.go`), which versitygw calls once per S3
+  request, including the ones it rejects before routing. It also records a
+  successful catalog write's network block reads
+  (`ingot.s3.catalog_network_reads`), read from the request's read counts
+  (`tracing.Reads`) once the backend has answered.
   versitygw passes
   the backend the bare `*fasthttp.RequestCtx` as its context, so the
   middleware stores the span as a request user value under the trace API's
   own key; `trace.SpanFromContext` on that context then finds it. A new
-  outbound HTTP client should use `tracing.NewHTTPClient()`. Manual spans use
+  outbound HTTP client should use `tracing.NewHTTPClient()`, or
+  `tracing.NewHTTPClientWithTransport` when it needs its own connection
+  settings: the blob PUTs and retrieval GETs to storage providers share one
+  `internal/blobhttp` client (`provideBlobHTTPClient`), HTTP/1.1 only with
+  `blob_max_idle_conns_per_host` idle connections per host, so concurrent
+  transfers each get a connection instead of sharing one HTTP/2
+  connection's flow-control window. Manual spans use
   `tracing.Start` / `tracing.End` (an S3 error table outcome does not mark a
   span failed); reads report their tier with `tracing.CountRead`, which lands
   on the server span as `ingot.reads.*`. A streamed response (GetObject) keeps
@@ -389,7 +405,10 @@ response commits to 200 with the version id once the request validates, as
 S3 does, then sends a newline at this interval until the result), top-level
 `SealBytes`/`SealAge`/`Retain` with a `CatalogPlane` `{SealBytes, SealAge,
 Ship, Retain}` override block (the only plane), `ReadCacheBytes` (0 → 256 MiB,
-<0 → off), `UploadServiceURL`/`UploadServiceDID`/`UploadReceiptsURL` (sprue),
+<0 → off), `BlobMaxIdleConnsPerHost` (0 → 32, negative is an error: the
+idle connections the blob client, shared by PUTs and retrieval GETs, keeps to
+each storage provider's host; set it near the peak concurrent transfers to
+one host), `UploadServiceURL`/`UploadServiceDID`/`UploadReceiptsURL` (sprue),
 `AuthServiceURL`/`AuthServiceDID`/`AuthServiceProofs` (hilt; proofs = file
 path or string-encoded UCAN container, required alongside the URL and
 validated at startup down to holding at least one delegation),

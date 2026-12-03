@@ -75,6 +75,16 @@ type Config struct {
 	// ReadCacheBytes bounds the in-memory block cache fronting the
 	// network-backed read tier. 0 -> default (256 MiB); negative -> disabled.
 	ReadCacheBytes int64 `mapstructure:"read_cache_bytes" yaml:"read_cache_bytes"`
+	// BlobMaxIdleConnsPerHost is how many idle connections the blob client
+	// keeps to each host, that is to each storage provider's hostname, for
+	// later transfers to reuse instead of opening a new TCP connection and
+	// TLS session (Go's http.Transport.MaxIdleConnsPerHost). The blob PUTs
+	// and the retrieval GETs share the client and its idle connections. A
+	// transfer beyond the limit closes its connection when it finishes; it
+	// does not limit concurrent transfers. Set it near the peak number of
+	// concurrent PUTs and GETs to one host. 0 -> default (blobhttp.DefaultMaxIdleConnsPerHost, 32);
+	// negative is an error.
+	BlobMaxIdleConnsPerHost int `mapstructure:"blob_max_idle_conns_per_host" yaml:"blob_max_idle_conns_per_host"`
 	// UploadServiceURL / UploadServiceDID address the Forge upload service
 	// (sprue): the control-plane peer ingot invokes /blob/add, /ucan/conclude,
 	// and /index/add against as a guppy-style edge client.
@@ -611,6 +621,9 @@ func (c *Config) Validate() error {
 	}
 	if c.DataDir == "" {
 		errs = multierr.Append(errs, errors.New("data_dir is required"))
+	}
+	if c.BlobMaxIdleConnsPerHost < 0 {
+		errs = multierr.Append(errs, fmt.Errorf("blob_max_idle_conns_per_host %d: must not be negative (0 means the default)", c.BlobMaxIdleConnsPerHost))
 	}
 	if c.TaskWorkers.Bucket < 0 {
 		errs = multierr.Append(errs, fmt.Errorf("task_workers.bucket %d: must not be negative", c.TaskWorkers.Bucket))

@@ -22,6 +22,7 @@ import (
 
 	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/forgeclient"
+	"github.com/fil-forge/ingot/internal/blobhttp"
 	"github.com/fil-forge/ingot/internal/reqscope"
 )
 
@@ -113,7 +114,7 @@ const noCapturedAuthority = "no body upload has left a borrowable store within t
 // signer, sprue's DID/URL, and the login-derived token store).
 type ForgeConfig struct {
 	Client    *forgeclient.Client
-	PutClient *nethttp.Client // optional; defaults to nethttp.DefaultClient
+	PutClient *nethttp.Client // optional; defaults to blobhttp.NewClient(0)
 	Logger    *zap.Logger
 }
 
@@ -124,7 +125,7 @@ func NewForge(cfg ForgeConfig) (*Forge, error) {
 	}
 	pc := cfg.PutClient
 	if pc == nil {
-		pc = nethttp.DefaultClient
+		pc = blobhttp.NewClient(0)
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -142,9 +143,10 @@ func NewForge(cfg ForgeConfig) (*Forge, error) {
 // captureShipProofs records the proof store of ctx's request as the ship
 // authority for space (called on in-request writes), if background work may
 // borrow it (reqscope.BorrowableProofStore): the access key's own store,
-// whose chains skip any delegation revoked since it was captured. A write
-// authorized by a store only it may use, one holding a delegation known
-// revoked, leaves the space's earlier capture in place.
+// whose chains skip any delegation revoked since it was captured, where the
+// revocation applies to the chain. A write authorized by a store only it may
+// use, one holding a delegation known revoked, leaves the space's earlier
+// capture in place.
 func (u *Forge) captureShipProofs(ctx context.Context, space did.DID) {
 	store, ok := reqscope.BorrowableProofStore(ctx)
 	if !ok {

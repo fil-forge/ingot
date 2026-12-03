@@ -99,7 +99,7 @@ func TestBuildS3API_BucketPolicy(t *testing.T) {
 	const secret = "policysecret"
 	svc := secretIAM{Service: iam.New(neverAuthorizer{}, iam.NewKeyProofs(), iam.NewVerificationKeyCache(), iam.NewTenantCache()), secret: secret}
 	cfg := config.ServerConfig{Region: "us-east-1", MaxConnections: 16, MaxRequests: 16}
-	api, err := buildS3API(ctx, backend, cfg, svc, id, zap.NewNop())
+	api, err := buildS3API(backend, cfg, svc, id, zap.NewNop())
 	require.NoError(t, err)
 
 	addr := freeAddr(t)

@@ -3,7 +3,6 @@ module github.com/fil-forge/ingot
 go 1.27.0
 
 require (
-	github.com/alanshaw/dag-json-gen v0.0.11
 	github.com/aws/aws-sdk-go-v2 v1.48.0
 	github.com/aws/aws-sdk-go-v2/config v1.33.21
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.3
@@ -15,8 +14,8 @@ require (
 	github.com/fil-forge/hilt v0.0.1-0.20261127120533-4e5c40e05163
 	github.com/fil-forge/indexing-service v1.13.5-0.20260820151722-9eb620409a4e
 	github.com/fil-forge/libforge v0.0.0-20261127141527-27569dc193f6
-	github.com/fil-forge/smelt v0.0.0-20261123163211-a0554b227952
-	github.com/fil-forge/swarf v0.0.1-0.20261110122649-1097d7d2f5aa
+	github.com/fil-forge/smelt v0.0.0-20261202143709-25d554cba104
+	github.com/fil-forge/swarf v0.0.1-0.20261201153232-4b46b3dc2949
 	github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66
 	github.com/fil-forge/versitygw v0.0.0-20261130160019-5dde923edf44
 	github.com/filecoin-project/go-fee v0.3.0
@@ -28,8 +27,8 @@ require (
 	github.com/ipfs/go-ipld-cbor v0.3.0
 	github.com/ipfs/go-log/v2 v2.9.2
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/minio/md5-simd v1.1.2
 	github.com/moby/moby/api v1.57.0
+	github.com/moby/moby/client v0.6.2
 	github.com/multiformats/go-multibase v0.3.0
 	github.com/multiformats/go-multicodec v0.10.0
 	github.com/multiformats/go-multihash v0.3.0
@@ -67,6 +66,7 @@ require (
 	github.com/DefangLabs/secret-detector v0.0.0-20250811234530-d4b4214cd679 // indirect
 	github.com/Microsoft/go-winio v0.6.4 // indirect
 	github.com/acarl005/stripansi v0.0.0-20180116102854-5a71ef0e047d // indirect
+	github.com/alanshaw/dag-json-gen v0.0.11 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.27 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.9 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.2.12 // indirect
@@ -174,7 +174,6 @@ require (
 	github.com/moby/docker-image-spec v1.3.1 // indirect
 	github.com/moby/go-archive v0.3.3 // indirect
 	github.com/moby/locker v1.0.1 // indirect
-	github.com/moby/moby/client v0.6.2 // indirect
 	github.com/moby/patternmatcher v0.6.1 // indirect
 	github.com/moby/sys/atomicwriter v0.1.0 // indirect
 	github.com/moby/sys/capability v0.4.0 // indirect

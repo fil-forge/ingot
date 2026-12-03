@@ -26,8 +26,8 @@ type ObjectBacklog struct {
 	// Counts is how many counts have changed since they were last
 	// acknowledged.
 	Counts int64
-	// Oldest is when the longest-waiting of them became due. It is the zero
-	// time when Counts is zero.
+	// Oldest is when the longest-waiting of them became due, as in
+	// [EgressBacklog]. It is the zero time when Counts is zero.
 	Oldest time.Time
 }
 
@@ -46,8 +46,9 @@ type ObjectUsageStore interface {
 	// last acknowledged, oldest hour first.
 	DueObjects(ctx context.Context, limit int) ([]ObjectCount, error)
 	// AcknowledgeObjects records that the service holds each count's totals.
-	// A count that has grown since it was read stays due. Totals below the
-	// ones already acknowledged change nothing: the service holds the larger.
+	// A count that has grown since it was read stays due, as of the
+	// acknowledgement. Totals below the ones already acknowledged change
+	// nothing: the service holds the larger.
 	AcknowledgeObjects(ctx context.Context, reported []ObjectCount) error
 	// PruneObjects deletes the counts that are up to date and were last
 	// acknowledged before the given time, and returns how many it deleted.
@@ -162,8 +163,9 @@ func (r *Postgres) AcknowledgeObjects(ctx context.Context, reported []ObjectCoun
 		added[i] = c.Added
 		removed[i] = c.Removed
 	}
-	// A row that grew after it was read keeps its dirty_since: it has been
-	// due since before this report went out. The totals of one report are
+	// A row that grew after it was read stays due, from now, as in
+	// AcknowledgeEgress: the age counts how long the unreported remainder
+	// waits, not how long the row has been busy. The totals of one report are
 	// recorded together, and only when neither is behind what is already
 	// acknowledged, so another instance's older report, acknowledged late,
 	// leaves the row alone.
@@ -172,7 +174,7 @@ func (r *Postgres) AcknowledgeObjects(ctx context.Context, reported []ObjectCoun
 		SET added_reported = c.added,
 		    removed_reported = c.removed,
 		    reported_at = now(),
-		    dirty_since = CASE WHEN u.added = c.added AND u.removed = c.removed THEN NULL ELSE u.dirty_since END
+		    dirty_since = CASE WHEN u.added = c.added AND u.removed = c.removed THEN NULL ELSE now() END
 		FROM unnest($1::text[], $2::timestamptz[], $3::bigint[], $4::bigint[]) AS c(space, hour, added, removed)
 		WHERE u.space = c.space AND u.hour = c.hour
 		  AND c.added >= u.added_reported AND c.removed >= u.removed_reported

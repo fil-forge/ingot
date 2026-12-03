@@ -1058,7 +1058,7 @@ CREATE TABLE ingot.egress_usage (
     hour           timestamptz NOT NULL,                 -- start of the hour
     bytes_sent     bigint      NOT NULL CHECK (bytes_sent > 0),
     bytes_reported bigint      NOT NULL DEFAULT 0 CHECK (bytes_reported >= 0),
-    dirty_since    timestamptz,                          -- when it became due; NULL when up to date
+    dirty_since    timestamptz,                          -- when its unreported part became due; NULL when up to date
     reported_at    timestamptz,                          -- when it was last acknowledged
     PRIMARY KEY (space, hour),
     CHECK ((dirty_since IS NULL) = (bytes_sent = bytes_reported))
@@ -1076,7 +1076,7 @@ CREATE TABLE ingot.object_usage (
     removed          bigint      NOT NULL CHECK (removed >= 0),
     added_reported   bigint      NOT NULL DEFAULT 0 CHECK (added_reported >= 0),
     removed_reported bigint      NOT NULL DEFAULT 0 CHECK (removed_reported >= 0),
-    dirty_since      timestamptz,                        -- when it became due; NULL when up to date
+    dirty_since      timestamptz,                        -- when its unreported part became due; NULL when up to date
     reported_at      timestamptz,                        -- when it was last acknowledged
     PRIMARY KEY (space, hour),
     CHECK ((dirty_since IS NULL) = (added = added_reported AND removed = removed_reported))

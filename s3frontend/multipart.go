@@ -234,6 +234,7 @@ func (b *Backend) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 	if err != nil {
 		return nil, err
 	}
+	b.transferMetrics.recordPart(ctx, rec.size)
 	out := &s3.UploadPartOutput{ETag: &rec.etag, ServerSideEncryption: encryptionFor(sess.Plaintext)}
 	setUploadPartChecksum(out, rec.echoAlgo, rec.echoSum)
 	return out, nil
@@ -472,6 +473,9 @@ func (b *Backend) CompleteMultipartUploadReportingHeaders(ctx context.Context, i
 	res, err := b.uploads.Complete(ctx, req)
 	if err != nil {
 		return s3response.CompleteMultipartUploadResult{}, "", mapUploadError(err, "complete multipart upload")
+	}
+	if res.Committed {
+		b.transferMetrics.recordObject(ctx, res.Size, true)
 	}
 	// The parts the Complete left out are released now rather than when a
 	// worker reaches them.

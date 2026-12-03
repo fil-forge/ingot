@@ -73,6 +73,11 @@ type CompleteResult struct {
 	// Orphans are the blobs of the parts the Complete left out, whose
 	// releases it queued, due now.
 	Orphans []mh.Multihash
+	// Committed is set when this Complete committed the object; a repeated
+	// Complete, which replays the first one's result, commits nothing.
+	Committed bool
+	// Size is the committed object's size in bytes; 0 unless Committed.
+	Size int64
 }
 
 // completeCall is a Complete's request, for its
@@ -581,7 +586,7 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	if out.Versioning == registry.VersioningEnabled {
 		versionid = node.VersionID
 	}
-	res := CompleteResult{ETag: etag, VersionID: versionid, Plaintext: mf.Plaintext, Space: bucketState.Space, Orphans: orphans}
+	res := CompleteResult{ETag: etag, VersionID: versionid, Plaintext: mf.Plaintext, Space: bucketState.Space, Orphans: orphans, Committed: true, Size: body.Size}
 	if ckValue != "" {
 		res.ChecksumAlgorithm, res.Checksum, res.ChecksumType = ckAlgo, ckValue, ckType
 	}

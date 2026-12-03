@@ -143,7 +143,7 @@ func TestForgeShipProofsSkipRevoked(t *testing.T) {
 	fg.captureShipProofs(borrowable(store), spaceA.DID())
 	fg.captureShipProofs(borrowable(store), spaceB.DID())
 
-	require.Len(t, keys.InvalidateHolders(roots[1].Link()), 1)
+	require.Len(t, keys.InvalidateHolders(roots[1].Link(), roots[1].Issuer()), 1)
 
 	_, chain, err := fg.authorityFor(ctx, spaceA.DID(), blobcmds.Add.Command)
 	require.NoError(t, err, "a revocation over one space cut another space's ship authority")
@@ -177,7 +177,7 @@ func TestForgeCommitCaptureSkipsRevoked(t *testing.T) {
 	fg.CaptureShipAuthority(borrowable(committed), spaceB.DID())
 	fg.captureShipProofs(borrowable(uploaded), spaceB.DID())
 
-	require.Len(t, keys.InvalidateHolders(roots[1].Link()), 1)
+	require.Len(t, keys.InvalidateHolders(roots[1].Link(), roots[1].Issuer()), 1)
 
 	got, ok := fg.catalogShipStore(ctx, spaceB.DID())
 	require.True(t, ok)

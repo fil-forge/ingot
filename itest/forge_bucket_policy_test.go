@@ -26,7 +26,7 @@ import (
 // rejects (no Version) with MalformedPolicy, and removes it with
 // DeleteBucketPolicy.
 func TestForgeBucketPolicy(t *testing.T) {
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 	ctx := t.Context()
 	const tenant, principal, bucket = "bucketpolicy", "member", "policied"
 	accessKey, secretKey := hiltProvisionTenant(t, ctx, s, tenant)

@@ -56,7 +56,7 @@ func TestRevokerClearAll(t *testing.T) {
 
 	a := seedKey(t, kp, keys, tenants)
 	b := seedKey(t, kp, keys, tenants)
-	r.Revoke(a.dlg.Link())
+	r.Revoke(a.dlg.Link(), a.dlg.Issuer())
 	kp.For(a.key).PutPermissions(a.tenant.DID(), time.Hour, []string{"s3:GetObject"})
 
 	require.Equal(t, 2, r.ClearAll())
@@ -91,7 +91,7 @@ func TestRevokerClearsHolderCachesOnly(t *testing.T) {
 	a := seedKey(t, kp, keys, tenants)
 	b := seedKey(t, kp, keys, tenants)
 
-	affected := r.Revoke(a.dlg.Link())
+	affected := r.Revoke(a.dlg.Link(), a.dlg.Issuer())
 	require.Equal(t, []did.DID{a.key}, affected)
 
 	// Key A's proof store is gone: a fresh store resolves nothing.
@@ -117,7 +117,7 @@ func TestRevokerClearsHolderCachesOnly(t *testing.T) {
 	require.True(t, known, "unrelated key's action set must survive")
 
 	// Re-delivery of the same revocation is a no-op.
-	require.Empty(t, r.Revoke(a.dlg.Link()))
+	require.Empty(t, r.Revoke(a.dlg.Link(), a.dlg.Issuer()))
 }
 
 func TestRevokerUnknownCIDClearsNothingButIsRecorded(t *testing.T) {
@@ -135,7 +135,7 @@ func TestRevokerUnknownCIDClearsNothingButIsRecorded(t *testing.T) {
 	other, err := contentcmds.Retrieve.Delegate(stranger, stranger.DID(), stranger.DID(), delegation.WithNoExpiration())
 	require.NoError(t, err)
 
-	require.Empty(t, r.Revoke(other.Link()))
+	require.Empty(t, r.Revoke(other.Link(), other.Issuer()))
 	require.False(t, kp.For(stranger.DID()).Add(other), "the revocation is remembered")
 
 	chain, _, err := kp.For(a.key).ProofChain(ctx, a.dlg.Audience(), a.dlg.Command(), a.tenant.DID())

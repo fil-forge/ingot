@@ -14,7 +14,6 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/did/web"
 	"github.com/fil-forge/versitygw/auth"
-	"github.com/fil-forge/versitygw/metrics"
 	"github.com/fil-forge/versitygw/s3api"
 	"github.com/fil-forge/versitygw/s3event"
 	"github.com/fil-forge/versitygw/s3log"
@@ -295,7 +294,7 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 		return nil, fmt.Errorf("ingot: %w", err)
 	}
 
-	api, err := buildS3API(ctx, backend, cfg, deps.IAM, deps.Identity, logger)
+	api, err := buildS3API(backend, cfg, deps.IAM, deps.Identity, logger)
 	if err != nil {
 		// Best-effort cleanup if we got past the log open: the caller
 		// has no Server handle to call Stop on.
@@ -434,6 +433,11 @@ func (s *Server) startLocalBlobSweeper() {
 // loses at most this much of it.
 var usageFlushInterval = 5 * time.Second
 
+// usageFlushTimeout bounds one flush. It is kept apart from
+// usageFlushInterval so a test that flushes often still gives each flush
+// time to reach Postgres.
+const usageFlushTimeout = 5 * time.Second
+
 // startUsageSweeper spawns the two usage sweepers: one adds the egress the
 // responses have counted to Postgres every usageFlushInterval, and the other
 // reports the counts that have changed to the auth service every
@@ -457,7 +461,7 @@ func (s *Server) startUsageSweeper() {
 			case <-s.sweepCtx.Done():
 				return
 			case <-flush.C:
-				ctx, cancel := context.WithTimeout(s.sweepCtx, usageFlushInterval)
+				ctx, cancel := context.WithTimeout(s.sweepCtx, usageFlushTimeout)
 				err := s.usage.Flush(ctx)
 				cancel()
 				if err != nil && s.sweepCtx.Err() == nil {
@@ -705,7 +709,7 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 // reaches hilt and so carries none of the delegations the Forge-facing
 // handlers need. The server also publishes id's DID document at
 // /.well-known/did.json.
-func buildS3API(ctx context.Context, backend *s3frontend.Backend, cfg config.ServerConfig, iam auth.IAMService, id identity.Identity, logger *zap.Logger) (*s3api.S3ApiServer, error) {
+func buildS3API(backend *s3frontend.Backend, cfg config.ServerConfig, iam auth.IAMService, id identity.Identity, logger *zap.Logger) (*s3api.S3ApiServer, error) {
 	if iam == nil {
 		return nil, fmt.Errorf("ingot: IAMService is required")
 	}
@@ -718,10 +722,7 @@ func buildS3API(ctx context.Context, backend *s3frontend.Backend, cfg config.Ser
 	if err != nil {
 		return nil, fmt.Errorf("ingot: event sender: %w", err)
 	}
-	mm, err := metrics.NewManager(ctx, metrics.Config{})
-	if err != nil {
-		return nil, fmt.Errorf("ingot: metrics: %w", err)
-	}
+	mm := newRequestMetrics(otel.GetMeterProvider(), logger)
 
 	opts := []s3api.Option{
 		s3api.WithServerHeader(serverHeader),
@@ -745,6 +746,9 @@ func buildS3API(ctx context.Context, backend *s3frontend.Backend, cfg config.Ser
 		// The request's server span. First, so it times everything after
 		// the rate limiter: auth, routing and the backend call.
 		s3api.WithMiddleware("/", tracing.Middleware()),
+		// Counts the requests whose handler panics, which versitygw's
+		// recover middleware answers without telling mm.
+		s3api.WithMiddleware("/", mm.countUnsent),
 		s3api.WithMiddleware("/", func(c fiber.Ctx) error {
 			c.Locals(reqscope.RequestKey(), fasthttputil.RequestFromHTTPContext(c.RequestCtx()))
 			return c.Next()
