@@ -85,10 +85,14 @@ func (r *Postgres) AddEgress(ctx context.Context, flush uuid.UUID, sent []Egress
 		return nil
 	}
 	// One statement records the flush and adds its counts, so either both
-	// commit or neither does. A flush already recorded leaves recorded
-	// empty, and then no counts are added. A retry that runs while the
-	// first add's commit is still in progress, as one waiting for a
-	// synchronous standby is, waits on the flush's key and then finds it.
+	// commit or neither does. recorded holds the flush's ID only when this
+	// statement inserted it. For an ID already in egress_flushes, ON
+	// CONFLICT DO NOTHING skips the insert without an error, and RETURNING
+	// returns only the rows inserted, so recorded is empty. WHERE EXISTS
+	// then passes all the counts or none of them, and a flush already
+	// recorded adds nothing. A retry that runs while the first add's commit
+	// is still in progress, as one waiting for a synchronous standby is,
+	// waits on the flush's key and then finds it.
 	// Summed first: one statement cannot update a row twice, and two counts
 	// may name the same space and hour.
 	_, err := r.pool.Exec(ctx, `
