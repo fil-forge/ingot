@@ -95,12 +95,13 @@ func (r *Postgres) MarkSegmentShipped(ctx context.Context, plane blockstore.Plan
 		// Apply forge_root advances in slice order: within a segment the
 		// slice order is commit order, so the last write for each bucket
 		// wins. Segments must ship in seq order, as PlaneLog.Ship does: a
-		// root's DAG reaches into the bucket's older segments, so advancing
-		// forge_root_cid to it while any of them is unshipped would name a
-		// root not yet on Forge. The guard below doesn't prevent that.
-		// Rebuilding lost segments from the journal breaks the order: their
-		// blocks move to new, later seqs, behind segments whose roots may
-		// reach them (see logstore's rebuildFromJournal).
+		// root's DAG can reach into the bucket's older segments, so
+		// advancing forge_root_cid to it while any of them is unshipped
+		// would name a root not yet on Forge. The guard below doesn't
+		// prevent that. Rebuilding lost segments from the journal defeats
+		// this: their blocks move to new seqs after those of segments whose
+		// roots may reach them, so those segments ship first (see logstore's
+		// rebuildFromJournal).
 		//
 		// The advance is GUARDED on root_cid: forge_root_cid moves to
 		// opr.Root only if the bucket's committed root still equals
