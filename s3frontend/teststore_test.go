@@ -384,6 +384,11 @@ func (s *testStore) ReleasingDigests(ctx context.Context, space did.DID, digests
 // is left waiting to retry.
 func (b *Backend) SweepPendingReleases(ctx context.Context) (int, error) {
 	s := storeFor(b)
+	// A failed add's expiry, brought forward, runs first: it queues the
+	// release the sweep then runs, as the runner's workers would have.
+	if err := s.runDueExpiries(ctx, b); err != nil {
+		return 0, err
+	}
 	tasks, err := s.queued(ctx, spaceshardqueue.Name)
 	if err != nil {
 		return 0, err
@@ -425,6 +430,42 @@ func (b *Backend) SweepPendingReleases(ctx context.Context) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// runDueExpiries runs, in this goroutine, every queue-space-shard.expire
+// that is due: the queue's no-op on each subject with one pending runs it.
+func (s *testStore) runDueExpiries(ctx context.Context, b *Backend) error {
+	tasks, err := s.queued(ctx, spaceshardqueue.Name)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	seen := map[string]bool{}
+	for _, t := range tasks {
+		if t.Action != spaceshardqueue.ExpireAction || t.State != "pending" || seen[t.Subject] {
+			continue
+		}
+		if t.NotBefore != nil && t.NotBefore.After(now) {
+			continue
+		}
+		seen[t.Subject] = true
+		err := b.blobs.Flush(ctx, t.Subject, time.Now().Add(2*time.Second))
+		if err != nil && !errors.Is(err, taskrunner.ErrExpired) && !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+	}
+	return nil
+}
+
+// PendingExpiries returns the queue-space-shard.expire tasks pending on
+// digest in space: the expiries of the pending references writes hold on it.
+func (s *testStore) PendingExpiries(ctx context.Context, space did.DID, digest multihash.Multihash) ([]taskrunner.TaskID, error) {
+	subject := spaceshardqueue.Subject(space, digest)
+	pending, err := s.tasks.Pending(ctx, spaceshardqueue.Name, []string{subject}, taskrunner.WithActions(spaceshardqueue.ExpireAction))
+	if err != nil {
+		return nil, err
+	}
+	return pending[subject], nil
 }
 
 // commitPut commits mf as key's new version, with blobs and the write's

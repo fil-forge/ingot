@@ -272,6 +272,17 @@ type AddTask struct {
 // signer keys, so it is never stored in the task's arguments.
 type addStreamKey struct{}
 
+// addOutcomeKey carries an addOutcome from Add to its add, which runs in the
+// caller's goroutine, so Add learns what the handler recorded before it
+// failed.
+type addOutcomeKey struct{}
+
+// addOutcome is what an add recorded before it returned: the expiry of the
+// reference it took, which Add brings forward when the add fails.
+type addOutcome struct {
+	expire taskrunner.TaskID
+}
+
 // addResult is an add's result: the reference it took, which is the add's
 // task ID, and whether the write reused a blob the space already held, so
 // its stream's allocation is surplus.
@@ -532,6 +543,10 @@ const releaseDrainTimeout = 30 * time.Second
 // streamed and part modes; when the space already held the blob, the stream's
 // allocation is given up. release is the authority an expiry of the
 // reference releases the blob with.
+//
+// A failed add leaves the reference it took, since the add records it before
+// anything can reach the network (runAdd), and Add brings the reference's
+// expiry forward, so the blob is released now rather than at the deadline.
 func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest multihash.Multihash, size int64, mode string, sb *uploader.StreamedBlob, release ReleaseTask) (taskrunner.TaskID, error) {
 	var buf bytes.Buffer
 	if err := (&AddTask{Mode: mode, Bucket: bucket, Size: size, Release: release}).MarshalCBOR(&buf); err != nil {
@@ -540,6 +555,8 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 	if sb != nil {
 		ctx = context.WithValue(ctx, addStreamKey{}, sb)
 	}
+	outcome := &addOutcome{}
+	ctx = context.WithValue(ctx, addOutcomeKey{}, outcome)
 	expires := time.Now().Add(q.addWait)
 	out, err := q.tasks.Run(ctx, taskrunner.Spec{
 		Queue:   Name,
@@ -548,13 +565,13 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 		Args:    buf.Bytes(),
 		Expires: &expires,
 	})
-	switch {
-	case errors.Is(err, taskrunner.ErrExpired):
-		// A release of the blob ran, or waited to retry, past the limit.
-		return uuid.Nil, ErrBusy
-	case err != nil:
-		if mode == Streamed {
-			q.releaseStranded(ctx, space, digest, release)
+	if err != nil {
+		if outcome.expire != uuid.Nil {
+			q.expireNow(ctx, space, digest, outcome.expire)
+		}
+		if errors.Is(err, taskrunner.ErrExpired) {
+			// A release of the blob ran, or waited to retry, past the limit.
+			return uuid.Nil, ErrBusy
 		}
 		return uuid.Nil, err
 	}
@@ -568,43 +585,18 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 	return res.ref, nil
 }
 
-// releaseStranded queues, due at once, the release of a streamed blob whose
-// add failed after recording its intent (addUse): the conclude failed, or
-// recording its outcome did, or the add failed after the provider's
-// acceptance was recorded. The add's failure discarded the write's pending
-// reference and that reference's expiry, so nothing else would ever release
-// the blob, and the provider may hold it: the upload service can accept a
-// conclude whose answer is then lost. The release removes the blob from the
-// network and drops the intent; a blob another write references stays, as
-// the release finds the reference and does nothing. A release that has not
-// started yet, as one a commit queued after its reader grace, keeps its later
-// due time: the submission replaces it, and the later NotBefore wins. The
-// release carries the write's authority, and
-// runs after the request has gone, so it is queued with a context of its
-// own. ReleaseStalled queues an uploading blob's release this fails to queue;
-// an accepted blob's stays unreleased.
-func (q *Queue) releaseStranded(ctx context.Context, space did.DID, digest multihash.Multihash, release ReleaseTask) {
+// expireNow brings forward expire, the expiry of the reference a failed add
+// took, so the reference is dropped and the blob released now, whatever the
+// provider holds of it: the conclude may have been accepted though its
+// answer was lost. The expiry carries the write's authority, and runs after
+// the request has gone, so it is expedited with a context of its own. A
+// failed expedite leaves the expiry due at its deadline.
+func (q *Queue) expireNow(ctx context.Context, space did.DID, digest multihash.Multihash, expire taskrunner.TaskID) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeLimit)
 	defer cancel()
-	in, err := q.intents.GetIntent(ctx, space, digest)
-	switch {
-	case errors.Is(err, registry.ErrNotFound):
-		return // the add failed before it recorded the intent
-	case err != nil:
-		q.logger.Warn("queuing the release of a failed upload: lookup intent failed",
+	if err := q.tasks.ExpediteTasks(ctx, Name, expire); err != nil {
+		q.logger.Warn("expire a failed add's reference; it expires at its deadline",
 			zap.Stringer("space", space), zap.String("digest", hex.EncodeToString(digest)), zap.Error(err))
-		return
-	case in.State != registry.IntentUploading && in.State != registry.IntentAccepted:
-		return
-	}
-	spec, err := release.Spec(space, digest, registry.DueNow())
-	if err == nil {
-		_, err = q.tasks.Submit(ctx, spec)
-	}
-	if err != nil {
-		q.logger.Warn("queuing the release of a failed upload failed",
-			zap.Stringer("space", space), zap.String("digest", hex.EncodeToString(digest)),
-			zap.String("state", in.State), zap.Error(err))
 	}
 }
 
@@ -621,9 +613,10 @@ const stalledPage = 1000
 // The pass pages past such blobs, so releases that keep retrying never hide
 // the uploads stalled after them.
 //
-// It reclaims what releaseStranded could not queue, and uploads stranded
-// before it existed or by a crash between an add's conclude and its commit.
-// The releases carry no authority of their own: they run with the space's
+// It is a backstop: an add records its reference and the reference's expiry
+// before it concludes anything (runAdd), so an upload it leaves is released
+// by its expiry, and the pass finds only uploads stranded before adds did
+// so. The releases carry no authority of their own: they run with the space's
 // captured authority, from its latest write, and a release that finds none
 // retries until a write to the space brings one. A stalled upload no live
 // add holds: an add records its outcome within its request, and one still
@@ -681,11 +674,15 @@ func (q *Queue) releaseUnpending(ctx context.Context, stalled []registry.UploadI
 	return len(specs), nil
 }
 
-// runAdd is queue-space-shard.add: it makes the write's blob durable for the
-// space and takes the write's pending reference to it, due to expire at
-// pendingRefTTL. The reference and its expiry commit with the task; the
-// blob's rows are recorded as the steps that make them true finish.
-func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
+// runAdd is queue-space-shard.add: it takes the write's pending reference to
+// the blob, due to expire at pendingRefTTL, and makes the blob durable for
+// the space. The reference and its expiry are recorded first, in one
+// transaction of their own, before the blob can reach the network: an add
+// that then fails, or a crash in it, leaves a reference its expiry drops, and
+// the release that follows removes whatever the provider holds of the blob,
+// with the write's authority. The blob's rows are recorded as the steps that
+// make them true finish, and the task's own commit records nothing more.
+func (q *Queue) runAdd(ctx context.Context, _ *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
 	space, digest, err := ParseSubject(t.Subject)
 	if err != nil {
 		return nil, taskrunner.Permanent(err)
@@ -699,16 +696,12 @@ func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Ta
 		// The caller that held the stream has gone.
 		return nil, taskrunner.Permanent(fmt.Errorf("add of %x: no stream", digest))
 	}
-	reused, err := q.addUse(ctx, space, digest, args, sb)
-	if err != nil {
-		return nil, err
-	}
 	var release bytes.Buffer
 	if err := args.Release.MarshalCBOR(&release); err != nil {
 		return nil, fmt.Errorf("encode expiry: %w", err)
 	}
 	deadline := time.Now().Add(pendingRefTTL)
-	expire, err := ex.Submit(ctx, taskrunner.Spec{
+	expire, err := q.claims.TakePendingRef(ctx, q.tasks, t.ID, space, digest, deadline, taskrunner.Spec{
 		Queue:     Name,
 		Subject:   t.Subject,
 		Action:    ExpireAction,
@@ -716,10 +709,13 @@ func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Ta
 		NotBefore: &deadline,
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("take pending reference: %w", err)
 	}
-	st := registry.PendingRef(t.ID, expire, space, digest, deadline)
-	if err := ex.Write(ctx, st.SQL, st.Args...); err != nil {
+	if outcome, _ := ctx.Value(addOutcomeKey{}).(*addOutcome); outcome != nil {
+		outcome.expire = expire
+	}
+	reused, err := q.addUse(ctx, space, digest, args, sb)
+	if err != nil {
 		return nil, err
 	}
 	return addResult{ref: t.ID, reused: reused}.encode(), nil
@@ -1023,9 +1019,9 @@ func parkedBlob(digest multihash.Multihash, park *registry.BlobPark) (uploader.U
 // The location is written first, so a failure between the two writes leaves
 // the intent in its earlier state with a location row, never accepted
 // without one. An intent left uploading counts as a stalled upload, whose
-// release (releaseStranded, or ReleaseStalled after an hour) finds the
-// location and removes the blob from the provider. An accepted intent with no
-// location is neither evictable nor counted as stalled.
+// release (queued by the add's expiry, or by ReleaseStalled after an hour)
+// finds the location and removes the blob from the provider. An accepted
+// intent with no location is neither evictable nor counted as stalled.
 func (q *Queue) recordAccepted(ctx context.Context, space did.DID, digest multihash.Multihash, loc uploader.BlobLocation) error {
 	if err := q.locations.PutLocation(ctx, registry.BlobLocation{
 		Space:    space,

@@ -224,7 +224,7 @@ every one it finds.
 | -- | -- |
 | `ingot.local_blobs.usage` | Bytes held, by `dir` (always `cache`): cached bodies, and writes in progress (which eviction cannot touch) |
 | `ingot.local_blobs.budget` | `local_blob_max_bytes` (0: no budget) |
-| `ingot.local_blobs.stalled_bytes` | Bytes of bodies whose upload has stalled, by `state`: intents still `uploading` an hour after their last state change. They hold no local bytes. The local blob sweeper queues their releases every hour, which remove the blob from the provider and drop the intent. Bytes that stay mean those releases are failing, most often for want of the space's authority until its next write |
+| `ingot.local_blobs.stalled_bytes` | Bytes of bodies whose upload has stalled, by `state`: intents still `uploading` an hour after their last state change. They hold no local bytes. A failed add releases its blob at once through the expiry of the reference it took first; the local blob sweeper queues a release every hour for any left from before that. Bytes that stay mean those releases are failing, most often for want of the space's authority until its next write |
 | `ingot.local_blobs.removals`, `ingot.local_blobs.removed_bytes` | Files and bytes removed, by `reason`: `released`, `expired` (its `cache_ttl` ran out), `budget`, `orphan` (an unfinished write's temporary file) |
 | `ingot.local_blobs.reads` | Body-blob reads, by `tier`: `local` or `network` (the local hit ratio) |
 

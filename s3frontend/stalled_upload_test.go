@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/versitygw/s3response"
+	"github.com/google/uuid"
 	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 
@@ -78,11 +80,11 @@ func outcomeOf(t *testing.T, mem *testStore, rm *recordingRemover, d multihash.M
 	return releaseOutcome{IntentGone: errors.Is(err, registry.ErrNotFound), Removes: rm.removedDigests()[string(d)]}
 }
 
-// A PUT whose conclude fails leaves its blob's intent uploading, with no
-// pending reference to expire: the failed add discarded it. The add queues
-// the blob's release itself, which removes the blob from the network (the
-// upload service may have accepted the conclude whose answer failed) and
-// drops the intent.
+// A PUT whose conclude fails leaves its blob's intent uploading, and the
+// pending reference the add took before it concluded. The failed add brings
+// the reference's expiry forward, which drops the reference and queues the
+// blob's release: that removes the blob from the network (the upload service
+// may have accepted the conclude whose answer failed) and drops the intent.
 func TestFailedConcludeReleasesItsBlob(t *testing.T) {
 	b, mem, fc, rm := newFailingConcludeBackend(t)
 	d := putWithFailedConclude(t, b, fc, "k", testBody(8<<10))
@@ -93,8 +95,8 @@ func TestFailedConcludeReleasesItsBlob(t *testing.T) {
 }
 
 // A PUT whose conclude the upload service accepted, but whose batch then
-// failed, leaves its blob's intent accepted with no reference. The add
-// queues the blob's release just the same.
+// failed, leaves its blob's intent accepted. Its reference expires just the
+// same, and the release removes the accepted blob.
 func TestFailedAddAfterAcceptanceReleasesItsBlob(t *testing.T) {
 	b, mem, fc, rm := newFailingConcludeBackend(t)
 	fc.acceptThenFail.Store(true)
@@ -107,7 +109,7 @@ func TestFailedAddAfterAcceptanceReleasesItsBlob(t *testing.T) {
 
 // A failed add of a blob whose release is queued for later, as one a commit
 // queued after its reader grace, leaves that release due in its time: the
-// add's release replaces it and keeps the later due time.
+// release its expiry queues replaces it and keeps the later due time.
 func TestFailedAddKeepsAPendingRelease(t *testing.T) {
 	b, mem, fc, rm := newFailingConcludeBackend(t)
 	data := testBody(8 << 10)
@@ -119,6 +121,41 @@ func TestFailedAddKeepsAPendingRelease(t *testing.T) {
 	drainReleases(t, b)
 
 	require.Equal(t, releaseOutcome{IntentGone: false, Removes: 0}, outcomeOf(t, mem, rm, d))
+}
+
+// An add records the write's pending reference and the reference's expiry
+// before it concludes the blob, so a failure or a crash from then on leaves a
+// reference the expiry drops, with the blob's release behind it.
+func TestAddTakesItsReferenceBeforeConcluding(t *testing.T) {
+	g := newGatedConcluder()
+	b, mem := newDeferredBackend(t, g)
+	setNone(t, b)
+	// The PUT below waits on the gate; a failed assertion opens it, before
+	// the backend's own cleanup waits for the PUT, so the test ends.
+	var opened sync.Once
+	open := func() { opened.Do(func() { close(g.open) }) }
+	t.Cleanup(open)
+	ctx := context.Background()
+	data := testBody(8 << 10)
+	d := mustSum(data)
+	bucket, key := "bk", "k"
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.PutObject(ctx, s3response.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), ContentLength: byteLen(data)})
+		done <- err
+	}()
+	<-g.entered
+
+	refs, err := mem.CountReferences(ctx, mem.bk(), d, uuid.Nil)
+	require.NoError(t, err, "CountReferences")
+	require.Equal(t, 1, refs, "references held while the conclude runs")
+	expiries, err := mem.PendingExpiries(ctx, mem.bk(), d)
+	require.NoError(t, err, "PendingExpiries")
+	require.Len(t, expiries, 1, "expiries pending while the conclude runs")
+
+	open()
+	require.NoError(t, <-done, "PutObject")
+	require.Equal(t, data, getFrom(t, b, bucket, key))
 }
 
 // putWithError writes data to bk/key, expecting the PUT to fail, and returns
@@ -145,8 +182,8 @@ func TestFailedConcludeLeavesTheSameBytesWritable(t *testing.T) {
 }
 
 // stalledIntent records an uploading intent for body in bk's space, its
-// state last changed age ago, as a PUT whose conclude failed before
-// releaseStranded existed left one.
+// state last changed age ago, as a PUT whose conclude failed left one before
+// adds took their reference ahead of the conclude.
 func stalledIntent(t *testing.T, mem *testStore, body string, age time.Duration) multihash.Multihash {
 	t.Helper()
 	d := mustSum([]byte(body))

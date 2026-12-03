@@ -725,7 +725,7 @@ flowchart TB
     uploading -->|"single-shot write's queue-space-shard.add: conclude, accept,<br/>or a blob_locations hit (dedup, the stream aborted);<br/>an object's local copy is adopted into the cache"| accepted
     uploading -->|"part's queue-space-shard.add (parkBlobs):<br/>the part streamed to its provider;<br/>blob_parks row written"| parked
     parked -->|"queue-space-shard.accept (queued by the upload's accept, in the background<br/>or run by Complete): /ucan/conclude; its commit swaps the blob_parks row for blob_locations"| accepted
-    uploading -->|"queue-space-shard.release, queued due at once by a streamed add<br/>that failed after its conclude, or by SweepLocalBlobs<br/>for one stalled over an hour: /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit"| gone([deleted])
+    uploading -->|"queue-space-shard.release, queued by the expiry of the failed add's<br/>pending reference (brought forward by Add), or by SweepLocalBlobs<br/>for one stalled over an hour: /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit"| gone([deleted])
     parked -->|"queue-space-shard.release: /blob/abort (cause AddTask),<br/>or /blob/remove if the provider says accepted;<br/>rows deleted in the task's commit"| gone
     accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
     published -->|"queue-space-shard.release (committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
@@ -771,17 +771,20 @@ flowchart TB
   generation's claim lands before the old one's drops in the same
   transaction, so the digest keeps a claim throughout and no release is
   queued.
-- A streamed add that fails after recording its intent `uploading` or
-  `accepted` (its conclude failed, recording the provider's acceptance did,
-  or the add failed after that) loses its pending reference and expiry with
-  the failed task, so `Queue.Add` queues the blob's release itself, due at
-  once, with the write's authority; a release already queued for later keeps
-  its due time.
+- An add records the write's pending reference and its expiry
+  (`registry.Postgres.TakePendingRef`, one transaction) before it records
+  the intent `uploading` and sends the conclude, so an add that fails after
+  that, or a crash in it, leaves a reference the expiry drops, and the
+  release behind it carries the write's authority. `Queue.Add` brings a
+  failed add's expiry forward, so the blob is released at once rather than
+  at the 24-hour deadline; a release already queued for later keeps its due
+  time.
   Every hour `SweepLocalBlobs` also queues a release of each intent stalled
   `uploading` for over an hour that has none pending
   (`Queue.ReleaseStalled`, paging past the ones with a release pending),
   with the space's captured authority: the release retries until a write to
-  the space captures one. An `accepted` intent a crash strands is not swept.
+  the space captures one. It is a backstop for uploads stranded before adds
+  took their reference first.
 - Parked-blob reclamation is guarded: a digest live in another session, part,
   committed object or write's pending reference is left alone.
 - A write's pending reference is taken by its `queue-space-shard.add` on the
@@ -808,7 +811,7 @@ Sources: `registry/stores.go` (state consts), `s3frontend/object.go`
 `s3frontend/multipart.go` (parkBlobs),
 `queue/multipartqueue/multipartqueue.go` (sessionReleases),
 `queue/multipartqueue/accept.go`, `registry/accept.go`, `queue/spaceshardqueue/spaceshardqueue.go`
-(Add, releaseStranded, ReleaseStalled, runRelease, runAdd, runExpire),
+(Add, expireNow, ReleaseStalled, runRelease, runAdd, runExpire),
 `registry/stores_postgres.go` (CountReferences, PendingRefByExpiry),
 `registry/bucketcommit.go` (claimWrites, dropWrites), `registry/multipartqueue.go`
 (refWrites),

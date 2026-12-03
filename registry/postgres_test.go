@@ -789,6 +789,7 @@ func liveUploadTasks(t *testing.T, pool *pgxpool.Pool) *taskrunner.Runner {
 	// never run one.
 	noop := func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) { return nil, nil }
 	require.NoError(t, r.Handle(spaceshardqueue.Name, spaceshardqueue.ReleaseAction, noop), "register release")
+	require.NoError(t, r.Handle(spaceshardqueue.Name, spaceshardqueue.ExpireAction, noop), "register expire")
 	require.NoError(t, r.Migrate(context.Background()), "task runner migrate")
 	return r
 }

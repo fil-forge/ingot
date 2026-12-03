@@ -64,6 +64,35 @@ func (r *Postgres) PendingRefByExpiry(ctx context.Context, expire taskrunner.Tas
 	return add, nil
 }
 
+func (r *Postgres) TakePendingRef(ctx context.Context, run *taskrunner.Runner, add taskrunner.TaskID, space did.DID, digest multihash.Multihash, deadline time.Time, expire taskrunner.Spec) (taskrunner.TaskID, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("registry: begin take pending reference: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	// The add runs under its subject's lease, so nothing else records this
+	// add's reference between the read and the insert.
+	var id taskrunner.TaskID
+	err = tx.QueryRow(ctx, `SELECT expire_task FROM ingot.blob_pending_refs WHERE add_task = $1`, add).Scan(&id)
+	switch {
+	case err == nil:
+		return id, nil
+	case !errors.Is(err, pgx.ErrNoRows):
+		return uuid.Nil, fmt.Errorf("registry: take pending reference: %w", err)
+	}
+	if id, err = run.SubmitTx(ctx, tx, expire); err != nil {
+		return uuid.Nil, fmt.Errorf("registry: take pending reference: submit its expiry: %w", err)
+	}
+	st := PendingRef(add, id, space, digest, deadline)
+	if _, err := tx.Exec(ctx, st.SQL, st.Args...); err != nil {
+		return uuid.Nil, fmt.Errorf("registry: take pending reference: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, fmt.Errorf("registry: take pending reference: %w", err)
+	}
+	return id, nil
+}
+
 // countReferencesSQL counts a space's references to a digest in one
 // statement, so one snapshot reads them all: a row that takes another's
 // reference over in one transaction (a claim or a part row taking a pending

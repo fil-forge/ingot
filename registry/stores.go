@@ -315,6 +315,14 @@ type BlobRefStore interface {
 	// ExpiriesOf returns the queue-space-shard.expire task of each of refs
 	// that is still a pending reference, in no particular order.
 	ExpiriesOf(ctx context.Context, refs []taskrunner.TaskID) ([]taskrunner.TaskID, error)
+	// TakePendingRef records the pending reference to digest in space that
+	// the queue-space-shard.add add takes, and submits expire, the
+	// queue-space-shard.expire that drops it at deadline, through r in the
+	// same transaction, so neither is ever recorded without the other. It
+	// returns the expiry's task ID. An add whose reference is recorded
+	// already (its handler run again after a failed commit) gets the expiry
+	// recorded then, and nothing is submitted, so an add never holds two.
+	TakePendingRef(ctx context.Context, r *taskrunner.Runner, add taskrunner.TaskID, space did.DID, digest multihash.Multihash, deadline time.Time, expire taskrunner.Spec) (taskrunner.TaskID, error)
 }
 
 // IntentStore is the upload index (§5): the blobs Ingot wrote and their
