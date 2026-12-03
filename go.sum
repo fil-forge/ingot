@@ -195,8 +195,8 @@ github.com/fil-forge/swarf v0.0.1-0.20261201153232-4b46b3dc2949 h1:usHauaRQBwCF4
 github.com/fil-forge/swarf v0.0.1-0.20261201153232-4b46b3dc2949/go.mod h1:5/FeVvPye1lfmsMVv5OdHt31rjiy9Jm5vuAmi1lmhtw=
 github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66 h1:bjARwsoQ+D3xANVSIbCSQSUvb5ZR4GdGV8dRXnoD/cs=
 github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66/go.mod h1:PJe9Lcv+QWawlM29ItA9y5JzFIs37gZ3jODxYKXbQkM=
-github.com/fil-forge/versitygw v0.0.0-20261130160019-5dde923edf44 h1:v9CNJRR7RBkkirl04wiJyB0HRoFw0uimGe+IzXSxq/M=
-github.com/fil-forge/versitygw v0.0.0-20261130160019-5dde923edf44/go.mod h1:oFvGsKIJzgO4HCzJh77HY7nAdfySlFfM3qK32GYcVXc=
+github.com/fil-forge/versitygw v0.0.0-20261203095623-df122914f86c h1:6bD0cqDUS8oCDHd6i1MxXJrcGNwCPihcAp9sIYHZPqc=
+github.com/fil-forge/versitygw v0.0.0-20261203095623-df122914f86c/go.mod h1:oFvGsKIJzgO4HCzJh77HY7nAdfySlFfM3qK32GYcVXc=
 github.com/filecoin-project/go-data-segment v0.0.1 h1:1wmDxOG4ubWQm3ZC1XI5nCon5qgSq7Ra3Rb6Dbu10Gs=
 github.com/filecoin-project/go-data-segment v0.0.1/go.mod h1:H0/NKbsRxmRFBcLibmABv+yFNHdmtl5AyplYLnb0Zv4=
 github.com/filecoin-project/go-fee v0.3.0 h1:BzfXcD6qU1OjpG5z+uYxndAVPPZQ10bCaR4/XP0Cuog=
