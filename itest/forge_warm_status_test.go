@@ -79,7 +79,7 @@ func pauseService(t *testing.T, ctx context.Context, s *stack.Stack, service str
 //	go test -tags itest ./itest -run TestForgeTenantStatusReachesCachedKeys -v -timeout 900s
 func TestForgeTenantStatusReachesCachedKeys(t *testing.T) {
 	ctx := t.Context()
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 
 	const tenant, bucket = "warmstatus", "warmstatus-bkt"
 	ak, sk := hiltProvisionTenant(t, ctx, s, tenant)

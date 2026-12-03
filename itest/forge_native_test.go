@@ -19,8 +19,7 @@ import (
 	ingottest "github.com/fil-forge/ingot/testing"
 )
 
-// TestForgeNativeProvision proves the hilt onboarding path end-to-end on a
-// fresh stack: a tenant provisioned through hilt's Tenant API (which mints
+// TestForgeNativeProvision proves the hilt onboarding path end-to-end: a tenant provisioned through hilt's Tenant API (which mints
 // the tenant's did:plc space, registers it as an upload-service customer,
 // and issues SigV4 credentials) can immediately create a bucket and
 // round-trip a PUT/GET through the forge-mode listener — exercising the
@@ -32,7 +31,7 @@ import (
 func TestForgeNativeProvision(t *testing.T) {
 	ctx := t.Context()
 
-	s, ingotEndpoint := forgeStack(t)
+	s, ingotEndpoint := sharedForgeStack(t)
 
 	// 1. Provision a tenant + access key through hilt (the sole onboarding
 	// path — ingot itself no longer logs in or generates spaces).
@@ -56,7 +55,9 @@ func TestForgeNativeProvision(t *testing.T) {
 	// registered for this tenant's active wrap key (its wrap_key row), so the
 	// envelope is recoverable from hilt's custody alone.
 	wantKID := hiltActiveWrapKID(t, ctx, s, "native")
-	env := localEnvelope(t, ctx, s)
+	digests := objectBlobDigestsHex(t, ctx, s, bucket, key)
+	require.NotEmpty(t, digests, "the object references no blobs")
+	env := localEnvelope(t, ctx, s, digests[0])
 	require.Len(t, env.Recipients, 1, "stored envelope has %d recipients", len(env.Recipients))
 	kid, ok := env.Recipients[0].Headers.Unprotected.Bytes(cose.HeaderLabelKID)
 	require.True(t, ok, "envelope recipient kid = %q, want the tenant's active wrap key %q", kid, wantKID)
@@ -108,13 +109,12 @@ func hiltActiveWrapKID(t *testing.T, ctx context.Context, s *stack.Stack, extern
 	return kid
 }
 
-// localEnvelope pulls one body blob out of the ingot container's
-// decodes its COSE envelope header.
-func localEnvelope(t *testing.T, ctx context.Context, s *stack.Stack) *cose.Envelope {
+// localEnvelope reads the body blob with the given hex digest from the ingot
+// container's local cache and decodes its COSE envelope header.
+func localEnvelope(t *testing.T, ctx context.Context, s *stack.Stack, digest string) *cose.Envelope {
 	t.Helper()
-	out, errOut, err := s.Exec(ctx, "ingot", "sh", "-c",
-		`f=$(find /data/cache -maxdepth 1 -type f ! -name '.tmp*' | head -1); [ -n "$f" ] && base64 < "$f"`)
-	require.NoError(t, err, "read a cached blob: %v (stderr=%s)", err, errOut)
+	out, errOut, err := s.Exec(ctx, "ingot", "base64", "/data/cache/"+digest)
+	require.NoError(t, err, "read cached blob %s: %v (stderr=%s)", digest, err, errOut)
 	raw, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(out), ""))
 	require.NoError(t, err, "decode cached blob")
 	env, _, err := cose.Decode(raw)
