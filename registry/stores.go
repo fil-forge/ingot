@@ -337,6 +337,11 @@ type IntentStore interface {
 	// changed before before: bodies whose upload has outlasted any live
 	// request, which nothing reclaims.
 	StalledBytes(ctx context.Context, before time.Time) (int64, error)
+	// StalledIntents lists up to limit of the 'uploading' intents whose state
+	// last changed before before, oldest first and then by space and digest:
+	// the uploads StalledBytes sums. after is the last intent of the previous
+	// page, nil for the first; the page starts past it.
+	StalledIntents(ctx context.Context, before time.Time, after *UploadIntent, limit int) ([]UploadIntent, error)
 }
 
 // LocationStore is the local blob-location table (§8, appliance topology):
