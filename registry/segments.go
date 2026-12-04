@@ -96,9 +96,13 @@ func (r *Postgres) MarkSegmentShipped(ctx context.Context, w blockstore.Writes, 
 	// the orphan-root hole — a writer whose log append landed an op-root but
 	// whose commit then failed leaves a durable op-root the bucket never
 	// adopted; without the guard, shipping that segment would advance
-	// forge_root past the bucket's real root. A stamp that already landed
-	// advances nothing new: the guard matches only a root the bucket holds,
-	// and its forge root is that root already.
+	// forge_root past the bucket's real root. The guard is what makes an
+	// advance right, on the first stamp and on one landed before: it
+	// matches only a root the bucket holds, and a root a shipped segment
+	// carried stays on Forge for the bucket's life, since the segment's
+	// blobs are released only with the bucket. A bucket whose root has come
+	// back to an op-root of a segment stamped before gets its forge root
+	// moved to it, the root it holds.
 	for _, opr := range opRoots {
 		if !opr.Root.Defined() {
 			continue

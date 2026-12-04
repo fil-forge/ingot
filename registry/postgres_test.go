@@ -608,6 +608,34 @@ func TestPostgresStores(t *testing.T) {
 		require.True(t, st.ForgeRoot.Equals(committed), "forge_root = %v, want committed root (stale op-root must be skipped)", st.ForgeRoot)
 	})
 
+	t.Run("forge_root follows the live root on a stamp landed before", func(t *testing.T) {
+		first := liveCid(t, "fr-first")
+		second := liveCid(t, "fr-second")
+		seedBucket(t, "fr")
+		require.NoError(t, r.CASRoot(ctx, "fr", cid.Undef, first), "CASRoot first")
+		seq, err := r.NextSegmentSeq(ctx)
+		require.NoError(t, err, "NextSegmentSeq")
+		require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, "fr"), "InsertSegmentOpen")
+		roots := []blockstore.OpRoot{{Bucket: "fr", Root: first}}
+		stampedAt := time.Now().Unix()
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, stampedAt, nil, -1, roots), "MarkSegmentShipped")
+
+		// The root moves on and comes back, as a PUT and its DELETE leave
+		// it; a ship whose stamp landed but whose commit was reported
+		// failed stamps the segment again.
+		require.NoError(t, r.CASRoot(ctx, "fr", first, second), "CASRoot second")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, stampedAt, nil, -1, roots), "MarkSegmentShipped again, root moved on")
+		st, err := r.Get(ctx, "fr")
+		require.NoError(t, err, "Get")
+		require.True(t, st.ForgeRoot.Equals(first), "forge_root = %v after a stamp again under another root, want %v", st.ForgeRoot, first)
+
+		require.NoError(t, r.CASRoot(ctx, "fr", second, first), "CASRoot back to first")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, stampedAt, nil, -1, roots), "MarkSegmentShipped again, root back")
+		st, err = r.Get(ctx, "fr")
+		require.NoError(t, err, "Get")
+		require.True(t, st.ForgeRoot.Equals(first), "forge_root = %v after a stamp again under the root it carried, want %v", st.ForgeRoot, first)
+	})
+
 	t.Run("retired segment keeps its row", func(t *testing.T) {
 		seq, err := r.NextSegmentSeq(ctx)
 		require.NoError(t, err, "NextSegmentSeq")
