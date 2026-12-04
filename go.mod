@@ -13,7 +13,7 @@ require (
 	github.com/exaring/otelpgx v0.13.0
 	github.com/fil-forge/hilt v0.0.1-0.20261202181717-c63aff193537
 	github.com/fil-forge/indexing-service v1.13.5-0.20260820151722-9eb620409a4e
-	github.com/fil-forge/libforge v0.0.0-20261204092642-f93f2c8f8c73
+	github.com/fil-forge/libforge v0.0.0-20261204102704-df81ae1fb99f
 	github.com/fil-forge/smelt v0.0.0-20261202143709-25d554cba104
 	github.com/fil-forge/swarf v0.0.1-0.20261201153232-4b46b3dc2949
 	github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66
