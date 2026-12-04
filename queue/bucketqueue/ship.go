@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/uploader"
 	"github.com/fil-forge/libforge/taskrunner"
@@ -21,7 +22,8 @@ import (
 // drops them, without a lock between the two. The log seals on its own
 // trigger and reports each seal (QueueShip, which New hands the log as its
 // SealReporter callback), and a ship ships every sealed
-// segment still unshipped, oldest first. The ship's authority is the one the
+// segment still unshipped, oldest first, checkpointing each segment's stamp
+// on the task before it ships the next. The ship's authority is the one the
 // bucket's latest write captured (bucketop.ShipAuthority): a seal from the
 // log's age trigger has no request of its own.
 
@@ -30,9 +32,10 @@ import (
 // on local disk.
 var shipRetry = taskrunner.RetryPolicy{First: time.Second, Max: 5 * time.Minute, Multiplier: 2}
 
-// BucketShipper is the slice of the catalog log a ship needs.
+// BucketShipper is the slice of the catalog log a ship needs: it ships the
+// bucket's sealed segments, recording each on w with a checkpoint.
 type BucketShipper interface {
-	ShipBucket(ctx context.Context, bucket string) error
+	ShipBucket(ctx context.Context, bucket string, w blockstore.Writes) error
 }
 
 // SealReporter is the slice of the catalog log that reports its seals: the
@@ -229,7 +232,7 @@ func (q *Queue) queueShip(ctx context.Context, bucket string) error {
 // until the bucket's next write captures fresh authority, and that write's
 // commit queues the ship again (awaitShipAuthority). Any other failure is
 // retried.
-func (q *Queue) runShip(ctx context.Context, _ *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
+func (q *Queue) runShip(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
 	var args BucketTask
 	if err := args.UnmarshalCBOR(bytes.NewReader(t.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decode ship: %w", err))
@@ -254,7 +257,7 @@ func (q *Queue) runShip(ctx context.Context, _ *taskrunner.Exec, t taskrunner.Ta
 	if st.Space.String() != t.Subject {
 		return nil, nil
 	}
-	if err := shipper.ShipBucket(ctx, args.Name); err != nil {
+	if err := shipper.ShipBucket(ctx, args.Name, ex); err != nil {
 		err = fmt.Errorf("ship catalog of %q: %w", args.Name, err)
 		if errors.Is(err, uploader.ErrNoShipAuthority) {
 			q.awaitShipAuthority(args.Name)

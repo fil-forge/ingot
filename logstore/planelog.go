@@ -295,8 +295,9 @@ func (pl *PlaneLog) sealOpenIfDue(ctx context.Context, force bool) error {
 // first, and stops at the first that fails, returning its error: whatever
 // failed it (the upload service, the space's ship authority, the stamp in
 // Meta) most likely fails the rest, and the caller's retry starts again from
-// it. Segments sealed while it runs are shipped by the next call.
-func (pl *PlaneLog) Ship(ctx context.Context) error {
+// it. Segments sealed while it runs are shipped by the next call. Each
+// segment's stamp is listed on w and checkpointed before the next ships.
+func (pl *PlaneLog) Ship(ctx context.Context, w blockstore.Writes) error {
 	if !pl.pc.Ship {
 		return nil
 	}
@@ -311,23 +312,24 @@ func (pl *PlaneLog) Ship(ctx context.Context) error {
 	}
 	pl.catMu.RUnlock()
 	for _, seg := range pending {
-		if err := pl.shipOne(ctx, seg); err != nil {
+		if err := pl.shipOne(ctx, w, seg); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// shipOne ships one sealed segment. On success it stamps the ship state in
-// Meta, with the segment's dead-on-arrival bytes (the stamp also advances
+// shipOne ships one sealed segment. On success it lists the ship's stamp
+// on w, with the segment's dead-on-arrival bytes (the stamp also advances
 // forge_root_cid for the catalog plane and drops the segment's journaled
-// blocks), then in memory, and runs the retention sweep. The segment counts
-// as shipped only once its stamp lands: retention retires shipped segments,
-// and a retired segment whose stamp never landed would leave its journal
-// rows behind for good. A failed stamp leaves the segment for the next Ship,
-// which stamps it again without shipping it again; a failed Flush leaves it
-// to be shipped again, whose blob/add dedups on the provider.
-func (pl *PlaneLog) shipOne(ctx context.Context, seg *Segment) (err error) {
+// blocks), checkpoints it, then stamps the segment in memory and runs the
+// retention sweep. The segment counts as shipped only once its stamp lands:
+// retention retires shipped segments, and a retired segment whose stamp
+// never landed would leave its journal rows behind for good. A failed stamp
+// leaves the segment for the next Ship, which stamps it again without
+// shipping it again; a failed Flush leaves it to be shipped again, whose
+// blob/add dedups on the provider.
+func (pl *PlaneLog) shipOne(ctx context.Context, w blockstore.Writes, seg *Segment) (err error) {
 	if seg.IsShipped() || seg.IsRetired() {
 		return nil
 	}
@@ -357,9 +359,12 @@ func (pl *PlaneLog) shipOne(ctx context.Context, seg *Segment) (err error) {
 		seg.flushed, seg.flushedIndex, seg.flushedAt = true, indexDigest, time.Now().Unix()
 	}
 	shippedAt := seg.flushedAt
-	if err := pl.meta.MarkSegmentShipped(ctx, pl.plane, seg.Seq(), shippedAt, seg.flushedIndex, deadBytes, seg.OpRoots()); err != nil {
-		// The segment is on Forge; only its stamp in Meta failed.
+	if err := pl.meta.MarkSegmentShipped(ctx, w, pl.plane, seg.Seq(), shippedAt, seg.flushedIndex, deadBytes, seg.OpRoots()); err != nil {
 		return fmt.Errorf("logstore: mark %s segment %d shipped: %w", pl.plane, seg.Seq(), err)
+	}
+	if err := w.Checkpoint(ctx); err != nil {
+		// The segment is on Forge; only its stamp failed to commit.
+		return fmt.Errorf("logstore: commit %s segment %d shipped: %w", pl.plane, seg.Seq(), err)
 	}
 	seg.markShipped(shippedAt)
 	pl.runRetention(ctx)

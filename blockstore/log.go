@@ -60,6 +60,17 @@ func (p Plane) String() string {
 	}
 }
 
+// Writes lists statements for the commit of the task a log operation runs
+// in, as a taskrunner.Exec does. A ship records each segment on it once the
+// segment is on Forge, and checkpoints before it ships the next, so a
+// shipped segment is never left unrecorded.
+type Writes interface {
+	// Write adds a statement to the task's write list.
+	Write(ctx context.Context, sql string, args ...any) error
+	// Checkpoint commits the writes listed so far.
+	Checkpoint(ctx context.Context) error
+}
+
 // Log is the journaling tier — an append-only block store with
 // three levels of durability:
 //

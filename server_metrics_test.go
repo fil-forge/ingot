@@ -75,7 +75,7 @@ func TestServerReportsCatalogUsageGauges(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, mem.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, "bk"))
 		require.NoError(t, mem.MarkSegmentSealed(ctx, blockstore.PlaneCatalog, seq, 1, size, nil, nil))
-		require.NoError(t, mem.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, 2, index, dead, nil))
+		require.NoError(t, mem.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, 2, index, dead, nil))
 		if retire {
 			require.NoError(t, mem.RetireSegment(ctx, blockstore.PlaneCatalog, seq, 3))
 		}

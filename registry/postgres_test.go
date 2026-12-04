@@ -601,7 +601,7 @@ func TestPostgresStores(t *testing.T) {
 		require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, "fg"), "InsertSegmentOpen")
 		// Ship a segment whose op-roots include a stale root the bucket never
 		// adopted; only the committed root may advance forge_root.
-		require.NoError(t, r.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix(), nil, -1,
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix(), nil, -1,
 			[]blockstore.OpRoot{{Bucket: "fg", Root: stale}, {Bucket: "fg", Root: committed}}), "MarkSegmentShipped")
 		st, err := r.Get(ctx, "fg")
 		require.NoError(t, err, "Get")
@@ -619,7 +619,7 @@ func TestPostgresStores(t *testing.T) {
 		require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, bucket), "InsertSegmentOpen")
 		require.NoError(t, r.MarkSegmentSealed(ctx, blockstore.PlaneCatalog, seq, now, 10, sha,
 			[]blockstore.OpRoot{{Bucket: bucket, Root: liveCid(t, "rt-root")}}), "MarkSegmentSealed")
-		require.NoError(t, r.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, now, indexDigest, 7, nil), "MarkSegmentShipped")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, now, indexDigest, 7, nil), "MarkSegmentShipped")
 		for range 2 { // idempotent
 			require.NoError(t, r.RetireSegment(ctx, blockstore.PlaneCatalog, seq, now), "RetireSegment")
 		}
@@ -663,7 +663,7 @@ func TestPostgresStores(t *testing.T) {
 			require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, b), "InsertSegmentOpen")
 			require.NoError(t, r.MarkSegmentSealed(ctx, blockstore.PlaneCatalog, seq, 1, size, nil, nil), "MarkSegmentSealed")
 			if dead != nil {
-				require.NoError(t, r.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, 2, indexDigest, *dead, nil), "MarkSegmentShipped")
+				require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, 2, indexDigest, *dead, nil), "MarkSegmentShipped")
 			}
 			if retire {
 				require.NoError(t, r.RetireSegment(ctx, blockstore.PlaneCatalog, seq, 3), "RetireSegment")

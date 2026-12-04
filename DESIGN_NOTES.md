@@ -147,8 +147,11 @@ full lifecycle):
   queues a `queue-bucket.ship` on the bucket's subject. The ship sends the
   bucket's unshipped sealed segments oldest first, stops at the first
   failure and fails the task, which retries with no attempt limit (1 s
-  doubling to 5 minutes). A ship and the bucket's commits share the subject,
-  so no commit journals blocks under a segment while that segment ships.
+  doubling to 5 minutes). Each segment's shipped stamp commits at a
+  checkpoint of the task before the next segment ships, so a ship that
+  stops part way leaves every segment it sent recorded. A ship and the
+  bucket's commits share the subject, so no commit journals blocks under a
+  segment while that segment ships.
 - **The catalog is location-free**: manifests and MST nodes reference
   content by CID only; byte location resolves at read time through the
   locator, never embedded in the DAG.

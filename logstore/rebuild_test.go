@@ -71,7 +71,7 @@ func openRebuildManager(t *testing.T, dir string, meta logstore.Meta, ship *ship
 // ship only when shipping is set.
 func openManagerShipping(t *testing.T, dir string, meta logstore.Meta, ship *shipRecorder, shipping bool) (*logstore.Manager, error) {
 	t.Helper()
-	ships := &queueShips{}
+	ships := &queueShips{writes: writesFor(meta)}
 	m, err := logstore.OpenManager(context.Background(), logstore.ManagerConfig{
 		Dir:  dir,
 		Meta: meta,
@@ -95,6 +95,23 @@ type queueShips struct {
 	m   *logstore.Manager
 	ctx context.Context
 	wg  sync.WaitGroup
+	// writes gives each ship its write list: one that runs the meta's SQL
+	// when the meta is Postgres-backed, otherwise one that records nothing.
+	writes func() blockstore.Writes
+}
+
+// nopWrites is the write list of a ship whose meta records nothing in SQL.
+type nopWrites struct{}
+
+func (nopWrites) Write(context.Context, string, ...any) error { return nil }
+func (nopWrites) Checkpoint(context.Context) error            { return nil }
+
+// writesFor returns the write lists ships on meta need.
+func writesFor(meta logstore.Meta) func() blockstore.Writes {
+	if pg, ok := meta.(*pgMeta); ok {
+		return func() blockstore.Writes { return registry.NewDirectWrites(pg.pool) }
+	}
+	return func() blockstore.Writes { return nopWrites{} }
 }
 
 // start ships the buckets reported while the manager opened, and every one
@@ -114,7 +131,7 @@ func (q *queueShips) ship(bucket string) {
 	q.wg.Add(1)
 	go func() {
 		defer q.wg.Done()
-		for q.m.ShipBucket(q.ctx, bucket) != nil && q.ctx.Err() == nil {
+		for q.m.ShipBucket(q.ctx, bucket, q.writes()) != nil && q.ctx.Err() == nil {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}()
@@ -496,7 +513,7 @@ func TestRecover_RetiredFilesReappear(t *testing.T) {
 	sealedSegments(t, dir, mem, 1)
 	seq := sortedSeqs(onDiskSeqs(t, dir, "bk"))[0]
 	index := multihash.Multihash("retired-index")
-	require.NoError(t, mem.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix(), index, -1, nil), "MarkSegmentShipped")
+	require.NoError(t, mem.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix(), index, -1, nil), "MarkSegmentShipped")
 	require.NoError(t, mem.RetireSegment(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix()), "RetireSegment")
 
 	_, err := openRebuildManager(t, dir, mem, &shipRecorder{})

@@ -52,6 +52,12 @@ type shipEvent struct {
 	rowSealed bool
 }
 
+// nopWrites is the write list of a ship whose meta records nothing in SQL.
+type nopWrites struct{}
+
+func (nopWrites) Write(context.Context, string, ...any) error { return nil }
+func (nopWrites) Checkpoint(context.Context) error            { return nil }
+
 func newFakeMeta() *fakeMeta {
 	return &fakeMeta{segments: map[uint64]*SegmentMeta{}}
 }
@@ -127,7 +133,7 @@ func (f *fakeMeta) MarkSegmentSealed(_ context.Context, plane blockstore.Plane, 
 	return nil
 }
 
-func (f *fakeMeta) MarkSegmentShipped(_ context.Context, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
+func (f *fakeMeta) MarkSegmentShipped(_ context.Context, _ blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failShips > 0 {
@@ -288,7 +294,7 @@ func (sh *shipper) sealed() {
 	sh.wg.Add(1)
 	go func() {
 		defer sh.wg.Done()
-		for sh.s.Ship(sh.ctx) != nil && sh.ctx.Err() == nil {
+		for sh.s.Ship(sh.ctx, nopWrites{}) != nil && sh.ctx.Err() == nil {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}()
@@ -938,7 +944,7 @@ func TestShipStopsAtTheFirstFailure(t *testing.T) {
 	s.catalog.catMu.RUnlock()
 	slices.Sort(seqs)
 
-	require.Error(t, s.Ship(context.Background()), "Ship succeeded with the upload service down")
+	require.Error(t, s.Ship(context.Background(), nopWrites{}), "Ship succeeded with the upload service down")
 	mu.Lock()
 	if !slices.Equal(tried, seqs[:1]) {
 		mu.Unlock()
@@ -947,7 +953,7 @@ func TestShipStopsAtTheFirstFailure(t *testing.T) {
 	mu.Unlock()
 
 	down.Store(false)
-	require.NoError(t, s.Ship(context.Background()), "Ship")
+	require.NoError(t, s.Ship(context.Background(), nopWrites{}), "Ship")
 	meta.mu.Lock()
 	shippedSeqs := make([]uint64, len(meta.shipped))
 	for i, ev := range meta.shipped {
@@ -959,7 +965,7 @@ func TestShipStopsAtTheFirstFailure(t *testing.T) {
 	mu.Lock()
 	before := len(tried)
 	mu.Unlock()
-	require.NoError(t, s.Ship(context.Background()), "Ship of nothing")
+	require.NoError(t, s.Ship(context.Background(), nopWrites{}), "Ship of nothing")
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, tried, before, "shipped segments went to Flush again")
