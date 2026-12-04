@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	cmds3 "github.com/fil-forge/libforge/commands/s3"
@@ -239,6 +240,89 @@ func TestDeleteBucket_OnlyARefusalReopens(t *testing.T) {
 			require.Equal(t, tc.closing, st.Closing, "closing")
 		})
 	}
+}
+
+// takingSessions is a multipart store whose session listing, the last read a
+// delete makes before it empties the root, hands the delete's lease to another
+// consumer.
+type takingSessions struct {
+	registry.MultipartStore
+	once sync.Once
+	take func()
+}
+
+func (s *takingSessions) ListSessions(ctx context.Context, bucket string, space did.DID) ([]registry.MultipartSession, error) {
+	s.once.Do(s.take)
+	return s.MultipartStore.ListSessions(ctx, bucket, space)
+}
+
+// TestADeleteWhoseLeaseGoesBeforeTheRootCheckpointChangesNothing: a delete
+// that loses its lease before the checkpoint that empties the root lands
+// nothing: the root and the bucket's journaled blocks stay, and no segment is
+// released, since the release waits on that checkpoint.
+func TestADeleteWhoseLeaseGoesBeforeTheRootCheckpointChangesNothing(t *testing.T) {
+	var (
+		b   *Backend
+		mem *testStore
+		log *releasableLog
+	)
+	b, mem, _, _ = newJournalingBackend(t, func(d *Deps) {
+		log = &releasableLog{Log: d.Log, segment: digestOf(t, []byte("catalog segment"))}
+		d.Log = log
+		d.Remover = &catalogRemover{log: log, reg: d.Registry}
+		d.Multipart = &takingSessions{MultipartStore: d.Multipart, take: func() { takeBucketLease(t, mem, mem.bk()) }}
+	})
+	ctx := context.WithValue(context.Background(), reqscope.RequestKey(), cmds3.Request{})
+
+	// The bucket held an object and is empty again: its root names an empty
+	// tree, and the ship waits on the test, so the PUT's and DELETE's
+	// blocks stay journaled.
+	putObj(t, b, "obj", []byte("written then deleted"))
+	deleteObj(t, b, "obj")
+	before, err := mem.Get(ctx, "bk")
+	require.NoError(t, err, "bucket before the delete")
+	require.True(t, before.Root.Defined(), "bucket root before the delete = %v, want a defined root", before)
+	js, err := mem.CatalogJournalStats(ctx)
+	require.NoError(t, err, "journal before the delete")
+	require.NotZero(t, js.Blocks, "journal before the delete holds no rows; the test proves nothing")
+
+	// The caller keeps waiting for the lease to run the task again; the
+	// deadline ends that.
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err = b.buckets.Delete(wait, before.Space, "bk")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a delete whose lease was taken over")
+
+	after, err := mem.Get(ctx, "bk")
+	require.NoError(t, err, "the bucket after a delete whose checkpoint never landed")
+	require.Equal(t, before.Root, after.Root, "root after a delete whose checkpoint never landed")
+	js, err = mem.CatalogJournalStats(ctx)
+	require.NoError(t, err, "journal after the delete")
+	require.NotZero(t, js.Blocks, "journal after a delete whose checkpoint never landed")
+	require.False(t, log.released.Load(), "a catalog segment was released by a delete whose root checkpoint never landed")
+}
+
+// TestADeleteWhoseLeaseGoesDuringTheLogRemovalKeepsTheRow: a delete that
+// loses its lease while it removes the bucket's log, with the space gone from
+// Hilt, never commits the write that drops the row. The row stays for the run
+// again to finish.
+func TestADeleteWhoseLeaseGoesDuringTheLogRemovalKeepsTheRow(t *testing.T) {
+	var (
+		b   *Backend
+		mem *testStore
+	)
+	log := &takingLog{take: func() { takeBucketLease(t, mem, mem.bk()) }}
+	b, mem = newDeferredBackend(t, testfakes.NopUploader{}, func(d *Deps) {
+		log.Log = d.Log
+		d.Log = log
+	})
+	ctx := context.WithValue(context.Background(), reqscope.RequestKey(), cmds3.Request{})
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err := b.buckets.Delete(wait, mem.bk(), "bk")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a delete whose lease was taken over")
+	_, err = mem.Get(ctx, "bk")
+	require.NoError(t, err, "the bucket row after a delete whose commit never landed")
 }
 
 // nameHeldLog is a catalog log that records, for each bucket log it removes,
