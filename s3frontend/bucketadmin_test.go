@@ -5,12 +5,17 @@ import (
 	"context"
 	"io"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	cmds3 "github.com/fil-forge/libforge/commands/s3"
 	"github.com/fil-forge/libforge/testutil"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/versitygw/s3err"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fil-forge/ingot/blockstore"
@@ -123,6 +128,52 @@ func TestACreateRemovesALeftoverLogOnce(t *testing.T) {
 		require.NoError(t, runBucketTask(ctx, mem, space, bucketqueue.CreateAction, create), "create")
 	}
 	require.True(t, slices.Equal(log.removed, []string{"again"}), "removed logs = %v, want the name's once", log.removed)
+}
+
+// takingLog is a catalog log whose bucket-log removal, which a create runs
+// after its read and before its write, hands the create's lease to another
+// consumer.
+type takingLog struct {
+	blockstore.Log
+	once sync.Once
+	take func()
+}
+
+func (l *takingLog) RemoveBucketLog(context.Context, string) error {
+	l.once.Do(l.take)
+	return nil
+}
+
+// A create whose task loses its lease before the commit records no bucket:
+// the row goes with the task's commit, which never lands.
+func TestACreateWhoseCommitFailsRecordsNoBucket(t *testing.T) {
+	var mem *testStore
+	space := testutil.RandomDID(t)
+	leases := "ingot." + strings.ReplaceAll(bucketqueue.Name, "-", "_") + "_leases"
+	log := &takingLog{take: func() {
+		tag, err := mem.pool.Exec(context.Background(), `UPDATE `+leases+`
+			SET owner = $2, expires = now() + interval '1 minute' WHERE subject = $1`,
+			bucketqueue.Subject(space), uuid.New())
+		assert.NoError(t, err, "take the create's lease")
+		assert.Equal(t, int64(1), tag.RowsAffected(), "take the create's lease: rows")
+	}}
+	_, mem = newDeferredBackend(t, &parkingUploader{}, func(d *Deps) {
+		log.Log = d.Log
+		d.Log = log
+	})
+	ctx := context.Background()
+	st, err := mem.Get(ctx, "bk")
+	require.NoError(t, err)
+
+	// The caller keeps waiting for the lease to run the task again; the
+	// deadline ends that.
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	create := &bucketqueue.BucketCreateTask{Name: "orphan", Tenant: st.Tenant.String()}
+	err = runBucketTaskRaw(wait, mem, space, bucketqueue.CreateAction, create)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a create whose lease was taken over")
+	_, err = mem.Get(ctx, "orphan")
+	require.ErrorIs(t, err, registry.ErrNotFound, "the bucket after a create whose commit never landed")
 }
 
 // TestBucketSettingsChangeOnlyTheirOwnBucket: a tagging, CORS or encryption

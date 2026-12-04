@@ -9,7 +9,6 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/ipfs/go-cid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -43,28 +42,18 @@ func NewPostgres(pool *pgxpool.Pool) *Postgres {
 var _ Registry = (*Postgres)(nil)
 
 func (r *Postgres) Create(ctx context.Context, name string, space did.DID, init CreateState) error {
-	// An undefined tenant would store "" — accepted by NOT NULL, rejected by
-	// did.Parse on every later Get — so refuse it here rather than write an
-	// unreadable row.
-	if !init.Tenant.Defined() {
-		return fmt.Errorf("registry: create %q: tenant required", name)
-	}
-	// root_cid stays NULL (empty bucket); created_at from the column default.
-	v := init.Versioning
-	if v == "" {
-		v = VersioningUnversioned
-	}
-	_, err := r.pool.Exec(ctx,
-		`INSERT INTO ingot.buckets (name, space, tenant, versioning, object_lock_config) VALUES ($1, $2, $3, $4, $5)`,
-		name, space.String(), init.Tenant.String(), string(v), init.ObjectLockConfig)
+	st, err := Created(name, space, init)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation && pgErr.ConstraintName == "buckets_pkey" {
-			return ErrExists
-		}
+		return err
+	}
+	tag, err := r.pool.Exec(ctx, st.SQL, st.Args...)
+	if err != nil {
 		// Another bucket holding the space breaks the rule that a bucket is
 		// its own space (buckets_space_key), which no client can cause.
 		return fmt.Errorf("registry: create %q: %w", name, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrExists
 	}
 	return nil
 }

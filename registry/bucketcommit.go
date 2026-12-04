@@ -270,6 +270,28 @@ func takeoverGuard(refs []taskrunner.TaskID) Statement {
 	}
 }
 
+// Created is the write that records bucket name in space with its initial
+// state, which queue-bucket.create commits. A name another bucket holds
+// leaves it unwritten, so as a conditional write it fails the task's commit.
+func Created(name string, space did.DID, init CreateState) (Statement, error) {
+	// An undefined tenant would store "" — accepted by NOT NULL, rejected by
+	// did.Parse on every later Get — so refuse it here rather than write an
+	// unreadable row.
+	if !init.Tenant.Defined() {
+		return Statement{}, fmt.Errorf("registry: create %q: tenant required", name)
+	}
+	// root_cid stays NULL (empty bucket); created_at from the column default.
+	v := init.Versioning
+	if v == "" {
+		v = VersioningUnversioned
+	}
+	return Statement{
+		`INSERT INTO ingot.buckets (name, space, tenant, versioning, object_lock_config) VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (name) DO NOTHING`,
+		[]any{name, space.String(), init.Tenant.String(), string(v), init.ObjectLockConfig},
+	}, nil
+}
+
 // VersioningSet is the write that sets bucket name's versioning state, which
 // must be enabled or suspended. It is a guard: a bucket gone fails the task's
 // commit.
