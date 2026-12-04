@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,8 +62,18 @@ func TestReleaseStalled(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, worker.Migrate(ctx))
+	// The releases record the authority they were queued with.
+	var mu sync.Mutex
+	proofs := map[string]string{}
 	err = worker.Handle(spaceshardqueue.Name, spaceshardqueue.ReleaseAction,
 		func(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
+			var args spaceshardqueue.ReleaseTask
+			if len(task.Args) > 0 {
+				require.NoError(t, args.UnmarshalCBOR(bytes.NewReader(task.Args)))
+			}
+			mu.Lock()
+			proofs[kinds[task.Subject]] = string(args.RemoveProofs)
+			mu.Unlock()
 			switch kinds[task.Subject] {
 			case "broken":
 				return nil, taskrunner.Permanent(errors.New("no authority"))
@@ -73,20 +84,39 @@ func TestReleaseStalled(t *testing.T) {
 			return []byte(spaceshardqueue.ReleasedResult), nil
 		})
 	require.NoError(t, err)
+	// The add that stranded one upload failed with the write's authority in
+	// its arguments, as a failed add keeps.
+	err = worker.Handle(spaceshardqueue.Name, spaceshardqueue.AddAction,
+		func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) {
+			return nil, taskrunner.Permanent(errors.New("no stream"))
+		})
+	require.NoError(t, err)
+	var addArgs bytes.Buffer
+	add := spaceshardqueue.AddTask{Mode: spaceshardqueue.Streamed, Size: 7, Release: spaceshardqueue.ReleaseTask{RemoveProofs: []byte("the write's proofs")}}
+	require.NoError(t, add.MarshalCBOR(&addArgs))
+	require.NoError(t, worker.Start(ctx))
+	t.Cleanup(func() { _ = worker.Stop(context.Background()) })
+	failedAdd, err := worker.Submit(ctx, taskrunner.Spec{Queue: spaceshardqueue.Name, Subject: spaceshardqueue.Subject(space, digests["released"]), Action: spaceshardqueue.AddAction, Args: addArgs.Bytes()})
+	require.NoError(t, err)
+	_, err = worker.Wait(ctx, spaceshardqueue.Name, failedAdd)
+	var failed *taskrunner.HandlerError
+	require.ErrorAs(t, err, &failed, "the add fails")
+
 	// One stalled upload has a release pending already, due in an hour.
 	later := time.Now().Add(time.Hour)
 	spec, err := spaceshardqueue.ReleaseTask{}.Spec(space, digests["pending"], later)
 	require.NoError(t, err)
 	_, err = worker.Submit(ctx, spec)
 	require.NoError(t, err)
-	require.NoError(t, worker.Start(ctx))
-	t.Cleanup(func() { _ = worker.Stop(context.Background()) })
 
 	out.Reset()
 	sum, err = releaseStalled(ctx, pool, time.Now().Add(-time.Hour), 100, 2*time.Second, &out)
 	require.NoError(t, err)
-	want := stalledSummary{Queued: 3, Pending: 1, Released: 1, Failed: 1, Unfinished: 2}
+	want := stalledSummary{Queued: 3, WithAuthority: 1, Pending: 1, Released: 1, Failed: 1, Unfinished: 2}
 	assert.Equal(t, want, sum, "summary")
+	mu.Lock()
+	assert.Equal(t, map[string]string{"released": "the write's proofs", "broken": "", "slow": ""}, proofs, "authority each release ran with")
+	mu.Unlock()
 	assert.Error(t, sum.err(), "a failed and a pending release exit non-zero")
 
 	report := out.String()

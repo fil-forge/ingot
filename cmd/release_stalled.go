@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -45,12 +46,14 @@ released, or failed with the reason, or still pending. The releases run in the
 serving daemon, which must be up; this command only queues them and watches.
 The intents are taken oldest first, up to --limit of them.
 
-A release carries no authority of its own and runs with the space's captured
-authority, from its latest write. A space whose last write is too old to
-provide any gets a release that keeps retrying until a write to the space
-brings one; it is reported as still pending. Run where the daemon runs, with
-its config. The command exits non-zero when a release failed or is still
-pending at the deadline.`,
+A release carries the authority the write captured for it, taken from the
+failed add that stranded the upload while that task is still in the queue:
+the cleanup delegations the auth service issues with each write, which last
+eight days. A release with none runs with the space's captured authority,
+from its latest write within the hour, and one that finds none either keeps
+retrying until a write to the space brings some; it is reported as still
+pending. Run where the daemon runs, with its config. The command exits
+non-zero when a release failed or is still pending at the deadline.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(cfgFile)
@@ -80,9 +83,10 @@ pending at the deadline.`,
 
 // stalledSummary counts what releaseStalled queued and how it ended.
 type stalledSummary struct {
-	// Queued is the releases this run queued; Pending those a stalled upload
-	// already had, which the run waited for too.
-	Queued, Pending int
+	// Queued is the releases this run queued, WithAuthority those of them
+	// carrying the authority their write captured, and Pending those a
+	// stalled upload already had, which the run waited for too.
+	Queued, WithAuthority, Pending int
 	// Released, Failed and Unfinished are how the releases ended by the
 	// deadline: a result recorded, a failure recorded, or neither yet.
 	Released, Failed, Unfinished int
@@ -154,7 +158,14 @@ func releaseStalled(ctx context.Context, pool *pgxpool.Pool, before time.Time, l
 			sum.Pending++
 			continue
 		}
-		spec, err := spaceshardqueue.ReleaseTask{}.Spec(in.Space, in.Digest, registry.DueNow())
+		release, own, err := writeAuthority(ctx, r, subjects[i])
+		if err != nil {
+			return sum, err
+		}
+		if own {
+			sum.WithAuthority++
+		}
+		spec, err := release.Spec(in.Space, in.Digest, registry.DueNow())
 		if err != nil {
 			return sum, err
 		}
@@ -172,7 +183,7 @@ func releaseStalled(ctx context.Context, pool *pgxpool.Pool, before time.Time, l
 		}
 		sum.Queued = len(ids)
 	}
-	fmt.Fprintf(out, "queued %d releases, %d pending already; waiting up to %s\n", sum.Queued, sum.Pending, wait)
+	fmt.Fprintf(out, "queued %d releases, %d with the write's own authority, %d pending already; waiting up to %s\n", sum.Queued, sum.WithAuthority, sum.Pending, wait)
 
 	ended, err := awaitReleases(ctx, pool, releases, wait)
 	if err != nil {
@@ -195,6 +206,38 @@ func releaseStalled(ctx context.Context, pool *pgxpool.Pool, before time.Time, l
 		fmt.Fprintln(out, "a release still pending keeps retrying; one with no authority waits for a write to its space")
 	}
 	return sum, nil
+}
+
+// writeAuthority returns the release authority the write of the upload on
+// subject captured, from the latest failed add there that carries any, and
+// whether one was found. A release with none runs with the space's captured
+// authority.
+func writeAuthority(ctx context.Context, r *taskrunner.Runner, subject string) (spaceshardqueue.ReleaseTask, bool, error) {
+	var found spaceshardqueue.ReleaseTask
+	var ok bool
+	var after taskrunner.TaskID
+	for {
+		failed, err := r.ListFailed(ctx, spaceshardqueue.Name, subject, after, stalledPage)
+		if err != nil {
+			return found, false, fmt.Errorf("failed adds of %s: %w", subject, err)
+		}
+		for _, f := range failed {
+			if f.Task.Action != spaceshardqueue.AddAction || len(f.Task.Args) == 0 {
+				continue
+			}
+			var add spaceshardqueue.AddTask
+			if err := add.UnmarshalCBOR(bytes.NewReader(f.Task.Args)); err != nil {
+				continue
+			}
+			if len(add.Release.RemoveProofs) > 0 || len(add.Release.AbortProofs) > 0 {
+				found, ok = add.Release, true // the latest wins
+			}
+		}
+		if len(failed) < stalledPage {
+			return found, ok, nil
+		}
+		after = failed[len(failed)-1].Task.ID
+	}
 }
 
 // listStalled lists the uploads stalled since before, oldest first, up to
