@@ -133,28 +133,18 @@ func (r *Postgres) BucketTotals(ctx context.Context) (BucketTotals, error) {
 	return t, nil
 }
 
-// EmptyRoot swaps the bucket root from expect to the empty tree, and in the
-// same transaction clears forge_root_cid and drops the bucket's journaled
-// catalog blocks, which nothing the empty tree reaches needs (Registry).
+// EmptyRoot runs RootEmptied's writes in one transaction (Registry).
 func (r *Postgres) EmptyRoot(ctx context.Context, name string, expect cid.Cid) error {
+	w := RootEmptied(name, expect)
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("registry: begin empty root %q: %w", name, err)
 	}
 	defer tx.Rollback(ctx)
-	// Lock the bucket row as a deletion does before deleting its journal
-	// rows: a ship of one of its segments takes KEY SHARE on the row before
-	// deleting the same rows (MarkSegmentShipped).
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM ingot.buckets WHERE name = $1 FOR UPDATE`, name); err != nil {
+	if _, err := tx.Exec(ctx, w.Lock.SQL, w.Lock.Args...); err != nil {
 		return fmt.Errorf("registry: empty root %q: lock bucket: %w", name, err)
 	}
-	var expectBytes []byte
-	if expect.Defined() {
-		expectBytes = expect.Bytes()
-	}
-	tag, err := tx.Exec(ctx,
-		`UPDATE ingot.buckets SET root_cid = NULL, forge_root_cid = NULL
-		  WHERE name = $1 AND root_cid IS NOT DISTINCT FROM $2`, name, expectBytes)
+	tag, err := tx.Exec(ctx, w.Swap.SQL, w.Swap.Args...)
 	if err != nil {
 		return fmt.Errorf("registry: empty root %q: %w", name, err)
 	}
@@ -169,8 +159,7 @@ func (r *Postgres) EmptyRoot(ctx context.Context, name string, expect cid.Cid) e
 		}
 		return ErrConflict
 	}
-	if _, err := tx.Exec(ctx,
-		`DELETE FROM ingot.catalog_journal WHERE bucket = $1`, name); err != nil {
+	if _, err := tx.Exec(ctx, w.Journal.SQL, w.Journal.Args...); err != nil {
 		return fmt.Errorf("registry: empty root %q: drop journal: %w", name, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -189,17 +178,6 @@ func (r *Postgres) SetForgeRoot(ctx context.Context, name string, root cid.Cid) 
 		rootBytes, name)
 	if err != nil {
 		return fmt.Errorf("registry: set forge root %q: %w", name, err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-func (r *Postgres) SetClosing(ctx context.Context, name string, closing bool) error {
-	tag, err := r.pool.Exec(ctx, `UPDATE ingot.buckets SET closing = $2 WHERE name = $1`, name, closing)
-	if err != nil {
-		return fmt.Errorf("registry: set closing %q: %w", name, err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound

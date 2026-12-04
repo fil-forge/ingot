@@ -147,12 +147,10 @@ type Registry interface {
 	// pending reference has gone fails it with ErrReferenceExpired.
 	RootCommitWrites(ctx context.Context, name string, expect, next cid.Cid, c RootCommit, gc []cid.Cid) (CommitWrites, error)
 
-	// EmptyRoot swaps the bucket root from expect to the empty tree, and in
-	// the same transaction clears forge_root_cid and drops the bucket's
-	// journaled catalog blocks: nothing the empty tree reaches needs them.
-	// A root other than expect is ErrConflict. DeleteBucket's first write,
-	// made before it releases anything, so a delete that fails after it
-	// leaves a bucket that lists empty.
+	// EmptyRoot runs RootEmptied's writes in one transaction: it swaps the
+	// bucket root from expect to the empty tree, clears forge_root_cid and
+	// drops the bucket's journaled catalog blocks. A root other than expect
+	// is ErrConflict.
 	EmptyRoot(ctx context.Context, name string, expect cid.Cid) error
 
 	// PendingRefsHeld reports whether every one of refs is still a pending
@@ -174,10 +172,6 @@ type Registry interface {
 	// ForgeRoot needs to be re-submitted on startup.
 	SetForgeRoot(ctx context.Context, name string, root cid.Cid) error
 
-	// SetClosing marks the bucket closing, or clears the mark
-	// (State.Closing). Returns ErrNotFound if absent.
-	SetClosing(ctx context.Context, name string, closing bool) error
-
 	// AllocVersionSeq atomically advances and returns the bucket's version
 	// ordinal (the first call returns 1; 0 is reserved to mean "none").
 	// Gaps from failed commits are harmless — the ordinal only orders
@@ -192,7 +186,6 @@ var (
 	// reference to a blob has gone, dropped at its deadline: the blob may be
 	// released, so the write starts again.
 	ErrReferenceExpired = errors.New("registry: the write's reference to the blob has expired")
-	ErrNotEmpty         = errors.New("registry: bucket not empty")
 	ErrExists           = errors.New("registry: bucket already exists")
 	ErrConflict         = errors.New("registry: root cas conflict")
 )
