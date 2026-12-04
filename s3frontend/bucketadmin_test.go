@@ -144,19 +144,25 @@ func (l *takingLog) RemoveBucketLog(context.Context, string) error {
 	return nil
 }
 
+// takeBucketLease hands the bucket queue's lease on space to another consumer
+// for a minute: the task holding it commits nothing more. Run from the task's
+// own goroutine, so it reports rather than fails.
+func takeBucketLease(t *testing.T, mem *testStore, space did.DID) {
+	t.Helper()
+	leases := "ingot." + strings.ReplaceAll(bucketqueue.Name, "-", "_") + "_leases"
+	tag, err := mem.pool.Exec(context.Background(), `UPDATE `+leases+`
+		SET owner = $2, expires = now() + interval '1 minute' WHERE subject = $1`,
+		bucketqueue.Subject(space), uuid.New())
+	assert.NoError(t, err, "take the lease")
+	assert.Equal(t, int64(1), tag.RowsAffected(), "take the lease: rows")
+}
+
 // A create whose task loses its lease before the commit records no bucket:
 // the row goes with the task's commit, which never lands.
 func TestACreateWhoseCommitFailsRecordsNoBucket(t *testing.T) {
 	var mem *testStore
 	space := testutil.RandomDID(t)
-	leases := "ingot." + strings.ReplaceAll(bucketqueue.Name, "-", "_") + "_leases"
-	log := &takingLog{take: func() {
-		tag, err := mem.pool.Exec(context.Background(), `UPDATE `+leases+`
-			SET owner = $2, expires = now() + interval '1 minute' WHERE subject = $1`,
-			bucketqueue.Subject(space), uuid.New())
-		assert.NoError(t, err, "take the create's lease")
-		assert.Equal(t, int64(1), tag.RowsAffected(), "take the create's lease: rows")
-	}}
+	log := &takingLog{take: func() { takeBucketLease(t, mem, space) }}
 	_, mem = newDeferredBackend(t, &parkingUploader{}, func(d *Deps) {
 		log.Log = d.Log
 		d.Log = log
