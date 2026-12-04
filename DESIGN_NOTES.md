@@ -733,7 +733,12 @@ draws the chains and the stores.
   sweeper's orphan pass), and the provider expires an allocation that is
   never concluded. The sweeper sums those intents each run, counting one
   unchanged for an hour as stalled, for the
-  `ingot.local_blobs.stalled_bytes` gauge.
+  `ingot.local_blobs.stalled_bytes` gauge. An add commits the write's
+  pending reference, its expiry and the uploading intent at a task
+  checkpoint before it sends the conclude, so an add that fails after that,
+  or a crash in it, leaves a reference the expiry drops; a failed add brings
+  the expiry forward, and the release behind it removes the blob from the
+  network, should the provider have accepted it, and drops the intent.
 - **No catalog GC**: `gc_candidates` is write-only; superseded MST nodes
   accumulate on Forge with mutation volume. Each ship records how much of its
   segment was already dead (`segments.dead_bytes`), and the

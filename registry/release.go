@@ -45,10 +45,18 @@ func ReleasedIntent(space did.DID, digest multihash.Multihash) Statement {
 // the queue-space-shard.expire expire unless a claim or a part row takes it
 // over first.
 func PendingRef(add, expire taskrunner.TaskID, space did.DID, digest multihash.Multihash, deadline time.Time) Statement {
+	// An add run again after a checkpoint finds its reference recorded.
 	return Statement{
-		`INSERT INTO ingot.blob_pending_refs (add_task, expire_task, space, digest, deadline) VALUES ($1, $2, $3, $4, $5)`,
+		`INSERT INTO ingot.blob_pending_refs (add_task, expire_task, space, digest, deadline) VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (add_task) DO NOTHING`,
 		[]any{add, expire, space, []byte(digest), deadline},
 	}
+}
+
+// ShreddedEncryptionParams is the write that deletes a blob's encryption
+// parameters in space, the crypto-shred that makes it unreadable.
+func ShreddedEncryptionParams(space did.DID, digest multihash.Multihash) Statement {
+	return Statement{`DELETE FROM ingot.blob_encryption_params WHERE space = $1 AND digest = $2`, []any{space, []byte(digest)}}
 }
 
 // DroppedPendingRef is the write that drops the pending reference whose

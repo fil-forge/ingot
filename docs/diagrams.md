@@ -725,7 +725,7 @@ flowchart TB
     uploading -->|"single-shot write's queue-space-shard.add: conclude, accept,<br/>or a blob_locations hit (dedup, the stream aborted);<br/>an object's local copy is adopted into the cache"| accepted
     uploading -->|"part's queue-space-shard.add (parkBlobs):<br/>the part streamed to its provider;<br/>blob_parks row written"| parked
     parked -->|"queue-space-shard.accept (queued by the upload's accept, in the background<br/>or run by Complete): /ucan/conclude; its commit swaps the blob_parks row for blob_locations"| accepted
-    uploading -->|"queue-space-shard.release: /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit"| gone([deleted])
+    uploading -->|"queue-space-shard.release, queued by the expiry of a failed add's<br/>pending reference (brought forward by Add): /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit"| gone([deleted])
     parked -->|"queue-space-shard.release: /blob/abort (cause AddTask),<br/>or /blob/remove if the provider says accepted;<br/>rows deleted in the task's commit"| gone
     accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
     published -->|"queue-space-shard.release (committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
@@ -775,6 +775,12 @@ flowchart TB
   committed object or write's pending reference is left alone.
 - A write's pending reference is taken by its `queue-space-shard.add` on the
   blob's release subject, which never overlaps a release of the blob. A
+  streamed add commits the reference, its expiry and the `uploading` intent
+  at a task checkpoint before it sends the conclude, so an add that fails
+  after that, or a crash in it, leaves a reference whose expiry queues the
+  release, with the write's authority; `Queue.Add` brings a failed add's
+  expiry forward. Every other row an add, an accept or a release records
+  goes through the task's writes. A
   release that fails retries holding the subject, so an add behind it waits
   and then finds the blob unlocated and concludes its own stream. A write of
   a deleted object's bytes (plaintext bucket) while that object's release is
