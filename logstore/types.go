@@ -115,12 +115,13 @@ type Meta interface {
 	MarkSegmentSealed(ctx context.Context, plane blockstore.Plane, seq uint64, sealedAt int64,
 		size int64, sha []byte, opRoots []blockstore.OpRoot) error
 
-	// MarkSegmentShipped records that this segment's CAR finished shipping
-	// to Forge, stamping shipped_at and the segment's dead-on-arrival bytes
-	// (negative when they weren't measured), and advances forge_root_cid in
-	// ingot.buckets for every op-root recorded against this segment (catalog
-	// roots are the MST roots durable on Forge), all in one transaction.
-	MarkSegmentShipped(ctx context.Context, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error
+	// MarkSegmentShipped lists on w the writes that record this segment's
+	// CAR as shipped to Forge: shipped_at and the segment's dead-on-arrival
+	// bytes (negative when they weren't measured), the advance of
+	// forge_root_cid in ingot.buckets for every op-root recorded against
+	// this segment (catalog roots are the MST roots durable on Forge), and
+	// the drop of its journaled blocks. The caller checkpoints them.
+	MarkSegmentShipped(ctx context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error
 
 	// DeleteSegment removes a segment row (cascades to op-root rows).
 	DeleteSegment(ctx context.Context, plane blockstore.Plane, seq uint64) error

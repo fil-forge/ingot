@@ -25,7 +25,7 @@ type shipFails struct {
 	ships atomic.Int32
 }
 
-func (s *shipFails) ShipBucket(context.Context, string) error {
+func (s *shipFails) ShipBucket(context.Context, string, blockstore.Writes) error {
 	s.ships.Add(1)
 	return s.err
 }
@@ -69,7 +69,7 @@ type shipAuthorized struct {
 	ships atomic.Int32
 }
 
-func (s *shipAuthorized) ShipBucket(ctx context.Context, bucket string) error {
+func (s *shipAuthorized) ShipBucket(ctx context.Context, bucket string, _ blockstore.Writes) error {
 	s.ships.Add(1)
 	if _, err := s.b.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &bucket, Key: aws.String("k")}); err != nil {
 		return fmt.Errorf("ship segment 1: %w", uploader.ErrNoShipAuthority)

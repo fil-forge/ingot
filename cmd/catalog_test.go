@@ -80,7 +80,7 @@ func TestCatalogUsage(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		// The segment seals on age; a ship runs it, as queue-bucket.ship would.
-		_ = s.Ship(ctx)
+		_ = s.Ship(ctx, registry.NewDirectWrites(pool))
 		usage, err := mem.CatalogUsage(ctx)
 		require.NoError(t, err, "CatalogUsage")
 		if len(usage) == 1 {

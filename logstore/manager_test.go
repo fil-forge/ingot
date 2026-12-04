@@ -91,7 +91,7 @@ func (sh *managerShipper) sealed(bucket string) {
 	m, ctx := sh.m, sh.ctx
 	go func() {
 		defer sh.wg.Done()
-		for ctx.Err() == nil && m.ShipBucket(ctx, bucket) != nil {
+		for ctx.Err() == nil && m.ShipBucket(ctx, bucket, nopWrites{}) != nil {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}()

@@ -259,13 +259,13 @@ func (m *Manager) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
 }
 
 // ShipBucket ships bucket's sealed segments still unshipped, oldest first,
-// stopping at the first that fails (PlaneLog.Ship).
-func (m *Manager) ShipBucket(ctx context.Context, bucket string) error {
+// stopping at the first that fails, recording each on w (PlaneLog.Ship).
+func (m *Manager) ShipBucket(ctx context.Context, bucket string, w blockstore.Writes) error {
 	log, err := m.logFor(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return log.(*Store).Ship(ctx)
+	return log.(*Store).Ship(ctx, w)
 }
 
 // Close shuts down every bucket store (sealing open segments). The manager

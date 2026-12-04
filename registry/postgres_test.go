@@ -601,11 +601,39 @@ func TestPostgresStores(t *testing.T) {
 		require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, "fg"), "InsertSegmentOpen")
 		// Ship a segment whose op-roots include a stale root the bucket never
 		// adopted; only the committed root may advance forge_root.
-		require.NoError(t, r.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix(), nil, -1,
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix(), nil, -1,
 			[]blockstore.OpRoot{{Bucket: "fg", Root: stale}, {Bucket: "fg", Root: committed}}), "MarkSegmentShipped")
 		st, err := r.Get(ctx, "fg")
 		require.NoError(t, err, "Get")
 		require.True(t, st.ForgeRoot.Equals(committed), "forge_root = %v, want committed root (stale op-root must be skipped)", st.ForgeRoot)
+	})
+
+	t.Run("forge_root follows the live root on a stamp landed before", func(t *testing.T) {
+		first := liveCid(t, "fr-first")
+		second := liveCid(t, "fr-second")
+		seedBucket(t, "fr")
+		require.NoError(t, r.CASRoot(ctx, "fr", cid.Undef, first), "CASRoot first")
+		seq, err := r.NextSegmentSeq(ctx)
+		require.NoError(t, err, "NextSegmentSeq")
+		require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, "fr"), "InsertSegmentOpen")
+		roots := []blockstore.OpRoot{{Bucket: "fr", Root: first}}
+		stampedAt := time.Now().Unix()
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, stampedAt, nil, -1, roots), "MarkSegmentShipped")
+
+		// The root moves on and comes back, as a PUT and its DELETE leave
+		// it; a ship whose stamp landed but whose commit was reported
+		// failed stamps the segment again.
+		require.NoError(t, r.CASRoot(ctx, "fr", first, second), "CASRoot second")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, stampedAt, nil, -1, roots), "MarkSegmentShipped again, root moved on")
+		st, err := r.Get(ctx, "fr")
+		require.NoError(t, err, "Get")
+		require.True(t, st.ForgeRoot.Equals(first), "forge_root = %v after a stamp again under another root, want %v", st.ForgeRoot, first)
+
+		require.NoError(t, r.CASRoot(ctx, "fr", second, first), "CASRoot back to first")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, stampedAt, nil, -1, roots), "MarkSegmentShipped again, root back")
+		st, err = r.Get(ctx, "fr")
+		require.NoError(t, err, "Get")
+		require.True(t, st.ForgeRoot.Equals(first), "forge_root = %v after a stamp again under the root it carried, want %v", st.ForgeRoot, first)
 	})
 
 	t.Run("retired segment keeps its row", func(t *testing.T) {
@@ -619,7 +647,7 @@ func TestPostgresStores(t *testing.T) {
 		require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, bucket), "InsertSegmentOpen")
 		require.NoError(t, r.MarkSegmentSealed(ctx, blockstore.PlaneCatalog, seq, now, 10, sha,
 			[]blockstore.OpRoot{{Bucket: bucket, Root: liveCid(t, "rt-root")}}), "MarkSegmentSealed")
-		require.NoError(t, r.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, now, indexDigest, 7, nil), "MarkSegmentShipped")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, now, indexDigest, 7, nil), "MarkSegmentShipped")
 		for range 2 { // idempotent
 			require.NoError(t, r.RetireSegment(ctx, blockstore.PlaneCatalog, seq, now), "RetireSegment")
 		}
@@ -663,7 +691,7 @@ func TestPostgresStores(t *testing.T) {
 			require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, b), "InsertSegmentOpen")
 			require.NoError(t, r.MarkSegmentSealed(ctx, blockstore.PlaneCatalog, seq, 1, size, nil, nil), "MarkSegmentSealed")
 			if dead != nil {
-				require.NoError(t, r.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, 2, indexDigest, *dead, nil), "MarkSegmentShipped")
+				require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, 2, indexDigest, *dead, nil), "MarkSegmentShipped")
 			}
 			if retire {
 				require.NoError(t, r.RetireSegment(ctx, blockstore.PlaneCatalog, seq, 3), "RetireSegment")

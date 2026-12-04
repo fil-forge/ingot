@@ -70,49 +70,47 @@ func (r *Postgres) MarkSegmentSealed(ctx context.Context, plane blockstore.Plane
 	return nil
 }
 
-func (r *Postgres) MarkSegmentShipped(ctx context.Context, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
+func (r *Postgres) MarkSegmentShipped(ctx context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
 	// Only the catalog plane ships: stamp shipped_at AND advance forge_root_cid
-	// for every op-root in this segment, atomically.
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("registry: begin ship catalog %d: %w", seq, err)
-	}
-	defer tx.Rollback(ctx)
+	// for every op-root in this segment, in the caller's checkpoint.
 
 	// An unmeasured segment's dead_bytes stays NULL.
 	var dead *int64
 	if deadBytes >= 0 {
 		dead = &deadBytes
 	}
-	tag, err := tx.Exec(ctx,
+	if err := w.Write(ctx,
 		`UPDATE ingot.segments SET shipped_at = $2, index_digest = $3, dead_bytes = $4
 		 WHERE seq = $1 AND plane = 'catalog' AND shipped_at IS NULL`,
-		int64(seq), shippedAt, indexDigest, dead)
-	if err != nil {
+		int64(seq), shippedAt, indexDigest, dead); err != nil {
 		return fmt.Errorf("registry: mark catalog shipped %d: %w", seq, err)
 	}
-	if tag.RowsAffected() > 0 {
-		// Apply forge_root advances in slice order: within a segment the
-		// slice order is commit order, so the last write for each bucket
-		// wins. Segments needn't ship in seq order (recovery queues the
-		// newest first); the guard below keeps an older segment's advance
-		// from moving forge_root_cid back.
-		//
-		// The advance is GUARDED on root_cid: forge_root_cid moves to
-		// opr.Root only if the bucket's committed root still equals
-		// opr.Root. This closes the orphan-root hole — a writer whose
-		// log append landed an op-root but whose commit then failed
-		// leaves a durable op-root the bucket never adopted; without the guard, shipping that segment would
-		// advance forge_root past the bucket's real root.
-		for _, opr := range opRoots {
-			if !opr.Root.Defined() {
-				continue
-			}
-			if _, err := tx.Exec(ctx,
-				`UPDATE ingot.buckets SET forge_root_cid = $1 WHERE name = $2 AND root_cid = $1`,
-				opr.Root.Bytes(), opr.Bucket); err != nil {
-				return fmt.Errorf("registry: advance forge_root for %q: %w", opr.Bucket, err)
-			}
+	// Apply forge_root advances in slice order: within a segment the slice
+	// order is commit order, so the last write for each bucket wins.
+	// Segments needn't ship in seq order (recovery queues the newest first);
+	// the guard below keeps an older segment's advance from moving
+	// forge_root_cid back.
+	//
+	// The advance is GUARDED on root_cid: forge_root_cid moves to opr.Root
+	// only if the bucket's committed root still equals opr.Root. This closes
+	// the orphan-root hole — a writer whose log append landed an op-root but
+	// whose commit then failed leaves a durable op-root the bucket never
+	// adopted; without the guard, shipping that segment would advance
+	// forge_root past the bucket's real root. The guard is what makes an
+	// advance right, on the first stamp and on one landed before: it
+	// matches only a root the bucket holds, and a root a shipped segment
+	// carried stays on Forge for the bucket's life, since the segment's
+	// blobs are released only with the bucket. A bucket whose root has come
+	// back to an op-root of a segment stamped before gets its forge root
+	// moved to it, the root it holds.
+	for _, opr := range opRoots {
+		if !opr.Root.Defined() {
+			continue
+		}
+		if err := w.Write(ctx,
+			`UPDATE ingot.buckets SET forge_root_cid = $1 WHERE name = $2 AND root_cid = $1`,
+			opr.Root.Bytes(), opr.Bucket); err != nil {
+			return fmt.Errorf("registry: advance forge_root for %q: %w", opr.Bucket, err)
 		}
 	}
 	// The segment's journaled blocks are on Forge now, so drop them, also
@@ -126,18 +124,15 @@ func (r *Postgres) MarkSegmentShipped(ctx context.Context, plane blockstore.Plan
 	// too: the advances above lock it only where the guard matched. KEY SHARE
 	// conflicts with those FOR UPDATE locks but not with a commit's root
 	// swap.
-	if _, err := tx.Exec(ctx, `
+	if err := w.Write(ctx, `
 		SELECT 1 FROM ingot.buckets
 		 WHERE name IN (SELECT bucket FROM ingot.catalog_journal WHERE seq = $1)
 		 ORDER BY name
 		   FOR KEY SHARE`, int64(seq)); err != nil {
 		return fmt.Errorf("registry: lock buckets of catalog segment %d's journal: %w", seq, err)
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM ingot.catalog_journal WHERE seq = $1`, int64(seq)); err != nil {
+	if err := w.Write(ctx, `DELETE FROM ingot.catalog_journal WHERE seq = $1`, int64(seq)); err != nil {
 		return fmt.Errorf("registry: drop journal of catalog segment %d: %w", seq, err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("registry: commit ship catalog %d: %w", seq, err)
 	}
 	return nil
 }
