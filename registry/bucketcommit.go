@@ -292,6 +292,45 @@ func Created(name string, space did.DID, init CreateState) (Statement, error) {
 	}, nil
 }
 
+// RootEmptyWrites are the writes that empty a bucket's root (RootEmptied).
+type RootEmptyWrites struct {
+	// Lock takes the bucket's row before Journal drops its rows, as a ship
+	// takes it before dropping a segment's (MarkSegmentShipped), so the two
+	// never meet on the journal rows in opposite orders.
+	Lock Statement
+	// Swap moves the root to the empty tree and clears the forge root. It
+	// is a guard: a root other than the one expected, or a bucket gone,
+	// fails the task's commit.
+	Swap Statement
+	// Journal drops the bucket's journaled catalog blocks, which nothing
+	// the empty tree reaches needs.
+	Journal Statement
+}
+
+// RootEmptied is the writes that swap bucket name's root from expect to the
+// empty tree, in the order given: queue-bucket.delete's first writes,
+// checkpointed before it releases anything, so a delete that fails after
+// them leaves a bucket that lists empty.
+func RootEmptied(name string, expect cid.Cid) RootEmptyWrites {
+	var expectBytes []byte
+	if expect.Defined() {
+		expectBytes = expect.Bytes()
+	}
+	return RootEmptyWrites{
+		Lock: Statement{`SELECT 1 FROM ingot.buckets WHERE name = $1 FOR UPDATE`, []any{name}},
+		Swap: Statement{`UPDATE ingot.buckets SET root_cid = NULL, forge_root_cid = NULL
+			WHERE name = $1 AND root_cid IS NOT DISTINCT FROM $2`, []any{name, expectBytes}},
+		Journal: Statement{`DELETE FROM ingot.catalog_journal WHERE bucket = $1`, []any{name}},
+	}
+}
+
+// Deleted is the write that removes bucket name while it lives in space,
+// which queue-bucket.delete commits. It is a guard: a bucket gone, or the
+// name held by a bucket in another space, fails the task's commit.
+func Deleted(name string, space did.DID) Statement {
+	return Statement{`DELETE FROM ingot.buckets WHERE name = $1 AND space = $2`, []any{name, space.String()}}
+}
+
 // VersioningSet is the write that sets bucket name's versioning state, which
 // must be enabled or suspended. It is a guard: a bucket gone fails the task's
 // commit.
@@ -333,4 +372,11 @@ func EncryptionSet(name string, enc BucketEncryption) Statement {
 // commit.
 func ClosingSet(name string) Statement {
 	return Statement{`UPDATE ingot.buckets SET closing = true WHERE name = $1`, []any{name}}
+}
+
+// ClosingCleared is the write that reopens bucket name, which
+// queue-bucket.delete checkpoints when Hilt refuses the delete. It is a
+// guard: a bucket gone fails the task's commit.
+func ClosingCleared(name string) Statement {
+	return Statement{`UPDATE ingot.buckets SET closing = false WHERE name = $1`, []any{name}}
 }

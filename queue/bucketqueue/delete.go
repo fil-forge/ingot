@@ -11,7 +11,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/bucketauthority"
-	"github.com/fil-forge/ingot/bucketop"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/mst"
 	"github.com/fil-forge/ingot/registry"
@@ -57,8 +56,10 @@ func (q *Queue) refuseNonEmpty(ctx context.Context, st *registry.State) error {
 // delete run without that mark, resumed by a worker or by another request's
 // task, fails without acting, and the client, whose request failed with it,
 // retries with a freshly signed one. Every step before the Hilt call is safe
-// to repeat.
-func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
+// to repeat. The bucket's rows change only with the task's commits: the root
+// is emptied at a checkpoint before anything is released, the closing mark
+// is cleared at one when Hilt refuses, and the row goes with the task.
+func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
 	var args BucketTask
 	if err := args.UnmarshalCBOR(bytes.NewReader(t.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decode delete: %w", err))
@@ -86,15 +87,25 @@ func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 
 		// Everything below releases blobs, and the catalog's own segments
 		// among them. An empty bucket's catalog describes nothing it still
-		// needs, so commit the empty tree first, ahead of this task's own
-		// commit: the bucket then reads no catalog block, and a delete that
-		// fails past this point (hilt refusing, a release erroring) leaves a
-		// bucket that lists empty and deletes on retry, not one whose root
-		// names released blocks. The same write clears forge_root_cid and
-		// drops the bucket's journaled blocks: the quiesce below leaves the
-		// last segment unshipped until the bucket's next write, and its rows
-		// would otherwise wait with it.
-		if err := q.reg.EmptyRoot(ctx, name, st.Root); err != nil {
+		// needs, so the empty tree is checkpointed first: the bucket then
+		// reads no catalog block, and a delete that fails past this point
+		// (hilt refusing, a release erroring) leaves a bucket that lists
+		// empty and deletes on retry, not one whose root names released
+		// blocks. The same writes clear forge_root_cid and drop the bucket's
+		// journaled blocks: the quiesce below leaves the last segment
+		// unshipped until the bucket's next write, and its rows would
+		// otherwise wait with it.
+		w := registry.RootEmptied(name, st.Root)
+		if err := ex.Write(ctx, w.Lock.SQL, w.Lock.Args...); err != nil {
+			return err
+		}
+		if err := ex.WriteConditional(ctx, w.Swap.SQL, w.Swap.Args...); err != nil {
+			return err
+		}
+		if err := ex.Write(ctx, w.Journal.SQL, w.Journal.Args...); err != nil {
+			return err
+		}
+		if err := ex.Checkpoint(ctx); err != nil {
 			return fmt.Errorf("delete bucket: empty the root: %w", err)
 		}
 
@@ -150,10 +161,16 @@ func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 		// an earlier delete removed the space, so this one finishes the job
 		// here. A call that failed on its way may have deleted the space all
 		// the same, so the bucket stays closing until a retry settles it.
+		// The reopening is checkpointed: the task fails with the refusal,
+		// and a failed task's writes are dropped.
 		if err := q.buckets.DeleteBucket(ctx, req); err != nil && !errors.Is(err, bucketauthority.ErrNotFound) {
 			if errors.Is(err, bucketauthority.ErrNotEmpty) || errors.Is(err, bucketauthority.ErrRefused) {
-				if cerr := q.reg.SetClosing(ctx, name, false); cerr != nil {
-					q.logger.Warn("delete bucket: clear the closing mark after the refusal", zap.String("bucket", name), zap.Error(cerr))
+				w := registry.ClosingCleared(name)
+				if cerr := ex.WriteConditional(ctx, w.SQL, w.Args...); cerr != nil {
+					return cerr
+				}
+				if cerr := ex.Checkpoint(ctx); cerr != nil {
+					return fmt.Errorf("delete bucket: reopen after the refusal: %w", cerr)
 				}
 			}
 			if errors.Is(err, bucketauthority.ErrNotEmpty) {
@@ -177,15 +194,10 @@ func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 
 		// The bucket's object totals go with its row. The hourly counts
 		// under its space stay, for the reporter to send the last of them.
-		if err := q.reg.Delete(ctx, name, st.Space); err != nil {
-			if errors.Is(err, registry.ErrNotFound) {
-				return bucketop.ErrBucketNotFound
-			} else if errors.Is(err, registry.ErrNotEmpty) {
-				return ErrBucketNotEmpty
-			}
-			return err
-		}
-		return nil
+		// The row goes with the task's commit; one gone by then fails the
+		// commit, and the run again finds no bucket.
+		w2 := registry.Deleted(name, st.Space)
+		return ex.WriteConditional(ctx, w2.SQL, w2.Args...)
 	}()
 }
 

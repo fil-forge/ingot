@@ -1336,7 +1336,7 @@ sequenceDiagram
     B->>Q: run sync: queue-bucket.delete, the signed S3 request in the caller's context (never stored)
     Note over Q,H: the steps below run in the task#59; a delete resumed without<br/>its caller fails without acting
     Q->>R: reg.Get#59; MST emptiness walk again#59; no multipart session may remain
-    Q->>R: EmptyRoot (one tx, ahead of the task's own commit: root → empty,<br/>forge root cleared, the bucket's catalog_journal rows dropped)
+    Q->>R: checkpoint: root → empty, forge root cleared,<br/>the bucket's catalog_journal rows dropped (RootEmptied)
     Note over Q,R: nothing the bucket reads is released below
     Q->>L: QuiesceBucketLog (seal the open segment, close the store)#59;<br/>no ship is in flight, since ships share the subject
     loop ReleaseRetiredSegments: each retired segment
@@ -1348,9 +1348,9 @@ sequenceDiagram
         Q->>U: /blob/remove (release the space's registration)
     end
     Q->>R: DrainSpace: lend the request's authority for the space, Expedite its pending<br/>queue-space-shard.release tasks (subject space/*) and wait for the workers to run them (/blob/remove each)#59;<br/>a release still waiting fails the delete for the client to retry
-    Q->>H: /s3/bucket/delete with the signed S3 request (hilt refuses while registrations remain)#59;<br/>a refusal clears the closing mark, not found finishes the delete,<br/>a failed call leaves the bucket closing for a retry
+    Q->>H: /s3/bucket/delete with the signed S3 request (hilt refuses while registrations remain)#59;<br/>a refusal checkpoints the closing mark cleared, not found finishes the delete,<br/>a failed call leaves the bucket closing for a retry
     Q->>L: RemoveBucketLog, best-effort (directory + segment rows), while the row holds the name:<br/>the log is the name's, and a bucket created under it later runs under its own space
-    Q->>R: reg.Delete (the local row, its catalog_journal rows cascading)
+    Q->>R: the task's commit deletes the local row (its catalog_journal rows cascading)
     Q-->>B: done
     B-->>C: 204
 ```
@@ -1358,7 +1358,7 @@ sequenceDiagram
 - The log seams (`QuiesceBucketLog`, `ReleaseRetiredSegments`,
   `ShippedSegmentDigests`, `RemoveBucketLog`) are type-asserted on `blockstore.Log`: a plain `Store`
   without them silently no-ops, which is the trap this diagram documents.
-- A failure after the root is committed empty (hilt refusing, a release
+- A failure after the root is checkpointed empty (hilt refusing, a release
   erroring) leaves the bucket functional: it lists empty, the closed store
   reopens lazily on the next write, and a retried delete starts over,
   except for the retired segments already released, whose rows are gone.
