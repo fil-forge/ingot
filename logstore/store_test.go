@@ -1108,3 +1108,58 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestSealAtBlockLimit: a segment already holding blocks seals before a batch
+// that would take it past SealBlocks, so the batch lands in a new segment. A
+// batch of more than SealBlocks blocks stays whole.
+func TestSealAtBlockLimit(t *testing.T) {
+	ctx := context.Background()
+	meta := newFakeMeta()
+	s, err := Open(ctx, Config{
+		Dir:     t.TempDir(),
+		Meta:    meta,
+		Catalog: PlaneConfig{SealBytes: 1 << 30, SealBlocks: 4, SealAge: time.Hour},
+		Logger:  zaptest.NewLogger(t),
+	})
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = s.Close(ctx) })
+
+	n := 0
+	appendBlocks := func(count int) uint64 {
+		t.Helper()
+		blocks := make([]block.Block, count)
+		for i := range blocks {
+			blocks[i] = makeBlock(t, []byte(fmt.Sprintf("block-limit-%d", n)))
+			n++
+		}
+		seq, err := s.AppendBatch(ctx, blocks, blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, fmt.Sprintf("limit-%d", n))})
+		require.NoError(t, err, "append")
+		return seq
+	}
+	sealedBlocks := func() []int {
+		s.catalog.catMu.RLock()
+		defer s.catalog.catMu.RUnlock()
+		var out []int
+		for i := len(s.catalog.sealed) - 1; i >= 0; i-- {
+			out = append(out, s.catalog.sealed[i].Blocks())
+		}
+		return out
+	}
+
+	first := appendBlocks(3)
+	require.Empty(t, sealedBlocks(), "3 blocks fit under the limit of 4")
+	// 3 + 2 is past the limit: the first segment seals with its 3.
+	second := appendBlocks(2)
+	require.NotEqual(t, first, second, "the batch went into the segment it would have overfilled")
+	require.Equal(t, []int{3}, sealedBlocks())
+	// 2 + 6 is past the limit, and so is the batch of 6 alone: it goes whole
+	// into a segment of its own.
+	third := appendBlocks(6)
+	require.NotEqual(t, second, third)
+	// Reaching the limit also requests a seal, which may already have run.
+	require.Equal(t, []int{3, 2}, sealedBlocks()[:2])
+	// The segment of 6 seals before it takes another block.
+	fourth := appendBlocks(1)
+	require.NotEqual(t, third, fourth)
+	require.Equal(t, []int{3, 2, 6}, sealedBlocks())
+}

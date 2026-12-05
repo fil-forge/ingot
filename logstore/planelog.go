@@ -115,10 +115,23 @@ func (pl *PlaneLog) Append(ctx context.Context, blocks []block.Block, opRoots ..
 	if err != nil {
 		return 0, err
 	}
+	// A segment already holding blocks seals rather than take a batch that
+	// could carry it past SealBlocks: its index could not be built, so it
+	// could never ship. The batch stays whole, since its journal rows are
+	// filed under one seq, so a batch of more than SealBlocks blocks still
+	// goes into one segment.
+	if n := open.Blocks(); n > 0 && n+len(blocks) > pl.pc.SealBlocks {
+		if err := pl.sealOpenLockedAppMu(ctx, true); err != nil {
+			return 0, err
+		}
+		if open, err = pl.ensureOpenLockedAppMu(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if err := open.append(blocks, opRoots); err != nil {
 		return 0, err
 	}
-	if open.Size() >= pl.pc.SealBytes {
+	if open.Size() >= pl.pc.SealBytes || open.Blocks() >= pl.pc.SealBlocks {
 		pl.requestSeal()
 	}
 	return open.Seq(), nil
@@ -244,13 +257,18 @@ func (pl *PlaneLog) ensureOpenLockedAppMu(ctx context.Context) (*Segment, error)
 }
 
 // sealOpenIfDue seals the current open segment if one exists and is due
-// (over SealAge or SealBytes), or force is set, then reports it to ship. A
-// segment that froze but whose seal didn't record is logged and reported too,
-// and returns nil: it has moved on, and its ship or the next start records it.
+// (over SealAge, SealBytes or SealBlocks), or force is set, then reports it
+// to ship. A segment that froze but whose seal didn't record is logged and
+// reported too, and returns nil: it has moved on, and its ship or the next
+// start records it.
 func (pl *PlaneLog) sealOpenIfDue(ctx context.Context, force bool) error {
 	pl.appMu.Lock()
 	defer pl.appMu.Unlock()
+	return pl.sealOpenLockedAppMu(ctx, force)
+}
 
+// sealOpenLockedAppMu is sealOpenIfDue for a caller that holds appMu.
+func (pl *PlaneLog) sealOpenLockedAppMu(ctx context.Context, force bool) error {
 	pl.catMu.RLock()
 	open := pl.open
 	openedAt := pl.openedAt
@@ -259,7 +277,7 @@ func (pl *PlaneLog) sealOpenIfDue(ctx context.Context, force bool) error {
 		return nil
 	}
 	if !force {
-		if open.Size() < pl.pc.SealBytes && time.Since(openedAt) < pl.pc.SealAge {
+		if open.Size() < pl.pc.SealBytes && open.Blocks() < pl.pc.SealBlocks && time.Since(openedAt) < pl.pc.SealAge {
 			return nil
 		}
 	}
@@ -267,6 +285,7 @@ func (pl *PlaneLog) sealOpenIfDue(ctx context.Context, force bool) error {
 	sealCtx, span := tracing.Start(ctx, "log.seal",
 		attribute.String("ingot.log.plane", pl.plane.String()),
 		attribute.Int64("ingot.log.segment_bytes", open.Size()),
+		attribute.Int("ingot.log.segment_blocks", open.Blocks()),
 	)
 	err := open.seal(sealCtx, pl.meta)
 	tracing.End(span, err)

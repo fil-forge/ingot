@@ -187,8 +187,8 @@ github.com/fil-forge/hilt v0.0.1-0.20261202181717-c63aff193537 h1:Sv1FNqgy5fSgGo
 github.com/fil-forge/hilt v0.0.1-0.20261202181717-c63aff193537/go.mod h1:SLSVl+TqqiZU+YrvsWHEcKl/ogNZRF2YRLxWM9bCABM=
 github.com/fil-forge/indexing-service v1.13.5-0.20260820151722-9eb620409a4e h1:+A26/La8EgF1bsGhSGicYV97ckec1SJwNYLWee3Xo8g=
 github.com/fil-forge/indexing-service v1.13.5-0.20260820151722-9eb620409a4e/go.mod h1:hrry50c9bNciNj9Z63O2QFrzidnTjkYYG2UgH4/rmVo=
-github.com/fil-forge/libforge v0.0.0-20261204143908-6afb6b4f7d03 h1:WWWThKjQM+o1zkLp3vW0ithJa6A9f5pLl7aXp+NFdJM=
-github.com/fil-forge/libforge v0.0.0-20261204143908-6afb6b4f7d03/go.mod h1:3215A6H3hEru/LiEgU9odBIc/pH1yL5PNVNW6iVC+z8=
+github.com/fil-forge/libforge v0.0.0-20261205100410-a57db78ad7df h1:D87uQCkdOA0e5tSFBB1hIwSiGd2xCijvrOzGHnZMQb0=
+github.com/fil-forge/libforge v0.0.0-20261205100410-a57db78ad7df/go.mod h1:3215A6H3hEru/LiEgU9odBIc/pH1yL5PNVNW6iVC+z8=
 github.com/fil-forge/smelt v0.0.0-20261202143709-25d554cba104 h1:SOpPoozysiYmrg5nu+ccxzD3ilyaRfNVjzPAEzYaEpA=
 github.com/fil-forge/smelt v0.0.0-20261202143709-25d554cba104/go.mod h1:UMmhABT0jftWFKdBXv8hQWzgORZCnUrOsKsrHm9EvMk=
 github.com/fil-forge/swarf v0.0.1-0.20261201153232-4b46b3dc2949 h1:usHauaRQBwCF4WJNfK7tSqsSFomLDv1MkDBCeb5i5pk=

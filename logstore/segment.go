@@ -122,6 +122,14 @@ func (s *Segment) Size() int64 {
 	return s.size
 }
 
+// Blocks reports how many blocks the segment holds. Drives this plane's
+// seal-on-blocks trigger.
+func (s *Segment) Blocks() int {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return len(s.index)
+}
+
 // SHA256 returns the seal-time sha256 of the CAR. Empty for open segments.
 func (s *Segment) SHA256() []byte {
 	s.stateMu.RLock()

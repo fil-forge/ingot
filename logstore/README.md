@@ -71,7 +71,7 @@ sequenceDiagram
     S-->>C: the segment's seq (licenses the commit's root advance)
     C->>DB: with the task's commit: journal the batch's blocks under the segment<br/>(none once it has shipped), guarded root advance: one tx
 
-    Note over S,FS: seal when size >= SealBytes or age >= SealAge<br/>(also at Close, and recovery force-seals)
+    Note over S,FS: seal when size >= SealBytes, blocks >= SealBlocks or age >= SealAge<br/>(also before a batch that would pass SealBlocks, at Close, and recovery force-seals)
     S->>FS: freeze: fsync, hash CAR, open it read-only, close the write fd
     S->>FS: record: write .idx (tmp + fsync, rename, fsync dir)
     S->>DB: record: MarkSegmentSealed(size, sha256, op-roots) in one tx

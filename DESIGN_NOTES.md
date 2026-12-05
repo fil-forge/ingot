@@ -142,7 +142,7 @@ full lifecycle):
 - **`forge_root_cid` advances only when a segment ships, and only guarded**:
   the update lands in the same transaction as the shipped stamp, and only
   where `buckets.root_cid` still equals the op-root.
-- **Shipping is a task**: the log seals on its own trigger (size or age) and
+- **Shipping is a task**: the log seals on its own trigger (size, block count or age) and
   reports each seal, and at open any sealed segment left unshipped, which
   queues a `queue-bucket.ship` on the bucket's subject. The ship sends the
   bucket's unshipped sealed segments oldest first, stops at the first
