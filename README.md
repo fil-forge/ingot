@@ -78,8 +78,9 @@ A write splits into two paths:
   which versions still claim each blob and releases it (`/blob/remove`) when
   the count reaches zero.
 - **The catalog** (the dag-cbor MST nodes and manifests) journals to a local
-  per-bucket log, seals into CAR segments by size or age, and ships to the
-  bucket's Forge space as a `queue-bucket.ship` task queued on each seal;
+  per-bucket log, seals into CAR segments by size, block count or age, and
+  ships to the bucket's Forge space as a `queue-bucket.ship` task queued on
+  each seal;
   shipping advances the bucket's `forge_root_cid` under a guard. See
   [`logstore/README.md`](./logstore/README.md).
 

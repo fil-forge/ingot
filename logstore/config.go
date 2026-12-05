@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/fil-forge/libforge/blobindex/datamodel"
 	"github.com/multiformats/go-multihash"
 
 	"go.uber.org/zap"
@@ -39,6 +40,13 @@ type PlaneConfig struct {
 	// SealBytes is the open-segment CAR size threshold at which this
 	// plane's segment seals and is queued for flush. 0 → 64 MiB.
 	SealBytes int64
+
+	// SealBlocks is the most blocks one segment of this plane holds: a
+	// batch that would take the open segment past it seals that segment
+	// first. A segment ships as one shard, and a shard's index holds no
+	// more than datamodel.MaxSlices slices: 0 or anything above that →
+	// datamodel.MaxSlices.
+	SealBlocks int
 
 	// SealAge is the maximum time this plane's segment may stay open
 	// before it seals even under SealBytes. 0 → 5s.
@@ -100,6 +108,9 @@ func (c *Config) defaults() {
 func (pc PlaneConfig) withDefaults() PlaneConfig {
 	if pc.SealBytes <= 0 {
 		pc.SealBytes = 64 << 20
+	}
+	if pc.SealBlocks <= 0 || pc.SealBlocks > datamodel.MaxSlices {
+		pc.SealBlocks = datamodel.MaxSlices
 	}
 	if pc.SealAge <= 0 {
 		pc.SealAge = 5 * time.Second
