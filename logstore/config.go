@@ -44,7 +44,8 @@ type PlaneConfig struct {
 	// SealBlocks is the most blocks one segment of this plane holds: a
 	// batch that would take the open segment past it seals that segment
 	// first. A segment ships as one shard, and a shard's index holds no
-	// more slices than this. 0 → datamodel.MaxSlices.
+	// more than datamodel.MaxSlices slices: 0 or anything above that →
+	// datamodel.MaxSlices.
 	SealBlocks int
 
 	// SealAge is the maximum time this plane's segment may stay open
@@ -108,7 +109,7 @@ func (pc PlaneConfig) withDefaults() PlaneConfig {
 	if pc.SealBytes <= 0 {
 		pc.SealBytes = 64 << 20
 	}
-	if pc.SealBlocks <= 0 {
+	if pc.SealBlocks <= 0 || pc.SealBlocks > datamodel.MaxSlices {
 		pc.SealBlocks = datamodel.MaxSlices
 	}
 	if pc.SealAge <= 0 {

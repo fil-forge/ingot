@@ -15,6 +15,7 @@ import (
 
 	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/internal/tracing"
+	"github.com/fil-forge/libforge/blobindex/datamodel"
 )
 
 // PlaneLog is one plane's independent LSM pipeline: one open segment
@@ -108,6 +109,10 @@ func (pl *PlaneLog) Append(ctx context.Context, blocks []block.Block, opRoots ..
 	)
 	defer func() { tracing.End(span, err) }()
 
+	if err := checkBatchFits(blocks); err != nil {
+		return 0, err
+	}
+
 	pl.appMu.Lock()
 	defer pl.appMu.Unlock()
 
@@ -119,7 +124,7 @@ func (pl *PlaneLog) Append(ctx context.Context, blocks []block.Block, opRoots ..
 	// could carry it past SealBlocks: its index could not be built, so it
 	// could never ship. The batch stays whole, since its journal rows are
 	// filed under one seq, so a batch of more than SealBlocks blocks still
-	// goes into one segment.
+	// goes into one segment. checkBatchFits has refused one no index holds.
 	if n := open.Blocks(); n > 0 && n+len(blocks) > pl.pc.SealBlocks {
 		if err := pl.sealOpenLockedAppMu(ctx, true); err != nil {
 			return 0, err
@@ -135,6 +140,28 @@ func (pl *PlaneLog) Append(ctx context.Context, blocks []block.Block, opRoots ..
 		pl.requestSeal()
 	}
 	return open.Seq(), nil
+}
+
+// ErrBatchTooLarge is returned by Append for a batch of more blocks than one
+// segment's index can list.
+var ErrBatchTooLarge = errors.New("logstore: batch holds more blocks than a segment's index can list")
+
+// checkBatchFits refuses a batch of more than datamodel.MaxSlices distinct
+// blocks. A batch goes whole into one segment, so that segment's index could
+// not be built: it would never ship, and no later segment of the bucket
+// ships past it.
+func checkBatchFits(blocks []block.Block) error {
+	if len(blocks) <= datamodel.MaxSlices {
+		return nil
+	}
+	distinct := make(map[cid.Cid]struct{}, len(blocks))
+	for _, b := range blocks {
+		distinct[b.Cid()] = struct{}{}
+	}
+	if len(distinct) > datamodel.MaxSlices {
+		return fmt.Errorf("%w: %d blocks, at most %d", ErrBatchTooLarge, len(distinct), datamodel.MaxSlices)
+	}
+	return nil
 }
 
 // Get returns the block from this plane's local segments (open first,

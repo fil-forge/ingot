@@ -20,6 +20,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"github.com/fil-forge/ingot/blockstore"
+	"github.com/fil-forge/libforge/blobindex/datamodel"
 )
 
 // fakeMeta is an in-memory Meta implementation for tests. It keeps
@@ -1162,4 +1163,34 @@ func TestSealAtBlockLimit(t *testing.T) {
 	fourth := appendBlocks(1)
 	require.NotEqual(t, third, fourth)
 	require.Equal(t, []int{3, 2, 6}, sealedBlocks())
+}
+
+// TestSealBlocksClampedToIndexLimit: a SealBlocks above what a segment's
+// index can list is brought down to it.
+func TestSealBlocksClampedToIndexLimit(t *testing.T) {
+	require.Equal(t, datamodel.MaxSlices, PlaneConfig{SealBlocks: datamodel.MaxSlices + 1}.withDefaults().SealBlocks)
+	require.Equal(t, 4, PlaneConfig{SealBlocks: 4}.withDefaults().SealBlocks)
+}
+
+// TestAppendRefusesBatchPastIndexLimit: a batch of more distinct blocks than
+// one segment's index can list is refused before anything is written, and
+// one made that long only by repeats is taken.
+func TestAppendRefusesBatchPastIndexLimit(t *testing.T) {
+	ctx := context.Background()
+	s, meta, _ := newTestStore(t, 1<<30, time.Hour, 6)
+
+	blocks := make([]block.Block, datamodel.MaxSlices+1)
+	for i := range blocks {
+		blocks[i] = makeBlock(t, []byte(fmt.Sprintf("past-limit-%d", i)))
+	}
+	root := blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, "past-limit")}
+	_, err := s.AppendBatch(ctx, blocks, root)
+	require.ErrorIs(t, err, ErrBatchTooLarge)
+	rows, err := meta.ListSegments(ctx, blockstore.PlaneCatalog, "")
+	require.NoError(t, err, "ListSegments")
+	require.Empty(t, rows, "the refused batch opened a segment")
+
+	blocks[len(blocks)-1] = blocks[0]
+	_, err = s.AppendBatch(ctx, blocks, root)
+	require.NoError(t, err, "a batch of MaxSlices distinct blocks")
 }
