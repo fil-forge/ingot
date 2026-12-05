@@ -130,6 +130,20 @@ func (s *Segment) Blocks() int {
 	return len(s.index)
 }
 
+// countFresh reports how many distinct blocks of a batch the segment does not
+// hold yet: what appending the batch would add to Blocks.
+func (s *Segment) countFresh(blocks []block.Block) int {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	fresh := make(map[cid.Cid]struct{}, len(blocks))
+	for _, b := range blocks {
+		if _, held := s.index[b.Cid()]; !held {
+			fresh[b.Cid()] = struct{}{}
+		}
+	}
+	return len(fresh)
+}
+
 // SHA256 returns the seal-time sha256 of the CAR. Empty for open segments.
 func (s *Segment) SHA256() []byte {
 	s.stateMu.RLock()

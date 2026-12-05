@@ -53,6 +53,9 @@ type PlaneLog struct {
 
 	// sealReq is a coalesced "seal the open segment now" signal.
 	sealReq chan struct{}
+	// notifyReq is a coalesced "report a seal to the owner" signal, for a
+	// seal made under appMu.
+	notifyReq chan struct{}
 }
 
 // openPlaneLog initializes one plane's pipeline: scans its subdir,
@@ -63,14 +66,15 @@ func openPlaneLog(ctx context.Context, plane blockstore.Plane, bucket, dir strin
 		return nil, fmt.Errorf("logstore: mkdir %s: %w", dir, err)
 	}
 	pl := &PlaneLog{
-		plane:   plane,
-		bucket:  bucket,
-		dir:     dir,
-		pc:      pc,
-		meta:    meta,
-		logger:  logger,
-		closing: make(chan struct{}),
-		sealReq: make(chan struct{}, 1),
+		plane:     plane,
+		bucket:    bucket,
+		dir:       dir,
+		pc:        pc,
+		meta:      meta,
+		logger:    logger,
+		closing:   make(chan struct{}),
+		sealReq:   make(chan struct{}, 1),
+		notifyReq: make(chan struct{}, 1),
 	}
 	if err := pl.recover(ctx); err != nil {
 		return nil, err
@@ -125,9 +129,17 @@ func (pl *PlaneLog) Append(ctx context.Context, blocks []block.Block, opRoots ..
 	// could never ship. The batch stays whole, since its journal rows are
 	// filed under one seq, so a batch of more than SealBlocks blocks still
 	// goes into one segment. checkBatchFits has refused one no index holds.
-	if n := open.Blocks(); n > 0 && n+len(blocks) > pl.pc.SealBlocks {
-		if err := pl.sealOpenLockedAppMu(ctx, true); err != nil {
+	// Blocks the segment already holds add nothing to it, so they are
+	// counted out once the batch's length alone says it may not fit.
+	if n := open.Blocks(); n > 0 && n+len(blocks) > pl.pc.SealBlocks && n+open.countFresh(blocks) > pl.pc.SealBlocks {
+		sealed, err := pl.sealOpenLockedAppMu(ctx, true)
+		if err != nil {
 			return 0, err
+		}
+		if sealed {
+			// Telling the owner queues the ship, which this write does
+			// not wait for under the append lock.
+			pl.requestNotifySealed()
 		}
 		if open, err = pl.ensureOpenLockedAppMu(ctx); err != nil {
 			return 0, err
@@ -236,6 +248,16 @@ func (pl *PlaneLog) requestSeal() {
 	}
 }
 
+// requestNotifySealed has the seal loop tell the owner of a seal, for a
+// caller that must not wait on the owner. Coalesced: one report covers every
+// sealed segment.
+func (pl *PlaneLog) requestNotifySealed() {
+	select {
+	case pl.notifyReq <- struct{}{}:
+	default:
+	}
+}
+
 // notifySealed tells the owner there is a sealed segment to ship. No-op
 // for a non-shipping plane.
 func (pl *PlaneLog) notifySealed() {
@@ -290,22 +312,29 @@ func (pl *PlaneLog) ensureOpenLockedAppMu(ctx context.Context) (*Segment, error)
 // start records it.
 func (pl *PlaneLog) sealOpenIfDue(ctx context.Context, force bool) error {
 	pl.appMu.Lock()
-	defer pl.appMu.Unlock()
-	return pl.sealOpenLockedAppMu(ctx, force)
+	sealed, err := pl.sealOpenLockedAppMu(ctx, force)
+	pl.appMu.Unlock()
+	if sealed {
+		pl.notifySealed()
+	}
+	return err
 }
 
-// sealOpenLockedAppMu is sealOpenIfDue for a caller that holds appMu.
-func (pl *PlaneLog) sealOpenLockedAppMu(ctx context.Context, force bool) error {
+// sealOpenLockedAppMu is sealOpenIfDue for a caller that holds appMu, less
+// the report: it returns whether a segment moved on, for the caller to
+// report once it no longer holds appMu, since the report can wait on the
+// owner's queue.
+func (pl *PlaneLog) sealOpenLockedAppMu(ctx context.Context, force bool) (sealed bool, err error) {
 	pl.catMu.RLock()
 	open := pl.open
 	openedAt := pl.openedAt
 	pl.catMu.RUnlock()
 	if open == nil {
-		return nil
+		return false, nil
 	}
 	if !force {
 		if open.Size() < pl.pc.SealBytes && open.Blocks() < pl.pc.SealBlocks && time.Since(openedAt) < pl.pc.SealAge {
-			return nil
+			return false, nil
 		}
 	}
 
@@ -314,11 +343,11 @@ func (pl *PlaneLog) sealOpenLockedAppMu(ctx context.Context, force bool) error {
 		attribute.Int64("ingot.log.segment_bytes", open.Size()),
 		attribute.Int("ingot.log.segment_blocks", open.Blocks()),
 	)
-	err := open.seal(sealCtx, pl.meta)
+	err = open.seal(sealCtx, pl.meta)
 	tracing.End(span, err)
 	if err != nil {
 		if open.State() == StateOpen {
-			return err // still open: the next tick tries again
+			return false, err // still open: the next tick tries again
 		}
 		// A segment that froze but whose seal wasn't recorded moves on too,
 		// so writes go to a new segment. Its ship records the seal first.
@@ -332,9 +361,7 @@ func (pl *PlaneLog) sealOpenLockedAppMu(ctx context.Context, force bool) error {
 		pl.sealed = append([]*Segment{open}, pl.sealed...)
 	}
 	pl.catMu.Unlock()
-
-	pl.notifySealed()
-	return nil
+	return true, nil
 }
 
 // Ship ships the plane's sealed segments that are still unshipped, oldest
@@ -490,6 +517,8 @@ func (pl *PlaneLog) sealTickerLoop() {
 			if err := pl.sealOpenIfDue(context.Background(), false); err != nil {
 				pl.logger.Warn("logstore: tick seal", zap.Stringer("plane", pl.plane), zap.Error(err))
 			}
+		case <-pl.notifyReq:
+			pl.notifySealed()
 		case <-pl.sealReq:
 			if err := pl.sealOpenIfDue(context.Background(), false); err != nil {
 				pl.logger.Warn("logstore: req seal", zap.Stringer("plane", pl.plane), zap.Error(err))

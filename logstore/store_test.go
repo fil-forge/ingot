@@ -1116,26 +1116,35 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 func TestSealAtBlockLimit(t *testing.T) {
 	ctx := context.Background()
 	meta := newFakeMeta()
+	reported := &atomicCounter{}
 	s, err := Open(ctx, Config{
-		Dir:     t.TempDir(),
-		Meta:    meta,
-		Catalog: PlaneConfig{SealBytes: 1 << 30, SealBlocks: 4, SealAge: time.Hour},
-		Logger:  zaptest.NewLogger(t),
+		Dir:  t.TempDir(),
+		Meta: meta,
+		Catalog: PlaneConfig{SealBytes: 1 << 30, SealBlocks: 4, SealAge: time.Hour, Ship: true,
+			Flush:    func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil },
+			OnSealed: func() { reported.add(1) }},
+		Logger: zaptest.NewLogger(t),
 	})
 	require.NoError(t, err, "Open")
 	t.Cleanup(func() { _ = s.Close(ctx) })
 
 	n := 0
+	appendBatch := func(blocks []block.Block) uint64 {
+		t.Helper()
+		n++
+		seq, err := s.AppendBatch(ctx, blocks, blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, fmt.Sprintf("limit-%d", n))})
+		require.NoError(t, err, "append")
+		return seq
+	}
+	var all []block.Block
 	appendBlocks := func(count int) uint64 {
 		t.Helper()
 		blocks := make([]block.Block, count)
 		for i := range blocks {
-			blocks[i] = makeBlock(t, []byte(fmt.Sprintf("block-limit-%d", n)))
-			n++
+			blocks[i] = makeBlock(t, []byte(fmt.Sprintf("block-limit-%d", len(all)+i)))
 		}
-		seq, err := s.AppendBatch(ctx, blocks, blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, fmt.Sprintf("limit-%d", n))})
-		require.NoError(t, err, "append")
-		return seq
+		all = append(all, blocks...)
+		return appendBatch(blocks)
 	}
 	sealedBlocks := func() []int {
 		s.catalog.catMu.RLock()
@@ -1149,10 +1158,16 @@ func TestSealAtBlockLimit(t *testing.T) {
 
 	first := appendBlocks(3)
 	require.Empty(t, sealedBlocks(), "3 blocks fit under the limit of 4")
+	// Blocks the segment already holds add nothing to it: 3 + 2 repeats
+	// is still 3.
+	require.Equal(t, first, appendBatch(all[:2]), "a batch of held blocks moved on from the segment")
+	require.Empty(t, sealedBlocks())
 	// 3 + 2 is past the limit: the first segment seals with its 3.
 	second := appendBlocks(2)
 	require.NotEqual(t, first, second, "the batch went into the segment it would have overfilled")
 	require.Equal(t, []int{3}, sealedBlocks())
+	// The owner hears of that seal, from the seal loop.
+	require.Eventually(t, func() bool { return reported.load() > 0 }, 5*time.Second, 10*time.Millisecond, "the seal was not reported")
 	// 2 + 6 is past the limit, and so is the batch of 6 alone: it goes whole
 	// into a segment of its own.
 	third := appendBlocks(6)
@@ -1163,6 +1178,11 @@ func TestSealAtBlockLimit(t *testing.T) {
 	fourth := appendBlocks(1)
 	require.NotEqual(t, third, fourth)
 	require.Equal(t, []int{3, 2, 6}, sealedBlocks())
+	// A segment that reaches the limit seals without waiting for the next
+	// batch: 1 + 3 is the limit.
+	require.Equal(t, fourth, appendBlocks(3))
+	require.Eventually(t, func() bool { return len(sealedBlocks()) == 4 }, 5*time.Second, 10*time.Millisecond, "a segment at the limit did not seal")
+	require.Equal(t, []int{3, 2, 6, 4}, sealedBlocks())
 }
 
 // TestSealBlocksClampedToIndexLimit: a SealBlocks above what a segment's
