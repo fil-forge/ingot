@@ -291,7 +291,7 @@ func TestADeleteWhoseLeaseGoesBeforeTheRootCheckpointChangesNothing(t *testing.T
 	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	err = b.buckets.Delete(wait, before.Space, "bk")
-	require.ErrorIs(t, err, context.DeadlineExceeded, "a delete whose lease was taken over")
+	requireWaitEnded(t, err, "a delete whose lease was taken over")
 
 	after, err := mem.Get(ctx, "bk")
 	require.NoError(t, err, "the bucket after a delete whose checkpoint never landed")
@@ -320,7 +320,7 @@ func TestADeleteWhoseLeaseGoesDuringTheLogRemovalKeepsTheRow(t *testing.T) {
 	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	err := b.buckets.Delete(wait, mem.bk(), "bk")
-	require.ErrorIs(t, err, context.DeadlineExceeded, "a delete whose lease was taken over")
+	requireWaitEnded(t, err, "a delete whose lease was taken over")
 	_, err = mem.Get(ctx, "bk")
 	require.NoError(t, err, "the bucket row after a delete whose commit never landed")
 }
