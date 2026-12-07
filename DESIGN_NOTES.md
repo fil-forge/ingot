@@ -143,7 +143,8 @@ full lifecycle):
   the update lands in the same transaction as the shipped stamp, and only
   where `buckets.root_cid` still equals the op-root.
 - **Shipping is a task**: the log seals on its own trigger (size, block count or age) and
-  reports each seal, and at open any sealed segment left unshipped, which
+  reports when it has sealed segments to ship (after a seal, where one
+  report can cover several, and at open for any left unshipped), which
   queues a `queue-bucket.ship` on the bucket's subject. The ship sends the
   bucket's unshipped sealed segments oldest first, stops at the first
   failure and fails the task, which retries with no attempt limit (1 s
