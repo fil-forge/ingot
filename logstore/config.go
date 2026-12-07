@@ -64,8 +64,10 @@ type PlaneConfig struct {
 	// keeps the segment unshipped, and fails the Ship that tried it.
 	Flush FlushFunc
 
-	// OnSealed is told when the plane has a sealed segment to ship: after
-	// each seal, and at open when recovery finds one unshipped. The ship
+	// OnSealed is told when the plane has sealed segments to ship: after a
+	// seal, and at open when recovery finds one unshipped. One call can
+	// stand for several seals, and always follows the latest of them, so the
+	// owner ships every pending segment on each call, as Ship does. The ship
 	// itself runs when its owner calls Ship. Ignored when Ship is false.
 	OnSealed func()
 

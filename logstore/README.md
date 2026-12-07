@@ -94,8 +94,8 @@ A batch may be empty of blocks: an MST mutation can produce a new root that
 points only at nodes already materialized in a prior segment, so `AppendBatch`
 is called with the op-root alone.
 
-The log seals on its own trigger and reports each seal to the callback its
-owner sets with `Manager.OnSealed`, holding the seals reported before then,
+The log seals on its own trigger and reports its seals to the callback its
+owner sets with `Manager.OnSealed` (one report can cover several seals), holding the seals reported before then,
 those of the buckets the open recovered among them. The owner, the bucket
 queue (`bucketqueue.Queue.QueueShip`, which hands itself to the log when it
 is built), queues a `queue-bucket.ship` on
@@ -269,7 +269,7 @@ type PlaneConfig struct {
     SealAge   time.Duration // max open age before sealing (0 -> 5s); ticker paces at SealAge/4
     Ship      bool          // false -> never ship, retained forever
     Flush     FlushFunc     // ships one sealed CAR; set by the Manager from FlushFor
-    OnSealed  func()        // told after each seal, and at open for any segment left unshipped
+    OnSealed  func()        // told after a seal, and at open for any segment left unshipped; one call can cover several seals
     Retain    int           // shipped CARs kept locally (0 -> 6); ignored when !Ship
 }
 ```
