@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/fil-forge/libforge/blobindex/datamodel"
 	"github.com/multiformats/go-multihash"
 
 	"go.uber.org/zap"
@@ -40,6 +41,13 @@ type PlaneConfig struct {
 	// plane's segment seals and is queued for flush. 0 → 64 MiB.
 	SealBytes int64
 
+	// SealBlocks is the most blocks one segment of this plane holds: a
+	// batch that would take the open segment past it seals that segment
+	// first. A segment ships as one shard, and a shard's index holds no
+	// more than datamodel.MaxSlices slices: 0 or anything above that →
+	// datamodel.MaxSlices.
+	SealBlocks int
+
 	// SealAge is the maximum time this plane's segment may stay open
 	// before it seals even under SealBytes. 0 → 5s.
 	SealAge time.Duration
@@ -56,8 +64,10 @@ type PlaneConfig struct {
 	// keeps the segment unshipped, and fails the Ship that tried it.
 	Flush FlushFunc
 
-	// OnSealed is told when the plane has a sealed segment to ship: after
-	// each seal, and at open when recovery finds one unshipped. The ship
+	// OnSealed is told when the plane has sealed segments to ship: after a
+	// seal, and at open when recovery finds one unshipped. One call can
+	// stand for several seals, and always follows the latest of them, so the
+	// owner ships every pending segment on each call, as Ship does. The ship
 	// itself runs when its owner calls Ship. Ignored when Ship is false.
 	OnSealed func()
 
@@ -100,6 +110,9 @@ func (c *Config) defaults() {
 func (pc PlaneConfig) withDefaults() PlaneConfig {
 	if pc.SealBytes <= 0 {
 		pc.SealBytes = 64 << 20
+	}
+	if pc.SealBlocks <= 0 || pc.SealBlocks > datamodel.MaxSlices {
+		pc.SealBlocks = datamodel.MaxSlices
 	}
 	if pc.SealAge <= 0 {
 		pc.SealAge = 5 * time.Second
