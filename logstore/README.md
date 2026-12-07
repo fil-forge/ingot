@@ -266,6 +266,7 @@ func (m *Manager) OnSealed(fn func(bucket string))
 
 type PlaneConfig struct {
     SealBytes int64         // open-segment CAR size threshold (0 -> 64 MiB)
+    SealBlocks int          // most blocks one segment holds (0, or more than an index lists -> 131,072)
     SealAge   time.Duration // max open age before sealing (0 -> 5s); ticker paces at SealAge/4
     Ship      bool          // false -> never ship, retained forever
     Flush     FlushFunc     // ships one sealed CAR; set by the Manager from FlushFor
