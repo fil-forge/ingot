@@ -3,6 +3,7 @@ package s3frontend
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -157,6 +158,16 @@ func takeBucketLease(t *testing.T, mem *testStore, space did.DID) {
 	assert.Equal(t, int64(1), tag.RowsAffected(), "take the lease: rows")
 }
 
+// requireWaitEnded requires that err is how a caller's wait for a task that
+// can no longer commit ends: its own deadline, or the task's expiry, which
+// the runner sets from that deadline and may report first.
+func requireWaitEnded(t *testing.T, err error, msg string) {
+	t.Helper()
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, taskrunner.ErrExpired) {
+		require.FailNowf(t, msg, "got %v, want the deadline or the task's expiry", err)
+	}
+}
+
 // A create whose task loses its lease before the commit records no bucket:
 // the row goes with the task's commit, which never lands.
 func TestACreateWhoseCommitFailsRecordsNoBucket(t *testing.T) {
@@ -177,7 +188,7 @@ func TestACreateWhoseCommitFailsRecordsNoBucket(t *testing.T) {
 	defer cancel()
 	create := &bucketqueue.BucketCreateTask{Name: "orphan", Tenant: st.Tenant.String()}
 	err = runBucketTaskRaw(wait, mem, space, bucketqueue.CreateAction, create)
-	require.ErrorIs(t, err, context.DeadlineExceeded, "a create whose lease was taken over")
+	requireWaitEnded(t, err, "a create whose lease was taken over")
 	_, err = mem.Get(ctx, "orphan")
 	require.ErrorIs(t, err, registry.ErrNotFound, "the bucket after a create whose commit never landed")
 }
