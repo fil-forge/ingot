@@ -20,6 +20,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"github.com/fil-forge/ingot/blockstore"
+	"github.com/fil-forge/libforge/blobindex/datamodel"
 )
 
 // fakeMeta is an in-memory Meta implementation for tests. It keeps
@@ -1107,4 +1108,207 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		require.False(t, time.Now().After(deadline), "timed out waiting for %s", what)
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// TestSealAtBlockLimit: a segment already holding blocks seals before a batch
+// that would take it past SealBlocks, so the batch lands in a new segment. A
+// batch of more than SealBlocks blocks stays whole.
+func TestSealAtBlockLimit(t *testing.T) {
+	ctx := context.Background()
+	meta := newFakeMeta()
+	reported := &atomicCounter{}
+	s, err := Open(ctx, Config{
+		Dir:  t.TempDir(),
+		Meta: meta,
+		Catalog: PlaneConfig{SealBytes: 1 << 30, SealBlocks: 4, SealAge: time.Hour, Ship: true,
+			Flush:    func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil },
+			OnSealed: func() { reported.add(1) }},
+		Logger: zaptest.NewLogger(t),
+	})
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = s.Close(ctx) })
+
+	n := 0
+	appendBatch := func(blocks []block.Block) uint64 {
+		t.Helper()
+		n++
+		seq, err := s.AppendBatch(ctx, blocks, blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, fmt.Sprintf("limit-%d", n))})
+		require.NoError(t, err, "append")
+		return seq
+	}
+	var all []block.Block
+	appendBlocks := func(count int) uint64 {
+		t.Helper()
+		blocks := make([]block.Block, count)
+		for i := range blocks {
+			blocks[i] = makeBlock(t, []byte(fmt.Sprintf("block-limit-%d", len(all)+i)))
+		}
+		all = append(all, blocks...)
+		return appendBatch(blocks)
+	}
+	sealedBlocks := func() []int {
+		s.catalog.catMu.RLock()
+		defer s.catalog.catMu.RUnlock()
+		var out []int
+		for i := len(s.catalog.sealed) - 1; i >= 0; i-- {
+			out = append(out, s.catalog.sealed[i].Blocks())
+		}
+		return out
+	}
+
+	first := appendBlocks(3)
+	require.Empty(t, sealedBlocks(), "3 blocks fit under the limit of 4")
+	// Blocks the segment already holds add nothing to it: 3 + 2 repeats
+	// is still 3.
+	require.Equal(t, first, appendBatch(all[:2]), "a batch of held blocks moved on from the segment")
+	require.Empty(t, sealedBlocks())
+	// 3 + 2 is past the limit: the first segment seals with its 3.
+	second := appendBlocks(2)
+	require.NotEqual(t, first, second, "the batch went into the segment it would have overfilled")
+	require.Equal(t, []int{3}, sealedBlocks())
+	// The owner hears of that seal, from the seal loop.
+	require.Eventually(t, func() bool { return reported.load() > 0 }, 5*time.Second, 10*time.Millisecond, "the seal was not reported")
+	// 2 + 6 is past the limit, and so is the batch of 6 alone: it goes whole
+	// into a segment of its own.
+	third := appendBlocks(6)
+	require.NotEqual(t, second, third)
+	// Reaching the limit also requests a seal, which may already have run.
+	require.Equal(t, []int{3, 2}, sealedBlocks()[:2])
+	// The segment of 6 seals before it takes another block.
+	fourth := appendBlocks(1)
+	require.NotEqual(t, third, fourth)
+	require.Equal(t, []int{3, 2, 6}, sealedBlocks())
+	// A segment that reaches the limit seals without waiting for the next
+	// batch: 1 + 3 is the limit.
+	require.Equal(t, fourth, appendBlocks(3))
+	require.Eventually(t, func() bool { return len(sealedBlocks()) == 4 }, 5*time.Second, 10*time.Millisecond, "a segment at the limit did not seal")
+	require.Equal(t, []int{3, 2, 6, 4}, sealedBlocks())
+}
+
+// TestSealBlocksClampedToIndexLimit: a SealBlocks above what a segment's
+// index can list is brought down to it.
+func TestSealBlocksClampedToIndexLimit(t *testing.T) {
+	require.Equal(t, datamodel.MaxSlices, PlaneConfig{SealBlocks: datamodel.MaxSlices + 1}.withDefaults().SealBlocks)
+	require.Equal(t, 4, PlaneConfig{SealBlocks: 4}.withDefaults().SealBlocks)
+}
+
+// TestAppendRefusesBatchPastIndexLimit: a batch of more distinct blocks than
+// one segment's index can list is refused before anything is written, and
+// one made that long only by repeats is taken.
+func TestAppendRefusesBatchPastIndexLimit(t *testing.T) {
+	ctx := context.Background()
+	s, meta, _ := newTestStore(t, 1<<30, time.Hour, 6)
+
+	blocks := make([]block.Block, datamodel.MaxSlices+1)
+	for i := range blocks {
+		blocks[i] = makeBlock(t, []byte(fmt.Sprintf("past-limit-%d", i)))
+	}
+	root := blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, "past-limit")}
+	_, err := s.AppendBatch(ctx, blocks, root)
+	require.ErrorIs(t, err, ErrBatchTooLarge)
+	rows, err := meta.ListSegments(ctx, blockstore.PlaneCatalog, "")
+	require.NoError(t, err, "ListSegments")
+	require.Empty(t, rows, "the refused batch opened a segment")
+
+	blocks[len(blocks)-1] = blocks[0]
+	_, err = s.AppendBatch(ctx, blocks, root)
+	require.NoError(t, err, "a batch of MaxSlices distinct blocks")
+}
+
+// openStoreSealingAt opens a store whose segments seal only on block count,
+// at limit, and that ships only when the test calls Ship.
+func openStoreSealingAt(t *testing.T, limit int) (*Store, *fakeMeta) {
+	t.Helper()
+	ctx := context.Background()
+	meta := newFakeMeta()
+	s, err := Open(ctx, Config{
+		Dir:  t.TempDir(),
+		Meta: meta,
+		Catalog: PlaneConfig{SealBytes: 1 << 30, SealBlocks: limit, SealAge: time.Hour, Ship: true,
+			Flush: func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil }},
+		Logger: zaptest.NewLogger(t),
+	})
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = s.Close(ctx) })
+	return s, meta
+}
+
+// appendNamed appends count new blocks, named for name, as one batch.
+func appendNamed(ctx context.Context, t *testing.T, s *Store, name string, count int) ([]block.Block, uint64, error) {
+	t.Helper()
+	blocks := make([]block.Block, count)
+	for i := range blocks {
+		blocks[i] = makeBlock(t, []byte(fmt.Sprintf("%s-%d", name, i)))
+	}
+	seq, err := s.AppendBatch(ctx, blocks, blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, name)})
+	return blocks, seq, err
+}
+
+// TestAppendFailsWhenTheFullSegmentCannotFreeze: a batch that would carry
+// the open segment past SealBlocks fails when that segment cannot freeze,
+// and writes nothing. The segment stays open, and the batch goes into a new
+// one once the segment can seal.
+func TestAppendFailsWhenTheFullSegmentCannotFreeze(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openStoreSealingAt(t, 4)
+
+	held, first, err := appendNamed(ctx, t, s, "held", 3)
+	require.NoError(t, err, "append")
+	s.catalog.catMu.RLock()
+	open := s.catalog.open
+	s.catalog.catMu.RUnlock()
+	// A freeze hashes the CAR by its path, so it fails while the file is
+	// under another name.
+	away := open.CARPath() + ".away"
+	require.NoError(t, os.Rename(open.CARPath(), away))
+
+	refused, _, err := appendNamed(ctx, t, s, "over", 2)
+	require.Error(t, err, "append past the limit while the segment cannot freeze")
+	require.Equal(t, StateOpen, open.State(), "the segment that failed to freeze")
+	require.Equal(t, 3, open.Blocks(), "the failed batch reached the segment")
+	_, err = s.Get(ctx, refused[0].Cid())
+	require.ErrorIs(t, err, blockstore.ErrNotFound, "a block of the failed batch")
+	got, err := s.Get(ctx, held[0].Cid())
+	require.NoError(t, err, "a block the segment held before the failure")
+	require.Equal(t, held[0].RawData(), got.RawData())
+
+	require.NoError(t, os.Rename(away, open.CARPath()))
+	_, second, err := appendNamed(ctx, t, s, "over", 2)
+	require.NoError(t, err, "append once the segment can freeze")
+	require.NotEqual(t, first, second, "the batch went into the segment it would have overfilled")
+	require.Equal(t, StateSealed, open.State())
+	require.Equal(t, 3, open.Blocks())
+}
+
+// TestAppendGoesOnWhenTheFullSegmentsSealIsNotRecorded: a batch that would
+// carry the open segment past SealBlocks still lands, in a new segment, when
+// the full segment froze but its seal was not recorded. The ship of the full
+// segment records the seal first.
+func TestAppendGoesOnWhenTheFullSegmentsSealIsNotRecorded(t *testing.T) {
+	ctx := context.Background()
+	s, meta := openStoreSealingAt(t, 4)
+
+	_, first, err := appendNamed(ctx, t, s, "held", 3)
+	require.NoError(t, err, "append")
+	meta.mu.Lock()
+	meta.failSeals = 1
+	meta.mu.Unlock()
+
+	over, second, err := appendNamed(ctx, t, s, "over", 2)
+	require.NoError(t, err, "append past the limit while the seal cannot be recorded")
+	require.NotEqual(t, first, second, "the batch went into the segment it would have overfilled")
+	got, err := s.Get(ctx, over[0].Cid())
+	require.NoError(t, err, "a block of the batch")
+	require.Equal(t, over[0].RawData(), got.RawData())
+	meta.mu.Lock()
+	require.Equal(t, 0, meta.failSeals, "the seal was not tried")
+	require.Equal(t, StateOpen, meta.segments[first].State, "the row of the segment whose seal failed")
+	meta.mu.Unlock()
+
+	require.NoError(t, s.Ship(ctx, &metaWrites{m: meta}), "Ship")
+	meta.mu.Lock()
+	defer meta.mu.Unlock()
+	require.Len(t, meta.shipped, 1)
+	require.Equal(t, first, meta.shipped[0].seq)
+	require.True(t, meta.shipped[0].rowSealed, "segment %d shipped while its row wasn't stamped sealed", first)
 }

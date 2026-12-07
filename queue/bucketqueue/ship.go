@@ -20,7 +20,7 @@ import (
 // bucket's subject, so it never runs beside a commit: a commit journals its
 // blocks under the segment it appended to, and the ship of that segment
 // drops them, without a lock between the two. The log seals on its own
-// trigger and reports each seal (QueueShip, which New hands the log as its
+// trigger and reports its seals, one report covering one or more (QueueShip, which New hands the log as its
 // SealReporter callback), and a ship ships every sealed
 // segment still unshipped, oldest first, checkpointing each segment's stamp
 // on the task before it ships the next. The ship's authority is the one the

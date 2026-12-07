@@ -178,7 +178,7 @@ Internal:
   on its own terms with one of a fixed set of errors; `.create`,
   `.set-versioning`, `.set-object-lock-config`, `.set-tagging`,
   `.set-cors`, `.set-encryption`, `.close`, `.admit-upload` and `.delete`;
-  `.ship`, queued on each seal), `multipartqueue`
+  `.ship`, queued when a segment seals), `multipartqueue`
   (`queue-multipart-upload`, every change to a multipart upload: its create,
   parts, accept, Complete, abort and reap; the accept queues a
   `queue-space-shard.accept` per parked blob, which concludes it while the

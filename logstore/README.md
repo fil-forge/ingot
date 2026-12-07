@@ -71,7 +71,7 @@ sequenceDiagram
     S-->>C: the segment's seq (licenses the commit's root advance)
     C->>DB: with the task's commit: journal the batch's blocks under the segment<br/>(none once it has shipped), guarded root advance: one tx
 
-    Note over S,FS: seal when size >= SealBytes or age >= SealAge<br/>(also at Close, and recovery force-seals)
+    Note over S,FS: seal when size >= SealBytes, blocks >= SealBlocks or age >= SealAge<br/>(also before a batch that would pass SealBlocks, at Close, and recovery force-seals)
     S->>FS: freeze: fsync, hash CAR, open it read-only, close the write fd
     S->>FS: record: write .idx (tmp + fsync, rename, fsync dir)
     S->>DB: record: MarkSegmentSealed(size, sha256, op-roots) in one tx
@@ -94,8 +94,8 @@ A batch may be empty of blocks: an MST mutation can produce a new root that
 points only at nodes already materialized in a prior segment, so `AppendBatch`
 is called with the op-root alone.
 
-The log seals on its own trigger and reports each seal to the callback its
-owner sets with `Manager.OnSealed`, holding the seals reported before then,
+The log seals on its own trigger and reports its seals to the callback its
+owner sets with `Manager.OnSealed` (one report can cover several seals), holding the seals reported before then,
 those of the buckets the open recovered among them. The owner, the bucket
 queue (`bucketqueue.Queue.QueueShip`, which hands itself to the log when it
 is built), queues a `queue-bucket.ship` on
@@ -266,10 +266,11 @@ func (m *Manager) OnSealed(fn func(bucket string))
 
 type PlaneConfig struct {
     SealBytes int64         // open-segment CAR size threshold (0 -> 64 MiB)
+    SealBlocks int          // most blocks one segment holds (0, or more than an index lists -> 131,072)
     SealAge   time.Duration // max open age before sealing (0 -> 5s); ticker paces at SealAge/4
     Ship      bool          // false -> never ship, retained forever
     Flush     FlushFunc     // ships one sealed CAR; set by the Manager from FlushFor
-    OnSealed  func()        // told after each seal, and at open for any segment left unshipped
+    OnSealed  func()        // told after a seal, and at open for any segment left unshipped; one call can cover several seals
     Retain    int           // shipped CARs kept locally (0 -> 6); ignored when !Ship
 }
 ```
