@@ -447,6 +447,8 @@ sequenceDiagram
                 LC-->>LY: provider URL + whole-blob range
             else inner block via shard_inclusions
                 LC-->>LY: shard location + inclusive byte range
+            else a stripe's piece via stripe_pieces (by the piece's digest)
+                LC-->>LY: the piece's provider URL, open-ended range
             end
             LY->>P: content/retrieve (UCAN, audience = the commitment's provider,<br/>proofs from reqscope.ProofStore#59;<br/>narrowed to the ciphertext span for an encrypted blob)
             P-->>LY: ranged bytes, length-checked
@@ -463,6 +465,9 @@ sequenceDiagram
   the `Cached` LRU.
 - The indexer-backed locator (`blockstore/locator`) compiles but is never
   injected; `module.go` always wires `LocalLocator`.
+- A body stored as stripes stops at `readableBody`. The locator's
+  `stripe_pieces` branch serves the read of a stripe's data pieces that
+  CompleteMultipartUpload's re-hash makes.
 - Manifest coordinates are plaintext: blob offsets, `Body.Size`, ETag and
   Content-Length never change with encryption. A blob's digest names the
   stored — for an encrypted blob, ciphertext — bytes; only the per-blob open

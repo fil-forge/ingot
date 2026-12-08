@@ -929,6 +929,8 @@ CREATE TABLE ingot.stripe_pieces (
     put_invocation bytea,                                -- sealed /http/put invocation (sensitive)
     PRIMARY KEY (space, stripe, slot)
 );
+-- A read finds a stripe's piece by the piece's own digest.
+CREATE INDEX stripe_pieces_digest_idx ON ingot.stripe_pieces (space, digest);
 
 -- FEE encryption parameters of each encrypted body blob: exactly the inputs a
 -- range read's decryptor needs, so it can decrypt any span without fetching the
