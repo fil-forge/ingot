@@ -474,6 +474,19 @@ instead: `max_blob_size` may not be below 1 KiB (`config.MinMaxBlobSize`). The 4
 is at least 6.11 MiB. `PartSizes` and `PartChecksums` hold 10,000 entries,
 S3's part limit.
 
+**The stripe list** (`bucket/stripes.go`) is the same list for a body stored
+as erasure coding stripes: `Body.Stripes` holds `[S, offset]` tuples, where S
+is the link of a stripe's record, and its extents are catalog blocks under
+`"/stripeextent/0"`. A manifest whose body is striped is written under its
+own union key, `"/objectmanifest/2"` (`StripedManifest`), whose body holds
+the stripe list and no blob list, so an Ingot that knows only
+`"/objectmanifest/1"` refuses it and no block lists both. A manifest of a
+body of blobs keeps its `"/objectmanifest/1"` encoding. S must be a CIDv1
+DAG-CBOR link with a SHA2-256 digest: `BuildStripeList` refuses any other,
+and the index fails on a stored one. In memory a stripe is a `BlobRef` under
+the multihash of S, so a body's index, claims and references are the same
+code for both.
+
 **Encrypted blobs** (the FilOne encryption design's read side) decrypt inside
 the per-blob open, leaving every other read-path value plaintext: the
 manifest's blob offsets, `Body.Size`, ETag and Content-Length are

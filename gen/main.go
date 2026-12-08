@@ -22,6 +22,10 @@ func main() {
 		bucket.Body{},
 		bucket.BlobList{},
 		bucket.BlobExtentUnion{},
+		bucket.StripeList{},
+		bucket.StripeExtentUnion{},
+		bucket.StripedManifest{},
+		bucket.StripedBody{},
 		bucket.ObjectManifestV0{},
 		bucket.BodyV0{},
 		bucket.BlobRef{},
@@ -70,12 +74,14 @@ func main() {
 	); err != nil {
 		panic(err)
 	}
-	// Tuple-encoded: a blob list's entries, and an extent as a bare array of
-	// them (cbor-gen's transparent tag works in tuple mode only).
+	// Tuple-encoded: a blob or stripe list's entries, and an extent as a bare
+	// array of them (cbor-gen's transparent tag works in tuple mode only).
 	if err := cfg.WriteTupleEncodersToFile("../bucket/cbor_gen_tuple.go", "bucket",
 		bucket.BlobEntry{},
 		bucket.ExtentRef{},
 		bucket.BlobExtent{},
+		bucket.StripeEntry{},
+		bucket.StripeExtent{},
 	); err != nil {
 		panic(err)
 	}

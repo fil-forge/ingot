@@ -95,7 +95,7 @@ func TestObjectValue_RejectsNonUnionBlocks(t *testing.T) {
 	}
 
 	var val ObjectValue
-	err := val.UnmarshalCBOR(bytes.NewReader(encodeUnknown("/objectmanifest/2")))
+	err := val.UnmarshalCBOR(bytes.NewReader(encodeUnknown("/objectmanifest/3")))
 	require.Error(t, err, "future union key: err = %v, want no-known-key rejection", err)
 	require.Contains(t, err.Error(), "no known value-union key", "future union key: err = %v, want no-known-key rejection", err)
 
