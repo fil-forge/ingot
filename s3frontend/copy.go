@@ -110,11 +110,6 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 		return s3response.CopyObjectOutput{}, err
 	}
 	srcMf := srcRv.mf
-	// A copy that pins its source's body reads none of it, and is refused
-	// with the copies that do.
-	if err := readableBody(srcMf.Body); err != nil {
-		return s3response.CopyObjectOutput{}, err
-	}
 	if srcMf.DeleteMarker {
 		if srcVersionID == "" {
 			return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
@@ -293,6 +288,11 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 	if !reingest {
 		if blobs, err = msbucket.ReadBlobRefs(ctx, srcMf.Body.Index(b.read, srcRv.st.Space)); err != nil {
 			return s3response.CopyObjectOutput{}, fmt.Errorf("s3frontend: copy source blobs: %w", err)
+		}
+		if srcMf.Body.Striped() {
+			if stripeRecords, err = b.encodedRecords(ctx, srcRv.st.Space, blobs); err != nil {
+				return s3response.CopyObjectOutput{}, err
+			}
 		}
 		if refs, err = b.pinBlobs(ctx, bucketState, blobs); err != nil {
 			if errors.Is(err, spaceshardqueue.ErrBlobGone) {

@@ -81,9 +81,8 @@ A write splits into two paths:
   region codes: a PutObject or CopyObject body and each multipart part is
   stored as erasure coding stripes through `/stripe/add`, each stripe chunk of 5 MiB or more coded
   into `stripe_k` data pieces and `stripe_m` parity pieces and a smaller one
-  stored as three full copies, and released with `/stripe/remove`. Such a
-  body is written and not yet read: a GET or a copy of it answers
-  NotImplemented.
+  stored as three full copies, and released with `/stripe/remove`. A GET
+  reads such a body from each stripe's data pieces, or from one copy.
 - **The catalog** (the dag-cbor MST nodes and manifests) journals to a local
   per-bucket log, seals into CAR segments by size, block count or age, and
   ships to the bucket's Forge space as a `queue-bucket.ship` task queued when

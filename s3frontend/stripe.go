@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"sync"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/erasure"
@@ -48,16 +49,6 @@ func stripeChunkLimit(k int, maxBlobSize int64) int64 {
 		maxBlobSize = msbucket.DefaultMaxBlobSize
 	}
 	return int64(k) * (maxBlobSize - min(erasure.DefaultCellCap, maxBlobSize/2))
-}
-
-// readableBody refuses a body stored as stripes with NotImplemented: the
-// gateway reads a stripe's stored bytes only to re-hash a multipart
-// upload's parts at its Complete.
-func readableBody(body msbucket.Body) error {
-	if body.Striped() {
-		return s3err.GetAPIError(s3err.ErrNotImplemented)
-	}
-	return nil
 }
 
 // writtenStripe is a stripe whose pieces were sent and not yet concluded.
@@ -198,11 +189,63 @@ func (wb writtenBody) stripeRecords() [][]byte {
 	return out
 }
 
-// recordsByStripe are the records of a body's stripes, by the string of each
-// stripe's digest, the multihash of S. They read the stripes of a multipart
-// upload's parts for its Complete, and nothing else: an object stored as
-// stripes is not read (readableBody).
-type recordsByStripe map[string]stripecmds.Record
+// recordsByStripe are the records of a body's stripes, by the string of
+// each stripe's digest, the multihash of S. A record it does not hold is
+// read from the catalog when catalog is set: an object's stripes are read
+// that way, and a multipart upload's parts, read for its Complete, carry
+// their records with them. A body is read one stripe at a time, so it is not
+// read concurrently.
+type recordsByStripe struct {
+	known   map[string]stripecmds.Record
+	catalog blockstore.Reader
+	space   did.DID
+}
+
+// catalogRecords reads the records of space's stripes from the catalog.
+func catalogRecords(catalog blockstore.Reader, space did.DID) *recordsByStripe {
+	return &recordsByStripe{known: map[string]stripecmds.Record{}, catalog: catalog, space: space}
+}
+
+// get returns the record of the stripe with the given digest.
+func (recs *recordsByStripe) get(ctx context.Context, digest multihash.Multihash) (stripecmds.Record, error) {
+	if rec, ok := recs.known[string(digest)]; ok {
+		return rec, nil
+	}
+	s := msbucket.StripeLink(digest)
+	if recs.catalog == nil {
+		return stripecmds.Record{}, fmt.Errorf("s3frontend: stripe %s has no record; refusing to read it", s)
+	}
+	var rec stripecmds.Record
+	if err := recs.catalog.Get(ctx, recs.space, s, &rec); err != nil {
+		return stripecmds.Record{}, fmt.Errorf("s3frontend: stripe %s record: %w", s, err)
+	}
+	// The catalog is read from the network too: a record that is not S's
+	// would read another stripe's pieces.
+	if got, err := rec.Link(); err != nil || !got.Equals(s) {
+		return stripecmds.Record{}, fmt.Errorf("s3frontend: stripe %s: the catalog holds a record of %s", s, got)
+	}
+	recs.known[string(digest)] = rec
+	return rec, nil
+}
+
+// encodedRecords reads the records of space's stripes from the catalog and
+// encodes them, for a commit that lists the stripes again: a pinned copy's.
+func (b *Backend) encodedRecords(ctx context.Context, space did.DID, stripes msbucket.BlobRefs) ([][]byte, error) {
+	recs := catalogRecords(b.read, space)
+	out := make([][]byte, 0, len(stripes))
+	for _, st := range stripes {
+		rec, err := recs.get(ctx, st.Digest)
+		if err != nil {
+			return nil, err
+		}
+		var raw bytes.Buffer
+		if err := rec.MarshalCBOR(&raw); err != nil {
+			return nil, fmt.Errorf("s3frontend: encode stripe %s record: %w", msbucket.StripeLink(st.Digest), err)
+		}
+		out = append(out, raw.Bytes())
+	}
+	return out, nil
+}
 
 // stripeSize is the length of the stored bytes of the stripe rec records.
 func stripeSize(rec stripecmds.Record) int64 {
@@ -215,7 +258,7 @@ func stripeSize(rec stripecmds.Record) int64 {
 // stripeBodyOpener is bodyOpener for a body of stripes, given their encoded
 // records. A stripe the records do not cover is not read.
 func (b *Backend) stripeBodyOpener(ctx context.Context, space did.DID, stripes msbucket.BlobIndex, records [][]byte, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
-	recs := make(recordsByStripe, len(records))
+	recs := &recordsByStripe{known: make(map[string]stripecmds.Record, len(records))}
 	for _, raw := range records {
 		var rec stripecmds.Record
 		if err := rec.UnmarshalCBOR(bytes.NewReader(raw)); err != nil {
@@ -225,7 +268,7 @@ func (b *Backend) stripeBodyOpener(ctx context.Context, space did.DID, stripes m
 		if err != nil {
 			return nil, fmt.Errorf("s3frontend: stripe record: %w", err)
 		}
-		recs[string(s.Hash())] = rec
+		recs.known[string(s.Hash())] = rec
 	}
 	return b.rangeOpener(ctx, space, stripes, recs, plaintext, start, end)
 }
@@ -235,10 +278,10 @@ func (b *Backend) stripeBodyOpener(ctx context.Context, space did.DID, stripes m
 // from one copy of a stripe of copies. Each piece is read by its own digest,
 // which the read tier locates at the node that holds it. A piece that cannot
 // be opened fails the read: nothing is rebuilt from parity.
-func (recs recordsByStripe) open(ctx context.Context, read blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64) (io.ReadCloser, error) {
-	st, ok := recs[string(digest)]
-	if !ok {
-		return nil, fmt.Errorf("s3frontend: stripe %s has no record; refusing to read it", msbucket.StripeLink(digest))
+func (recs *recordsByStripe) open(ctx context.Context, read blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64) (io.ReadCloser, error) {
+	st, err := recs.get(ctx, digest)
+	if err != nil {
+		return nil, err
 	}
 	rs := st.ReedSolomon
 	if rs == nil {
@@ -256,19 +299,33 @@ func (recs recordsByStripe) open(ctx context.Context, read blockstore.BlobReader
 	if err != nil {
 		return nil, fmt.Errorf("s3frontend: stripe %s: %w", msbucket.StripeLink(digest), err)
 	}
+	// The data pieces' ranges are opened in parallel, each a request to its
+	// own node.
 	readers := make([]io.Reader, len(ranges))
 	var opened pieceReads
+	errs := make([]error, len(ranges))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for slot, rg := range ranges {
 		if rg.Length == 0 {
 			continue
 		}
-		rc, err := blockstore.OpenBlobRangeOf(ctx, read, space, rs.Pieces[slot], int64(rg.Offset), int64(rg.Offset+rg.Length-1))
-		if err != nil {
-			_ = opened.Close()
-			return nil, fmt.Errorf("s3frontend: stripe piece %d of %s: %w", slot, msbucket.StripeLink(digest), err)
-		}
-		readers[slot] = rc
-		opened = append(opened, rc)
+		wg.Go(func() {
+			rc, err := blockstore.OpenBlobRangeOf(ctx, read, space, rs.Pieces[slot], int64(rg.Offset), int64(rg.Offset+rg.Length-1))
+			if err != nil {
+				errs[slot] = fmt.Errorf("s3frontend: stripe piece %d of %s: %w", slot, msbucket.StripeLink(digest), err)
+				return
+			}
+			mu.Lock()
+			readers[slot] = rc
+			opened = append(opened, rc)
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		_ = opened.Close()
+		return nil, err
 	}
 	span, err := layout.NewRangeReader(off, length, readers)
 	if err != nil {
@@ -300,7 +357,7 @@ func (p pieceReads) Close() error {
 // whose stored bytes are their plaintext.
 type plainStripeOpener struct {
 	read    blockstore.BlobReader
-	stripes recordsByStripe
+	stripes *recordsByStripe
 }
 
 func (o plainStripeOpener) OpenBlobRange(ctx context.Context, space did.DID, ref msbucket.BlobRef, start, end int64) (io.ReadCloser, error) {
