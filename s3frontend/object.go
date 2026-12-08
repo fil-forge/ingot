@@ -220,7 +220,7 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 	// INGEST (no lock): stream the body → coarse-split into blobs → stream
 	// each to its provider (allocate→PUT→accept). A 200 means every body blob is durable and accepted before the manifest
 	// that references it is committed (docs/architecture.md §7.1).
-	bodyRec, blobs, refs, err := b.ingestBody(ctx, bucketState, bodyReader, declaredLength(input.ContentLength), clientProvidedBodyMD5(ctx, spec, hr), plaintext)
+	body, refs, err := b.ingestBody(ctx, bucketState, bodyReader, declaredLength(input.ContentLength), clientProvidedBodyMD5(ctx, spec, hr), plaintext)
 	if err != nil {
 		// A checksum/digest mismatch surfaces from the HashReader. BadDigestError,
 		// InvalidDigestError, and ContentSHA256MismatchError embed APIError but are
@@ -259,8 +259,8 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 		Key:                     key,
 		ContentType:             contentType,
 		Created:                 time.Now().Unix(),
-		Body:                    bodyRec,
-		ETag:                    hex.EncodeToString(bodyRec.MD5),
+		Body:                    body.Body,
+		ETag:                    hex.EncodeToString(body.MD5),
 		ChecksumAlgorithm:       ckAlgo,
 		Checksum:                ckVal,
 		ChecksumType:            string(types.ChecksumTypeFullObject),
@@ -273,7 +273,7 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 		Metadata:                input.Metadata,
 		Plaintext:               plaintext,
 	}
-	put := &bucketqueue.PutChange{Manifest: mf, HasBlobs: blobs != nil, Blobs: blobs, Refs: blobRefTasks(refs), InitState: initState}
+	put := &bucketqueue.PutChange{Manifest: mf, HasBlobs: body.Blobs != nil, Blobs: body.Blobs, StripeRecords: body.stripeRecords(), Refs: blobRefTasks(refs), InitState: initState}
 	if input.IfMatch != nil {
 		put.HasIfMatch, put.IfMatch = true, *input.IfMatch
 	}
@@ -305,12 +305,15 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 // ingestBody streams an object body off-lock: it coarse-splits into blobs,
 // streams each to its provider (SplitSizedBody), and runs each blob's
 // queue-space-shard.add, which concludes it, records its location and intent
-// and takes the write's pending reference to it. It returns the Body the
-// manifest will pin, its blobs, which the commit writes into the manifest,
+// and takes the write's pending reference to it. It returns the body, with
+// the Body the manifest will pin and the blobs the commit writes into it,
 // and the references, by string(digest), which the commit's claims take
 // over. A zero-byte body has no blobs and uploads nothing. A non-nil md5Src
 // is where the body's MD5 comes from instead of ingest's own pass (see
 // bodyMD5Source); ingest reads it after the body and stamps it onto Body.MD5.
+//
+// In a region that codes the body is stored as stripes (writeStripe): its
+// blobs name them, and the commit also writes their records.
 //
 // On any error the blobs already streamed are left for the provider's
 // expiry, and the references already taken for their expiry; no manifest is
@@ -318,17 +321,17 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 //
 // size is the body's declared length (see splitBody); plaintext stores the
 // body as received (see storesPlaintext).
-func (b *Backend) ingestBody(ctx context.Context, bucket *registry.State, r io.Reader, size int64, md5Src bodyMD5Source, plaintext bool) (msbucket.Body, msbucket.BlobRefs, map[string]taskrunner.TaskID, error) {
-	body, err := b.splitBody(ctx, bucket.Space, r, size, md5Src, plaintext, !b.dropAcceptedBodies)
+func (b *Backend) ingestBody(ctx context.Context, bucket *registry.State, r io.Reader, size int64, md5Src bodyMD5Source, plaintext bool) (writtenBody, map[string]taskrunner.TaskID, error) {
+	body, err := b.splitBody(ctx, bucket.Space, r, size, md5Src, plaintext, !b.dropAcceptedBodies, b.stripeK > 0)
 	if err != nil {
-		return msbucket.Body{}, nil, nil, err
+		return writtenBody{}, nil, err
 	}
 	defer body.done()
 	refs, err := b.concludeBody(ctx, bucket.Name, bucket.Space, body)
 	if err != nil {
-		return msbucket.Body{}, nil, nil, err
+		return writtenBody{}, nil, err
 	}
-	return body.Body, body.Blobs, refs, nil
+	return body, refs, nil
 }
 
 // writtenBody is a body split and streamed, with the uploads its blobs went
@@ -344,6 +347,9 @@ type writtenBody struct {
 	// locals are the blobs' copies in the cache, not yet adopted, by
 	// string(digest).
 	locals map[string]*blockstore.TempBlob
+	// stripes are the stripes of a body stored as stripes, by the string of
+	// each S's multihash, which is the digest Blobs names it by.
+	stripes map[string]*writtenStripe
 }
 
 // done discards the copies not adopted.
@@ -384,9 +390,10 @@ func declaredLength(n *int64) int64 {
 //
 // size is the body's declared length; a body that turns out a different
 // length fails. cache tees each blob into the cache, for the write to adopt
-// once the provider holds it. opts are passed through to the split (a part
-// skips the whole-body tree).
-func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, size int64, md5Src bodyMD5Source, plaintext, cache bool, opts ...msbucket.SplitOption) (_ writtenBody, err error) {
+// once the provider holds it. stripes stores each piece of the split as a
+// stripe, of which no local copy is kept. opts are passed through to the
+// split (a part skips the whole-body tree).
+func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, size int64, md5Src bodyMD5Source, plaintext, cache, stripes bool, opts ...msbucket.SplitOption) (_ writtenBody, err error) {
 	// The span covers receiving the body (it streams in from the client as
 	// SplitSizedBody reads it), encrypting it and sending it to its
 	// providers; the body.received event marks where the client finished
@@ -426,7 +433,12 @@ func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, siz
 	if md5Src != nil {
 		splitOpts = append(splitOpts, msbucket.WithoutMD5())
 	}
-	body, blobs, err := msbucket.SplitSizedBody(ctx, enc, r, size, b.maxBlobSize, splitOpts...)
+	maxPiece := b.maxBlobSize
+	if stripes {
+		enc.stripes, enc.stripeK, enc.stripeM = b.stripes, b.stripeK, b.stripeM
+		maxPiece = stripeChunkLimit(b.stripeK, b.maxBlobSize)
+	}
+	body, blobs, err := msbucket.SplitSizedBody(ctx, enc, r, size, maxPiece, splitOpts...)
 	switch {
 	case errors.Is(err, msbucket.ErrBodyShort):
 		return writtenBody{}, s3err.GetAPIError(s3err.ErrIncompleteBody)
@@ -468,7 +480,7 @@ func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, siz
 			return writtenBody{}, fmt.Errorf("record encryption params: %w", err)
 		}
 	}
-	return writtenBody{Body: body, Blobs: blobs, streamed: enc.streamed(), sizes: sizes, locals: enc.locals()}, nil
+	return writtenBody{Body: body, Blobs: blobs, streamed: enc.streamed(), sizes: sizes, locals: enc.locals(), stripes: enc.writtenStripes()}, nil
 }
 
 // concludeBody runs the queue-space-shard.add of each blob of a body written
@@ -478,7 +490,8 @@ func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, siz
 // allocation given up: concluding it would make the upload service return an
 // accept receipt with no fresh location commitment, which the edge client
 // (correctly) rejects. Each blob's local copy moves into the cache once the
-// provider holds it.
+// provider holds it. A stripe's add concludes its pieces' puts, whether or
+// not the space holds the stripe already.
 func (b *Backend) concludeBody(ctx context.Context, bucket string, space did.DID, body writtenBody) (map[string]taskrunner.TaskID, error) {
 	release := b.releaseAuthority(ctx, space)
 	refs := make(map[string]taskrunner.TaskID, len(body.Blobs))
@@ -487,6 +500,14 @@ func (b *Backend) concludeBody(ctx context.Context, bucket string, space did.DID
 	for _, blob := range body.Blobs {
 		k := string(blob.Digest)
 		if _, ok := refs[k]; ok {
+			continue
+		}
+		if st := body.stripes[k]; st != nil {
+			ref, err := b.addStripe(ctx, space, bucket, blob.Digest, body.sizes[k], st.pieces, release)
+			if err != nil {
+				return nil, err
+			}
+			refs[k] = ref
 			continue
 		}
 		sb := body.streamed[k]
@@ -915,6 +936,9 @@ func (b *Backend) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.
 	readStart, readEnd := int64(0), objSize-1
 	if isRange {
 		readStart, readEnd = startOffset, startOffset+length-1
+	}
+	if err := readableBody(mf.Body); err != nil {
+		return nil, err
 	}
 	blobs := mf.Body.Index(b.read, st.Space)
 	opener, err := b.bodyOpener(ctx, st.Space, blobs, mf.Plaintext, readStart, readEnd)

@@ -130,7 +130,9 @@ Internal:
   `backend.go`, `stream.go` (each body blob streams to its
   provider as the body arrives, teeing an object's bytes into the cache; a
   failed stream fails the request and aborts its allocation, and an
-  allocation a dead request leaves is expired by the provider).
+  allocation a dead request leaves is expired by the provider), `stripe.go`
+  (in a region that codes, each piece of a PutObject or CopyObject body is
+  stored as a stripe instead: coded from 5 MiB, three copies under it).
 - **`bucketop/`** — `Coordinator`/`Tx`: per-bucket write transaction
   (snapshot root, staging buffer, `Mark`/`Restore` per change, `Append`:
   one fsynced batch to the log). It takes no lock: the bucket's
@@ -381,15 +383,17 @@ Internal:
 | `registry.Registry` + the store seams + `logstore.Meta` | `*registry.Postgres` (all of them) | (same, on a database per test) |
 | `locator.Locator` | `registry.LocalLocator` | (indexer-backed locator exists, unwired) |
 | `uploader.{Uploader,StreamingBodyUploader,DeferredBodyUploader,BlobRemover,AuthorityCapturer}` | `uploader.Forge` | `testfakes.NopUploader` |
+| `uploader.StripeUploader` + `registry.StripeStore` (a region that codes) | `uploader.Forge`, `*registry.Postgres` | (none; optional in `ServerModule`) |
 
 ## fx module
 
 - **`ServerModule`** (composable core) — consumes `ServerConfig`,
   `*zap.Logger`, the `*taskrunner.Runner`, the agent `identity.Identity`, and
-  the collaborator seams (`blockstore.BlockReader`; the five `uploader`
-  seams; `bucketauthority.BucketAuthority`; `registry.Registry` plus the
+  the collaborator seams (`blockstore.BlockReader`; the six `uploader`
+  seams, `StripeUploader` optional; `bucketauthority.BucketAuthority`; `registry.Registry` plus the
   intent/location/inclusion/blob-ref/GC/multipart/park/encryption-params
-  stores; `logstore.Meta`; `auth.IAMService`; `regionkey.Provider`;
+  stores and, optionally, `registry.StripeStore` (both optional ones are
+  required in a region that codes); `logstore.Meta`; `auth.IAMService`; `regionkey.Provider`;
   `tenantkey.Source`; optionally `registry.CatalogUsageStore`, and
   `registry.EgressUsageStore` with `usage.Reporter`, which together turn on
   usage reporting) + a
@@ -417,6 +421,8 @@ field, so each has a variable whether or not the YAML names it). Key fields:
 `Enabled`, `Addr` (default `0.0.0.0:8080`), `DataDir`, `Region` (default
 `us-east-1`), `MaxBlobSize` (0 → `bucket.DefaultMaxBlobSize`; at least
 1 KiB, and its encrypted envelope must fit piri's blob ceiling),
+`StripeK` and `StripeM` (the scheme setting, both 0 by default; set, the
+region codes and stores bodies as erasure coding stripes),
 `MultipartRehashBudget` (0 → 5 GiB; the re-read Complete allows for non-final
 parts hashed at a wrong assumed offset, past which Complete is refused with
 InvalidPartLayout; the final part is always re-hashed),

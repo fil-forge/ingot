@@ -500,7 +500,7 @@ func TestStripeAddReportsARefusalThatOnlyAConfigurationChangeCures(t *testing.T)
 	}
 }
 
-func TestStripeAddDoesNotReportARefusalARetryMayCureAsUnplaceable(t *testing.T) {
+func TestStripeAddReportsNodesThatCannotTakeAPieceNowAsUnavailableNotUnplaceable(t *testing.T) {
 	c, fake, space := stripeFixture(t)
 	fake.addFailure = "CandidateUnavailable" // every candidate node is down for now
 
@@ -508,4 +508,5 @@ func TestStripeAddDoesNotReportARefusalARetryMayCureAsUnplaceable(t *testing.T) 
 
 	require.Error(t, err)
 	require.False(t, IsStripeUnplaceable(err), "%v", err)
+	require.True(t, IsStripeCandidateUnavailable(err), "%v", err)
 }

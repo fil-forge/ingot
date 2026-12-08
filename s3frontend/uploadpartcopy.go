@@ -137,6 +137,9 @@ func (b *Backend) openCopySource(ctx context.Context, src *resolvedVersion, star
 	if end < start {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
+	if err := readableBody(src.mf.Body); err != nil {
+		return nil, err
+	}
 	blobs := src.mf.Body.Index(b.read, src.st.Space)
 	opener, err := b.bodyOpener(ctx, src.st.Space, blobs, src.mf.Plaintext, start, end)
 	if err != nil {
