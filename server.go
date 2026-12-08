@@ -697,6 +697,9 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 		}); err != nil {
 			return blockstore.SegmentBlob{}, fmt.Errorf("record segment %d %s location for %q: %w", seg.Seq(), plane, bucket, err)
 		}
+		if err := putCopies(ctx, locations, st.Space, sha, carLoc); err != nil {
+			return blockstore.SegmentBlob{}, fmt.Errorf("record segment %d %s copies for %q: %w", seg.Seq(), plane, bucket, err)
+		}
 		incs := make([]registry.BlobInclusion, 0, len(positions))
 		for c, loc := range positions {
 			incs = append(incs, registry.BlobInclusion{
@@ -712,6 +715,20 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 		}
 		return blockstore.SegmentBlob{Digest: index.Digest, Size: index.Size}, nil
 	}
+}
+
+// putCopies records where each copy of a catalog blob stored as copies is,
+// as the pieces of its stripe, so a read fails over from one copy to the
+// next. A blob stored whole has none.
+func putCopies(ctx context.Context, locations registry.LocationStore, space did.DID, digest multihash.Multihash, loc uploader.BlobLocation) error {
+	if len(loc.Copies) == 0 {
+		return nil
+	}
+	pieces := make([]registry.StripePiece, len(loc.Copies))
+	for slot, c := range loc.Copies {
+		pieces[slot] = registry.StripePiece{Slot: slot, Digest: digest, Provider: c.Provider, URL: c.URL}
+	}
+	return locations.PutStripePieces(ctx, space, loc.Stripe, pieces)
 }
 
 // buildS3API constructs the versitygw S3ApiServer with the wiring ingot

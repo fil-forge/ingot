@@ -365,9 +365,8 @@ func (u *Forge) SubmitShard(ctx context.Context, plane blockstore.Plane, space d
 }
 
 // storeCopies stores size bytes of content, whose digest is digest, as a
-// stripe of CatalogCopies copies, and returns where the first copy is.
-// shortcut: the other copies' locations are not recorded; the read story
-// (sc-1587) needs them to fail over to another copy.
+// stripe of CatalogCopies copies, and returns where the first copy is, with
+// every copy's location in Copies.
 func (u *Forge) storeCopies(ctx context.Context, space did.DID, content io.ReaderAt, digest multihash.Multihash, size int64, store ucanlib.ProofStore) (BlobLocation, error) {
 	accepted, err := u.client.StoreCopies(ctx, space, content, digest, uint64(size), CatalogCopies,
 		forgeclient.WithPutClient(u.putClient),
@@ -376,7 +375,15 @@ func (u *Forge) storeCopies(ctx context.Context, space did.DID, content io.Reade
 	if err != nil {
 		return BlobLocation{}, err
 	}
-	return locationFromAdded(forgeclient.AddedBlob{Digest: digest, Size: uint64(size), Location: accepted.Locations[0]})
+	copies := make([]BlobLocation, len(accepted.Locations))
+	for i, inv := range accepted.Locations {
+		if copies[i], err = locationFromAdded(forgeclient.AddedBlob{Digest: digest, Size: uint64(size), Location: inv}); err != nil {
+			return BlobLocation{}, err
+		}
+	}
+	loc := copies[0]
+	loc.Stripe, loc.Copies = accepted.Stripe.Hash(), copies
+	return loc, nil
 }
 
 // shardIndexBlob builds the 1-shard sharded-dag-index blob for shard (inner
