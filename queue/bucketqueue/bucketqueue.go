@@ -56,6 +56,12 @@ type Deps struct {
 	Sessions SessionLister
 	// Remover releases a deleted bucket's catalog segments from its space.
 	Remover uploader.BlobRemover
+	// CatalogStripes removes the stripes a deleted bucket's catalog segments
+	// and index blobs are stored as, each named on its segment's row. It is
+	// wired whether or not the region codes, since rows written while it
+	// coded name stripes. Nil fails the delete of a bucket whose rows name
+	// any.
+	CatalogStripes uploader.StripeUploader
 	// Buckets deletes a bucket's space.
 	Buckets bucketauthority.BucketAuthority
 	// Authority lends a delete's request authority to the tasks it drains.
@@ -87,21 +93,22 @@ type SessionLister interface {
 // Queue is the queue-bucket queue: every change to a bucket, its objects,
 // its settings and its life, one at a time on the bucket's subject.
 type Queue struct {
-	runner       *taskrunner.Runner
-	reg          registry.Registry
-	txns         *bucketop.Coordinator
-	read         blockstore.ReadStore
-	log          blockstore.Log
-	sessions     SessionLister
-	remover      uploader.BlobRemover
-	buckets      bucketauthority.BucketAuthority
-	proofs       *authority.Resolver
-	blobs        *spaceshardqueue.Queue
-	stripes      *spacestripequeue.Queue
-	releaseGrace time.Duration
-	blobList     msbucket.BlobListSizes
-	logger       *zap.Logger
-	ships        ships
+	runner         *taskrunner.Runner
+	reg            registry.Registry
+	txns           *bucketop.Coordinator
+	read           blockstore.ReadStore
+	log            blockstore.Log
+	sessions       SessionLister
+	remover        uploader.BlobRemover
+	catalogStripes uploader.StripeUploader
+	buckets        bucketauthority.BucketAuthority
+	proofs         *authority.Resolver
+	blobs          *spaceshardqueue.Queue
+	stripes        *spacestripequeue.Queue
+	releaseGrace   time.Duration
+	blobList       msbucket.BlobListSizes
+	logger         *zap.Logger
+	ships          ships
 }
 
 // New returns the queue and registers the queue-bucket handlers with r.
@@ -111,21 +118,22 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		return nil, errors.New("bucketqueue: no catalog transactions")
 	}
 	q := &Queue{
-		runner:       r,
-		reg:          d.Registry,
-		txns:         d.Txns,
-		read:         d.Read,
-		log:          d.Log,
-		sessions:     d.Sessions,
-		remover:      d.Remover,
-		buckets:      d.Buckets,
-		proofs:       d.Authority,
-		blobs:        d.Blobs,
-		stripes:      d.Stripes,
-		releaseGrace: d.ReleaseGrace,
-		blobList:     d.BlobList,
-		logger:       d.Logger,
-		ships:        ships{retryFirst: d.ShipRetryFirst, retryMax: d.ShipRetryMax},
+		runner:         r,
+		reg:            d.Registry,
+		txns:           d.Txns,
+		read:           d.Read,
+		log:            d.Log,
+		sessions:       d.Sessions,
+		remover:        d.Remover,
+		catalogStripes: d.CatalogStripes,
+		buckets:        d.Buckets,
+		proofs:         d.Authority,
+		blobs:          d.Blobs,
+		stripes:        d.Stripes,
+		releaseGrace:   d.ReleaseGrace,
+		blobList:       d.BlobList,
+		logger:         d.Logger,
+		ships:          ships{retryFirst: d.ShipRetryFirst, retryMax: d.ShipRetryMax},
 	}
 	if q.logger == nil {
 		q.logger = zap.NewNop()

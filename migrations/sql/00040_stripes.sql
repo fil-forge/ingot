@@ -42,6 +42,15 @@ CREATE INDEX stripe_pieces_digest_idx ON ingot.stripe_pieces (space, digest);
 -- releases are queue-space-stripe tasks. NULL for a part stored as blobs.
 ALTER TABLE ingot.multipart_parts ADD COLUMN stripe_records bytea[];
 
+-- The stripes a catalog segment's CAR and its index blob are stored as, each
+-- the multihash of S as in stripe_pieces.stripe. A ship writes both before it
+-- sends anything, so that DeleteBucket can remove what an interrupted ship
+-- stored. NULL for a segment whose ship stores blobs.
+ALTER TABLE ingot.segments ADD COLUMN car_stripe bytea;
+ALTER TABLE ingot.segments ADD COLUMN index_stripe bytea;
+
 -- +goose Down
+ALTER TABLE ingot.segments DROP COLUMN index_stripe;
+ALTER TABLE ingot.segments DROP COLUMN car_stripe;
 ALTER TABLE ingot.multipart_parts DROP COLUMN stripe_records;
 DROP TABLE ingot.stripe_pieces;

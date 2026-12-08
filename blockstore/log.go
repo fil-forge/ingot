@@ -5,6 +5,7 @@ import (
 
 	block "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
+	"github.com/multiformats/go-multihash"
 )
 
 // OpRoot ties a single batch of block writes to the bucket Root
@@ -16,6 +17,16 @@ type OpRoot struct {
 	Bucket string
 	// Root is the new MST root the batch produces.
 	Root cid.Cid
+}
+
+// SegmentBlob is a blob a catalog segment's ship stores in its bucket's
+// space, the segment's CAR or its sharded-dag-index blob. Stripe is the
+// multihash of S when the segment's row records the blob as stored as a
+// stripe, which S alone names: Digest can be empty then. Stripe is empty for
+// a blob stored through /blob/add, which Digest names.
+type SegmentBlob struct {
+	Digest multihash.Multihash
+	Stripe multihash.Multihash
 }
 
 // BlockLoc points at a block's payload bytes inside a CAR file —

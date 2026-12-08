@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fil-forge/ingot/blockstore"
+	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/bucketauthority"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/internal/testfakes"
@@ -31,12 +32,13 @@ import (
 // it: it lists one shipped segment digest, and once that digest is released
 // every catalog block it served is gone, as it is when the network copy is
 // removed and the quiesced store no longer serves local reads. A retired
-// segment's digest, if set, goes through ReleaseRetiredSegments.
+// segment's digest, if set, goes through ReleaseRetiredSegments. Each is
+// listed as stored as its stripe, when that is set.
 type releasableLog struct {
 	blockstore.Log
-	segment  multihash.Multihash
-	retired  multihash.Multihash
-	released atomic.Bool
+	segment, segmentStripe multihash.Multihash
+	retired, retiredStripe multihash.Multihash
+	released               atomic.Bool
 }
 
 func (l *releasableLog) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
@@ -48,15 +50,15 @@ func (l *releasableLog) Get(ctx context.Context, c cid.Cid) (block.Block, error)
 
 func (l *releasableLog) QuiesceBucketLog(context.Context, string) error { return nil }
 
-func (l *releasableLog) ReleaseRetiredSegments(_ context.Context, _ string, release func(multihash.Multihash) error) error {
+func (l *releasableLog) ReleaseRetiredSegments(_ context.Context, _ string, release func(blockstore.SegmentBlob) error) error {
 	if l.retired == nil {
 		return nil
 	}
-	return release(l.retired)
+	return release(blockstore.SegmentBlob{Digest: l.retired, Stripe: l.retiredStripe})
 }
 
-func (l *releasableLog) ShippedSegmentDigests(context.Context, string) ([]multihash.Multihash, error) {
-	return []multihash.Multihash{l.segment}, nil
+func (l *releasableLog) ShippedSegmentBlobs(context.Context, string) ([]blockstore.SegmentBlob, error) {
+	return []blockstore.SegmentBlob{{Digest: l.segment, Stripe: l.segmentStripe}}, nil
 }
 
 // catalogRemover releases the log's segments when asked to, and records which
@@ -69,9 +71,20 @@ type catalogRemover struct {
 	mu                 sync.Mutex
 	releasedUnderARoot bool
 	releasedRetired    bool
+	// removed is every digest it was asked to remove, in order.
+	removed []multihash.Multihash
+}
+
+func (r *catalogRemover) removedBlobs() []multihash.Multihash {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]multihash.Multihash(nil), r.removed...)
 }
 
 func (r *catalogRemover) RemoveBlob(ctx context.Context, _ did.DID, d multihash.Multihash) error {
+	r.mu.Lock()
+	r.removed = append(r.removed, d)
+	r.mu.Unlock()
 	shipped, retired := string(d) == string(r.log.segment), string(d) == string(r.log.retired)
 	if !shipped && !retired {
 		return nil
@@ -361,4 +374,89 @@ func TestDeleteBucketRemovesItsLogWhileHoldingTheName(t *testing.T) {
 	log.mu.Unlock()
 	require.True(t, removed, "the delete never removed the bucket's log")
 	require.True(t, held, "the delete removed the bucket's log after giving its name up")
+}
+
+// catalogRemovals is what a DeleteBucket asked the upload service to remove
+// of a bucket's catalog, in order: stripes by S and blobs by digest.
+type catalogRemovals struct {
+	stripes []cid.Cid
+	blobs   []multihash.Multihash
+}
+
+// anyCatalogLog lists a retired and a shipped segment's CAR, each stored as
+// a stripe when striped is set and as a blob otherwise.
+func anyCatalogLog(t *testing.T, striped bool) *releasableLog {
+	t.Helper()
+	log := &releasableLog{
+		segment: digestOf(t, []byte("any segment")),
+		retired: digestOf(t, []byte("any retired segment")),
+	}
+	if striped {
+		log.segmentStripe = digestOf(t, []byte("any segment stripe"))
+		log.retiredStripe = digestOf(t, []byte("any retired segment stripe"))
+	}
+	return log
+}
+
+// deleteBucketWithCatalog deletes the bucket of a backend whose region codes
+// and whose catalog log is log, and returns what the delete removed. mods
+// change the backend's deps.
+func deleteBucketWithCatalog(t *testing.T, log *releasableLog, mods ...func(*Deps)) (catalogRemovals, error) {
+	t.Helper()
+	var rm *catalogRemover
+	b, _, nodes := newStripeBackend(t, append([]func(*Deps){func(d *Deps) {
+		log.Log = d.Log
+		d.Log = log
+		rm = &catalogRemover{log: log, reg: d.Registry}
+		d.Remover = rm
+	}}, mods...)...)
+	ctx := context.WithValue(context.Background(), reqscope.RequestKey(), cmds3.Request{})
+
+	err := b.DeleteBucket(ctx, "bk")
+
+	return catalogRemovals{stripes: nodes.removedStripes(), blobs: rm.removedBlobs()}, err
+}
+
+// notCoding turns a stripe backend into one whose region does not code, with
+// its stripe uploader still wired.
+func notCoding(d *Deps) { d.StripeK, d.StripeM = 0, 0 }
+
+func TestDeleteBucketSendsOnlyStripeRemoveForACatalogBlobStoredAsAStripe(t *testing.T) {
+	log := anyCatalogLog(t, true)
+
+	removed, err := deleteBucketWithCatalog(t, log)
+
+	require.NoError(t, err)
+	require.Equal(t, catalogRemovals{
+		stripes: []cid.Cid{msbucket.StripeLink(log.retiredStripe), msbucket.StripeLink(log.segmentStripe)},
+	}, removed)
+}
+
+func TestDeleteBucketSendsOnlyBlobRemoveForACatalogBlobStoredAsABlob(t *testing.T) {
+	log := anyCatalogLog(t, false)
+
+	removed, err := deleteBucketWithCatalog(t, log)
+
+	require.NoError(t, err)
+	require.Equal(t, catalogRemovals{blobs: []multihash.Multihash{log.retired, log.segment}}, removed)
+}
+
+func TestDeleteBucketInARegionThatDoesNotCodeRemovesTheStripesItsCatalogIsStoredAs(t *testing.T) {
+	log := anyCatalogLog(t, true)
+
+	removed, err := deleteBucketWithCatalog(t, log, notCoding)
+
+	require.NoError(t, err)
+	require.Equal(t, catalogRemovals{
+		stripes: []cid.Cid{msbucket.StripeLink(log.retiredStripe), msbucket.StripeLink(log.segmentStripe)},
+	}, removed)
+}
+
+func TestDeleteBucketFailsOnACatalogBlobStoredAsAStripeWithNoStripeRemoverWired(t *testing.T) {
+	log := anyCatalogLog(t, true)
+
+	removed, err := deleteBucketWithCatalog(t, log, notCoding, func(d *Deps) { d.Stripes = nil })
+
+	require.ErrorContains(t, err, "no stripe remover")
+	require.Equal(t, catalogRemovals{}, removed)
 }
