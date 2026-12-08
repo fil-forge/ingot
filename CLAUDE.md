@@ -158,7 +158,8 @@ Internal:
   (`ObjectCountWrites`, which a bucket commit writes with its root: the
   objects it adds and takes away go onto the bucket's two totals, gained and
   lost, and the totals into the hour's row; and `ObjectUsageStore`, the
-  hourly rows and what of them hilt has acknowledged),
+  hourly rows and what of them hilt has acknowledged), `stripe.go`
+  (`StripeStore`: a stripe's pieces in `stripe_pieces`),
   `locallocator.go` (the read tier's `Locator`). One `*Postgres` satisfies
   all of them.
 - **`queue/`** — one package per task queue, each built over the runner
@@ -219,12 +220,14 @@ Internal:
   `queue-space-shard` (`queue/spaceshardqueue`), subject space/hex digest: a blob's release,
   a parked blob's `queue-space-shard.accept` (its conclude), a write's sync
   `queue-space-shard.add` (its pending reference, in `blob_pending_refs`)
-  and the reference's `queue-space-shard.expire` at 24 h. Its own tests each use a schema of their own
+  and the reference's `queue-space-shard.expire` at 24 h. A stripe is on it
+  under the multihash of S (`AddStripe`, `stripe_pieces`). Its own tests each use a schema of their own
   (`taskrunnertest`), so the runner tests need no Ingot tables.
 - **`uploader/`** — `forge.go`/`blob.go`/`stream.go`/`upload.go`: `Forge`
   behind `Uploader` (`SubmitShard`), `DeferredBodyUploader` (`ConcludeBlobs`,
   `AbortBlob`), `StreamingBodyUploader` (`StartBlob`, `PutBlob`: allocate by
-  digest code, send as the body arrives), `BlobRemover`, and
+  digest code, send as the body arrives), `BlobRemover`, `StripeUploader`
+  (`stripe.go`: `StartStripe`, `ConcludeStripe`, `RemoveStripe`), and
   `AuthorityCapturer` (`CaptureAuthority`/`PrepareAuthority`, the authority
   a task a request queues runs with later); captures the per-space
   ship authority (1h TTL) from in-request writes: `shipProofs` from body

@@ -905,6 +905,21 @@ CREATE TABLE ingot.blob_locations (
     PRIMARY KEY (space, digest)
 );
 
+-- The pieces of each erasure coding stripe a space holds or is adding, one row
+-- per slot, keyed by the multihash of S (the link of the stripe's record).
+-- Written before the puts are concluded, with no location; a release of a
+-- digest with rows sends /stripe/remove. provider and url come from the
+-- /stripe/accept receipt.
+CREATE TABLE ingot.stripe_pieces (
+    space    text   NOT NULL,
+    stripe   bytea  NOT NULL,                            -- multihash of S
+    slot     int    NOT NULL,
+    digest   bytea  NOT NULL,                            -- the piece's sha256 multihash
+    provider text   NOT NULL DEFAULT '',                 -- node DID that issued the location commitment
+    url      text   NOT NULL DEFAULT '',                 -- retrieval URL for the piece
+    PRIMARY KEY (space, stripe, slot)
+);
+
 -- FEE encryption parameters of each encrypted body blob: exactly the inputs a
 -- range read's decryptor needs, so it can decrypt any span without fetching the
 -- envelope header. The base nonce, chunk size and plaintext length are in the
@@ -1098,7 +1113,8 @@ from `buckets` — the schema's only true foreign keys. `catalog_journal`
 references a `segments.seq` by value, deliberately. `blob_refs`, `segments`,
 `multipart_sessions` and `gc_candidates` reference a `buckets.name` by value,
 `shard_inclusions` joins `blob_locations` on `shard_digest`, and `blob_encryption_params` joins
-`blob_locations` on `(space, digest)` with deliberately no FK. `revocation_cursor` stands alone,
+`blob_locations` on `(space, digest)` with deliberately no FK. `stripe_pieces` keys a stripe's
+pieces by the same `(space, digest)` its intent and encryption parameters use. `revocation_cursor` stands alone,
 as do `egress_flushes`, `egress_usage` and `object_usage`, which outlive their bucket so its last hours can still be reported.
 A space's references to a blob are its `blob_refs` claims, its `blob_pending_refs` rows, and the
 parts of its open multipart sessions, counted in one statement

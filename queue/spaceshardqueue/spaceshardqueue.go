@@ -12,6 +12,12 @@
 // nothing takes over is dropped at its deadline by a queue-space-shard.expire,
 // which releases the blob at once if nothing else in the space references it:
 // a blob nothing claimed was never readable, so no reader grace is owed.
+//
+// An erasure coding stripe is on the queue as a blob is, under the multihash
+// of S, the link of its record: a write's add of it concludes its pieces'
+// puts (AddStripe), and its release has the upload service remove it. So a
+// stripe's conclude and its removal never overlap, and a removal does
+// nothing while a reference to S remains.
 package spaceshardqueue
 
 import (
@@ -30,6 +36,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
 
+	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/internal/authority"
 	"github.com/fil-forge/ingot/internal/tracing"
 	"github.com/fil-forge/ingot/queue/shardqueue"
@@ -49,11 +56,16 @@ type Deps struct {
 	Parks     registry.ParkStore
 	Claims    registry.BlobRefStore
 	Locations registry.LocationStore
-	Remover   uploader.BlobRemover
+	// Pieces says which digests are stripes'. Nil only in tests that store
+	// none.
+	Pieces  registry.StripeStore
+	Remover uploader.BlobRemover
 	// Deferred concludes and aborts parked blobs.
 	Deferred uploader.DeferredBodyUploader
 	// Streaming concludes streamed object blobs and aborts surplus streams.
 	Streaming uploader.StreamingBodyUploader
+	// Stripes concludes and removes stripes.
+	Stripes uploader.StripeUploader
 	// Shards evicts a released blob's cached copy.
 	Shards *shardqueue.Queue
 	// Authority finds the authority a release is sent with.
@@ -80,9 +92,11 @@ type Queue struct {
 	parks           registry.ParkStore
 	claims          registry.BlobRefStore
 	locations       registry.LocationStore
+	pieces          registry.StripeStore
 	remover         uploader.BlobRemover
 	deferred        uploader.DeferredBodyUploader
 	streaming       uploader.StreamingBodyUploader
+	stripes         uploader.StripeUploader
 	shards          *shardqueue.Queue
 	proofs          *authority.Resolver
 	concluded       func(ctx context.Context, err error)
@@ -102,9 +116,11 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		parks:           d.Parks,
 		claims:          d.Claims,
 		locations:       d.Locations,
+		pieces:          d.Pieces,
 		remover:         d.Remover,
 		deferred:        d.Deferred,
 		streaming:       d.Streaming,
+		stripes:         d.Stripes,
 		shards:          d.Shards,
 		proofs:          d.Authority,
 		concluded:       d.Concluded,
@@ -217,6 +233,10 @@ const (
 	// Copy is a same-space copy of a blob the space holds: there is
 	// nothing to send, and a blob the space no longer holds fails the copy.
 	Copy = "copy"
+	// Stripe is a stripe whose pieces the write streamed: the subject's
+	// digest is the multihash of S, and the add concludes the pieces' puts
+	// (AddStripe).
+	Stripe = "stripe"
 )
 
 // pendingRefTTL is how long a pending reference lasts unless the write takes
@@ -258,6 +278,10 @@ type AddTask struct {
 // the caller's goroutine. The allocation's put invocation embeds derived
 // signer keys, so it is never stored in the task's arguments.
 type addStreamKey struct{}
+
+// addStripeKey carries a stripe's parked pieces to its add, as addStreamKey
+// carries a blob's allocation.
+type addStripeKey struct{}
 
 // addResult is an add's result: the reference it took, which is the add's
 // task ID, and whether the write reused a blob the space already held, so
@@ -371,7 +395,17 @@ func (q *Queue) runRelease(ctx context.Context, ex *taskrunner.Exec, t taskrunne
 	if err != nil && !errors.Is(err, registry.ErrNotFound) {
 		return nil, fmt.Errorf("lookup park: %w", err)
 	}
-	netCtx, err := q.proofs.WithProofs(ctx, space, args.RemoveProofs, args.AbortProofs)
+	// A stripe's rows are written before its puts are concluded, so a digest
+	// with none is no stripe the upload service could hold.
+	stripe := false
+	if q.pieces != nil {
+		pieces, err := q.pieces.StripePieces(ctx, space, digest)
+		if err != nil {
+			return nil, fmt.Errorf("lookup stripe pieces: %w", err)
+		}
+		stripe = len(pieces) > 0
+	}
+	netCtx, err := q.proofs.WithProofs(ctx, space, args.RemoveProofs, args.AbortProofs, args.StripeProofs)
 	if err != nil {
 		return nil, taskrunner.Permanent(err)
 	}
@@ -389,7 +423,21 @@ func (q *Queue) runRelease(ctx context.Context, ex *taskrunner.Exec, t taskrunne
 	if err := ex.Checkpoint(ctx); err != nil {
 		return nil, err
 	}
+	if stripe {
+		// The upload service drops the record and has each node release its
+		// piece. It answers a stripe it does not hold with success, so a
+		// stripe whose conclude never arrived or failed is released the same
+		// way, and its allocations expire on their nodes.
+		if q.stripes == nil {
+			return nil, taskrunner.Permanent(fmt.Errorf("release of stripe %x: no stripe uploader", digest))
+		}
+		if err := q.stripes.RemoveStripe(netCtx, space, msbucket.StripeLink(digest)); err != nil {
+			return nil, fmt.Errorf("network remove of a stripe: %w", err)
+		}
+	}
 	switch {
+	case stripe && !located && park == nil:
+		// A stripe only: the space holds no blob under the digest.
 	case located:
 		// Accepted: drop the space's claim on the network.
 		if err := q.remover.RemoveBlob(netCtx, space, digest); err != nil {
@@ -428,10 +476,8 @@ func (q *Queue) runRelease(ctx context.Context, ex *taskrunner.Exec, t taskrunne
 
 	// The network holds nothing of the blob for this space now. Its rows go
 	// with the task's commit.
-	for _, st := range registry.ReleasedRows(space, digest) {
-		if err := ex.Write(ctx, st.SQL, st.Args...); err != nil {
-			return nil, err
-		}
+	if err := q.write(ctx, ex, append(registry.ReleasedRows(space, digest), registry.ReleasedStripe(space, digest))...); err != nil {
+		return nil, err
 	}
 	// The cached copy is shared with every other space whose intent names
 	// the digest (the same bytes stored as received in two buckets). The
@@ -530,12 +576,42 @@ const releaseDrainTimeout = 30 * time.Second
 // (runAdd): the reference is dropped now rather than at its deadline, so the
 // blob is released at once, whatever the provider holds of it.
 func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest multihash.Multihash, size int64, mode string, sb *uploader.StreamedBlob, release ReleaseTask) (taskrunner.TaskID, error) {
-	var buf bytes.Buffer
-	if err := (&AddTask{Mode: mode, Bucket: bucket, Size: size, Release: release}).MarshalCBOR(&buf); err != nil {
-		return uuid.Nil, fmt.Errorf("encode add: %w", err)
-	}
 	if sb != nil {
 		ctx = context.WithValue(ctx, addStreamKey{}, sb)
+	}
+	res, err := q.add(ctx, space, bucket, digest, size, mode, release)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if res.reused && sb != nil {
+		q.abandon(ctx, space, *sb)
+	}
+	return res.ref, nil
+}
+
+// AddStripe runs a queue-space-shard.add for the stripe s of a write to
+// bucket in space, and returns the reference it took. pieces are the
+// stripe's pieces in slot order, each sent to its node and parked under the
+// digest hashed on the way, and s is the link of the record those digests
+// give. size is the byte count the stripe stores.
+//
+// The add takes the reference to s before it concludes the pieces' puts, and
+// succeeds only when the /stripe/accept receipt is a success that names s.
+// Each piece is then recorded where the receipt locates it. When the space
+// already held s, those are the pieces it held, and the ones this write sent
+// expire on their nodes. A failed add drops its reference at once, as Add
+// does, and the release that follows removes whatever the upload service
+// holds of the stripe.
+func (q *Queue) AddStripe(ctx context.Context, space did.DID, bucket string, s cid.Cid, size int64, pieces []uploader.UploadedBlob, release ReleaseTask) (taskrunner.TaskID, error) {
+	res, err := q.add(context.WithValue(ctx, addStripeKey{}, pieces), space, bucket, s.Hash(), size, Stripe, release)
+	return res.ref, err
+}
+
+// add runs the add task and decodes its result.
+func (q *Queue) add(ctx context.Context, space did.DID, bucket string, digest multihash.Multihash, size int64, mode string, release ReleaseTask) (addResult, error) {
+	var buf bytes.Buffer
+	if err := (&AddTask{Mode: mode, Bucket: bucket, Size: size, Release: release}).MarshalCBOR(&buf); err != nil {
+		return addResult{}, fmt.Errorf("encode add: %w", err)
 	}
 	expires := time.Now().Add(q.addWait)
 	id, out, err := q.tasks.RunTask(ctx, taskrunner.Spec{
@@ -549,18 +625,11 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 		q.DropRefsNow(ctx, space, []taskrunner.TaskID{id}, []multihash.Multihash{digest})
 		if errors.Is(err, taskrunner.ErrExpired) {
 			// A release of the blob ran, or waited to retry, past the limit.
-			return uuid.Nil, ErrBusy
+			return addResult{}, ErrBusy
 		}
-		return uuid.Nil, err
+		return addResult{}, err
 	}
-	res, err := decodeAddResult(out)
-	if err != nil {
-		return uuid.Nil, err
-	}
-	if res.reused && sb != nil {
-		q.abandon(ctx, space, *sb)
-	}
-	return res.ref, nil
+	return decodeAddResult(out)
 }
 
 // runAdd is queue-space-shard.add: it takes the write's pending reference to
@@ -583,7 +652,7 @@ func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Ta
 		return nil, taskrunner.Permanent(fmt.Errorf("decode add: %w", err))
 	}
 	sb, _ := ctx.Value(addStreamKey{}).(*uploader.StreamedBlob)
-	if sb == nil && args.Mode != Copy {
+	if sb == nil && args.Mode != Copy && args.Mode != Stripe {
 		// The caller that held the stream has gone.
 		return nil, taskrunner.Permanent(fmt.Errorf("add of %x: no stream", digest))
 	}
@@ -625,6 +694,9 @@ func (q *Queue) write(ctx context.Context, ex *taskrunner.Exec, statements ...re
 // addUse makes the blob durable for the space as the mode says, listing its
 // rows, and reports whether the space held it already.
 func (q *Queue) addUse(ctx context.Context, ex *taskrunner.Exec, space did.DID, digest multihash.Multihash, args AddTask, sb *uploader.StreamedBlob) (bool, error) {
+	if args.Mode == Stripe {
+		return false, q.addStripe(ctx, ex, space, digest, args)
+	}
 	if loc, err := q.locations.GetLocation(ctx, space, digest); err == nil && loc != nil {
 		// Accepted for the space: the blob is reused. A copy's source
 		// already has its intent.
@@ -719,6 +791,55 @@ func (q *Queue) addConclude(ctx context.Context, ex *taskrunner.Exec, space did.
 		URL:      locations[0].URL,
 		Size:     locations[0].Size,
 	})...)
+}
+
+// addStripe concludes a stripe whose pieces went to their nodes as the body
+// arrived, traced as a stripe.upload span, and lists where the receipt
+// locates each piece. The intent and the rows that mark the digest as a
+// stripe's commit, with the write's reference and its expiry, before the
+// conclude is sent (runAdd), so the release that follows a failed add
+// removes the stripe. A stripe the space holds already is concluded all the
+// same: the upload service accepts none of the new pieces and the receipt
+// locates the ones it holds.
+func (q *Queue) addStripe(ctx context.Context, ex *taskrunner.Exec, space did.DID, digest multihash.Multihash, args AddTask) (err error) {
+	pieces, _ := ctx.Value(addStripeKey{}).([]uploader.UploadedBlob)
+	if len(pieces) == 0 {
+		// The caller that held the pieces has gone.
+		return taskrunner.Permanent(fmt.Errorf("add of stripe %x: no pieces", digest))
+	}
+	if q.stripes == nil {
+		return taskrunner.Permanent(fmt.Errorf("add of stripe %x: no stripe uploader", digest))
+	}
+	ctx, span := tracing.Start(ctx, "stripe.upload",
+		attribute.Int("ingot.stripe.pieces", len(pieces)),
+		attribute.Int64("ingot.stripe.bytes", args.Size),
+	)
+	defer func() { tracing.End(span, err) }()
+	digests := make([]multihash.Multihash, len(pieces))
+	for slot, p := range pieces {
+		digests[slot] = p.Digest
+	}
+	if err := q.write(ctx, ex, registry.StripeStarted(q.intent(space, digest, args, registry.IntentUploading), digests)...); err != nil {
+		return err
+	}
+	if err := ex.Checkpoint(ctx); err != nil {
+		return err
+	}
+	s, locations, err := q.stripes.ConcludeStripe(ctx, pieces)
+	if err != nil {
+		return fmt.Errorf("conclude stripe: %w", err)
+	}
+	if want := msbucket.StripeLink(digest); s != want {
+		return fmt.Errorf("conclude stripe %s: the receipt names stripe %s", want, s)
+	}
+	if len(locations) != len(pieces) {
+		return fmt.Errorf("conclude stripe %s: the receipt locates %d of %d pieces", s, len(locations), len(pieces))
+	}
+	located := make([]registry.StripePiece, len(pieces))
+	for slot, loc := range locations {
+		located[slot] = registry.StripePiece{Slot: slot, Digest: digests[slot], Provider: loc.Provider, URL: loc.URL}
+	}
+	return q.write(ctx, ex, registry.StripeAccepted(space, digest, located)...)
 }
 
 // intent is the space's upload intent for the blob in state.

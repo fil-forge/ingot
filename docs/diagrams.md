@@ -724,12 +724,13 @@ flowchart TB
     end
 
     uploading -->|"single-shot write's queue-space-shard.add: conclude, accept,<br/>or a blob_locations hit (dedup, the stream aborted);<br/>an object's local copy is adopted into the cache"| accepted
+    uploading -->|"stripe's queue-space-shard.add (stripe mode): stripe_pieces rows<br/>written, the pieces' puts concluded (/stripe/accept receipt),<br/>each piece located"| accepted
     uploading -->|"part's queue-space-shard.add (parkBlobs):<br/>the part streamed to its provider;<br/>blob_parks row written"| parked
     parked -->|"queue-space-shard.accept (queued by the upload's accept, in the background<br/>or run by Complete): /ucan/conclude; its commit swaps the blob_parks row for blob_locations"| accepted
-    uploading -->|"queue-space-shard.release, queued by the expiry of a failed add's<br/>pending reference (brought forward by Add): /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit"| gone([deleted])
+    uploading -->|"queue-space-shard.release, queued by the expiry of a failed add's<br/>pending reference (brought forward by Add): /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit;<br/>/stripe/remove for a stripe"| gone([deleted])
     parked -->|"queue-space-shard.release: /blob/abort (cause AddTask),<br/>or /blob/remove if the provider says accepted;<br/>rows deleted in the task's commit"| gone
-    accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
-    published -->|"queue-space-shard.release (committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
+    accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove, or /stripe/remove for a digest with stripe_pieces rows;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
+    published -->|"queue-space-shard.release (committed):<br/>/blob/remove, or /stripe/remove for a digest with stripe_pieces rows;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
 
     accepted -->|"queue-bucket.commit: the claim, with the root's advance"| published
 
@@ -787,6 +788,10 @@ flowchart TB
   a deleted object's bytes (plaintext bucket) while that object's release is
   within its reader grace keeps the blob: the release finds the reference
   and is stale.
+- A stripe is on the queue under the multihash of S. Its add writes the
+  intent and the `stripe_pieces` rows with the reference before it concludes
+  the pieces' puts, so a release of the digest sends `/stripe/remove`, and
+  deletes the rows in the task's commit.
 - A same-space copy takes a pending reference to each source blob through a
   copy-mode `queue-space-shard.add`, which fails the copy with NoSuchKey
   unless the space has the blob located; its claims take the references
@@ -809,8 +814,8 @@ Sources: `registry/stores.go` (state consts), `s3frontend/object.go`
 `registry/bucketcommit.go` (claimWrites, dropWrites), `registry/multipartqueue.go`
 (refWrites),
 `registry/release.go` (ReleasedRows, ReleasedIntent, PendingRef),
-`uploader/blob.go` (ConcludeBlobs,
-AbortBlob, RemoveBlob). Review when these change.
+`registry/stripe.go`, `uploader/blob.go` (ConcludeBlobs,
+AbortBlob, RemoveBlob), `uploader/stripe.go`. Review when these change.
 
 ## Per-key version storage: manifest arm, leaf arm, prev tree
 
@@ -1186,6 +1191,14 @@ erDiagram
         text url
         bigint size
     }
+    stripe_pieces {
+        text space PK
+        bytea stripe PK "multihash of S"
+        int slot PK
+        bytea digest "the piece's multihash"
+        text provider "provider DID, from the /stripe/accept receipt"
+        text url
+    }
     blob_encryption_params {
         text space PK
         bytea digest PK "ciphertext blob multihash"
@@ -1277,6 +1290,7 @@ erDiagram
     buckets ||..o{ blob_refs : "by bucket name, no FK"
     blob_locations ||..o{ shard_inclusions : "by shard_digest"
     blob_locations ||..o| blob_encryption_params : "by (space, digest), deliberately no FK"
+    upload_intents ||..o{ stripe_pieces : "by (space, stripe = digest)"
     multipart_parts ||..o{ blob_parks : "digests in blob_digests"
 ```
 

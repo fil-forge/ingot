@@ -74,6 +74,8 @@ type ReleaseTask struct {
 	RemoveProofs []byte
 	// AbortProofs is the same for /blob/abort, for a blob still parked.
 	AbortProofs []byte
+	// StripeProofs is the same for /stripe/remove, for a stripe.
+	StripeProofs []byte
 }
 
 // Spec returns the task that releases digest in space at notBefore. It is a

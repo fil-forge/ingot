@@ -547,13 +547,14 @@ reference (`queue/spaceshardqueue`), taken by a sync
 `queue-space-shard.add` task on the blob's subject, the space and
 the digest. The subject's lease serializes the add with the blob's
 `queue-space-shard.release`, so the two never overlap. It runs in one of
-three modes. For an object blob (`streamed`) it concludes the stream's
+four modes. For an object blob (`streamed`) it concludes the stream's
 allocation (`ConcludeBlobs`) and records the blob's location and upload
 intent, unless the space has the blob located already, in which case the
 allocation is aborted and the blob reused. For a part blob (`part`) it
 records the park, unless the space has the blob parked or located already.
 For a same-space CopyObject (`copy`) it sends nothing, and fails the copy
-with NoSuchKey unless the space has the blob located. The add records the
+with NoSuchKey unless the space has the blob located. For a stripe
+(`stripe`) it concludes the stripe's pieces, as described below. The add records the
 blob's upload intent itself. The stream's allocation reaches the add through
 the request context, never the task's stored arguments, since its put
 invocation embeds derived signer keys. The add writes the reference to
@@ -562,6 +563,20 @@ later (`pendingRefTTL`, about when the provider expires an allocation that
 is never concluded), both in its own commit. An add waits at most 30 s
 (`addWaitLimit`) for a release ahead of it; past that the request fails with
 SlowDown for the client to retry.
+
+A stripe is on the queue under the multihash of S, the link of its record,
+and its add runs in the `stripe` mode (`Queue.AddStripe`). The add
+writes the intent and a `stripe_pieces` row for each slot, which mark the
+digest as a stripe's, and commits them with the reference before it concludes
+the pieces' puts (`ConcludeStripe`). It succeeds only when the
+`/stripe/accept` receipt is a success that names S, and then records each
+piece where the receipt locates it. A stripe the space holds already is
+concluded all the same: the upload service accepts none of the new pieces,
+and the receipt locates the ones it holds. A release of a digest that has
+piece rows sends `/stripe/remove`, which the upload service answers with
+success for a stripe it does not hold, and deletes the rows with the intent
+and the encryption parameters kept under S. Pieces are keyed by slot because
+they can share a digest: every piece of a stripe of copies has the same one.
 
 The row the write records takes its references over. A PutObject's or
 CopyObject's commit claims each blob with the add's task ID
