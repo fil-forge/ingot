@@ -182,6 +182,10 @@ type serverParams struct {
 	// CatalogUsage feeds the catalog usage gauges; without it they are not
 	// reported (see ServerDeps.CatalogUsage).
 	CatalogUsage registry.CatalogUsageStore `optional:"true"`
+	// Stripes and Pieces are needed only by a region that codes, which a
+	// harness's fakes need not serve.
+	Stripes uploader.StripeUploader `optional:"true"`
+	Pieces  registry.StripeStore    `optional:"true"`
 	// Usage and UsageReporter turn on usage reporting when both are
 	// provided (see ServerDeps.Usage).
 	Usage         registry.UsageStore `optional:"true"`
@@ -239,6 +243,8 @@ func registerServerLifecycle(lc fx.Lifecycle, p serverParams) {
 				Registry:        p.Registry,
 				Intents:         p.Intents,
 				Locations:       p.Locations,
+				Stripes:         p.Stripes,
+				Pieces:          p.Pieces,
 				Inclusions:      p.Inclusions,
 				Multipart:       p.Multipart,
 				Parks:           p.Parks,
@@ -519,6 +525,7 @@ type registryResult struct {
 	Registry          registry.Registry
 	Intents           registry.IntentStore
 	Locations         registry.LocationStore
+	Pieces            registry.StripeStore
 	Inclusions        registry.InclusionStore
 	Multipart         registry.MultipartStore
 	Parks             registry.ParkStore
@@ -533,14 +540,15 @@ type registryResult struct {
 // provideRegistry wraps the host's pool in the postgres-backed registry and
 // exposes it under every interface ServerModule consumes. One *registry.Postgres
 // satisfies bucket state (Registry), the upload intents (IntentStore),
-// blob locations (LocationStore), the reference index (BlobRefStore), the
+// blob locations (LocationStore), stripe pieces (StripeStore), the
+// reference index (BlobRefStore), the
 // catalog usage sums (CatalogUsageStore), and
 // segment metadata (Meta). The hilt client is required: bucket
 // create/delete/list are forwarded to Hilt, so forge mode needs
 // hilt_url/hilt_did configured.
 func provideRegistry(pool *pgxpool.Pool, tasks *taskrunner.Runner) registryResult {
 	pg := registry.NewPostgres(pool)
-	return registryResult{Registry: pg, Intents: pg, Locations: pg, Inclusions: pg, Multipart: pg, Parks: pg, Claims: pg, EncParams: pg, RevocationCursors: pg, CatalogUsage: pg, Usage: pg, Meta: pg}
+	return registryResult{Registry: pg, Intents: pg, Locations: pg, Pieces: pg, Inclusions: pg, Multipart: pg, Parks: pg, Claims: pg, EncParams: pg, RevocationCursors: pg, CatalogUsage: pg, Usage: pg, Meta: pg}
 }
 
 // taskSchema is the Postgres schema the task queues' tables live in, beside
@@ -649,13 +657,14 @@ func provideBlobHTTPClient(cfg config.Config) blobHTTPClient {
 
 // uploaderResult exposes the one *uploader.Forge under every upload seam:
 // Uploader (catalog CAR segments), Streaming and Deferred (per-blob body
-// uploads), Remover and Capturer.
+// uploads), Stripes, Remover and Capturer.
 type uploaderResult struct {
 	fx.Out
 
 	Uploader  uploader.Uploader
 	Deferred  uploader.DeferredBodyUploader
 	Streaming uploader.StreamingBodyUploader
+	Stripes   uploader.StripeUploader
 	Remover   uploader.BlobRemover
 	Capturer  uploader.AuthorityCapturer
 }
@@ -669,5 +678,5 @@ func provideUploader(blobClient blobHTTPClient, c *forgeclient.Client, logger *z
 	if err != nil {
 		return uploaderResult{}, err
 	}
-	return uploaderResult{Uploader: f, Deferred: f, Streaming: f, Remover: f, Capturer: f}, nil
+	return uploaderResult{Uploader: f, Deferred: f, Streaming: f, Stripes: f, Remover: f, Capturer: f}, nil
 }

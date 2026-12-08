@@ -38,35 +38,18 @@ import (
 // plaintext bytes, which go to the provider as they are read. A failed send
 // fails the write, and its allocation is aborted.
 func (w *bodyWriter) WriteSizedBlob(ctx context.Context, r io.Reader, n int64) (_ multihash.Multihash, err error) {
+	if w.stripes != nil {
+		return w.writeStripe(ctx, r, n)
+	}
 	ctx, span := tracing.Start(ctx, "blob.stream", attribute.Int64("ingot.blob.plaintext_bytes", n))
 	defer func() { tracing.End(span, err) }()
 
-	// What gets stored, and how long it is, is known before the first byte
-	// is read: the plaintext itself, or for an encrypted body its envelope —
-	// the descriptor's header, then the ciphertext of n bytes.
-	body, stored := r, n
-	var desc fee.BodyDescriptor
-	var cek []byte
-	if !w.plaintext {
-		cek = make([]byte, 32)
-		if _, err := rand.Read(cek); err != nil {
-			return nil, fmt.Errorf("s3frontend: generate CEK: %w", err)
-		}
-		// EncryptWithCEK internalizes the key before returning and the wrap
-		// copies it; wipe our copy on every path out.
-		defer clear(cek)
-		rc, d, err := fee.EncryptWithCEK(r, cek, w.recipients, fee.WithPlaintextLength(n))
-		if err != nil {
-			return nil, fmt.Errorf("s3frontend: encrypt blob: %w", err)
-		}
-		defer rc.Close()
-		body, desc = rc, d
-		chunkSize, err := desc.ChunkSize()
-		if err != nil {
-			return nil, fmt.Errorf("s3frontend: encrypt blob: %w", err)
-		}
-		stored = desc.HeaderLen + aesstream.EncryptedSize(n, chunkSize)
+	piece, err := w.seal(r, n)
+	if err != nil {
+		return nil, err
 	}
+	defer piece.Close()
+	body, stored, desc, cek := piece.body, piece.size, piece.desc, piece.cek
 	span.SetAttributes(attribute.Int64("ingot.blob.bytes", stored))
 
 	sb, err := w.stream.StartBlob(ctx, w.space, stored)
@@ -122,6 +105,53 @@ func (w *bodyWriter) WriteSizedBlob(ctx context.Context, r io.Reader, n int64) (
 	}
 	span.SetAttributes(attribute.String("ingot.blob.result", "streamed"))
 	return digest, nil
+}
+
+// sealedPiece is one piece of a body as it is stored: the plaintext itself,
+// or its FEE envelope, the descriptor's header and then the ciphertext.
+type sealedPiece struct {
+	body io.Reader
+	// size is the stored byte count, known before the first byte is read.
+	size int64
+	// desc and cek are the envelope's descriptor and key; a plaintext piece
+	// has neither.
+	desc fee.BodyDescriptor
+	cek  []byte
+	enc  io.Closer
+}
+
+// seal returns what is stored for the n plaintext bytes r yields. The caller
+// closes it, which wipes the key.
+func (w *bodyWriter) seal(r io.Reader, n int64) (*sealedPiece, error) {
+	if w.plaintext {
+		return &sealedPiece{body: r, size: n}, nil
+	}
+	cek := make([]byte, 32)
+	if _, err := rand.Read(cek); err != nil {
+		return nil, fmt.Errorf("s3frontend: generate CEK: %w", err)
+	}
+	// EncryptWithCEK internalizes the key before returning and the wrap
+	// copies it; Close wipes this copy.
+	rc, desc, err := fee.EncryptWithCEK(r, cek, w.recipients, fee.WithPlaintextLength(n))
+	if err != nil {
+		clear(cek)
+		return nil, fmt.Errorf("s3frontend: encrypt blob: %w", err)
+	}
+	piece := &sealedPiece{body: rc, desc: desc, cek: cek, enc: rc}
+	chunkSize, err := desc.ChunkSize()
+	if err != nil {
+		piece.Close()
+		return nil, fmt.Errorf("s3frontend: encrypt blob: %w", err)
+	}
+	piece.size = desc.HeaderLen + aesstream.EncryptedSize(n, chunkSize)
+	return piece, nil
+}
+
+func (p *sealedPiece) Close() {
+	if p.enc != nil {
+		_ = p.enc.Close()
+	}
+	clear(p.cek)
 }
 
 // localCopy starts the blob's copy in the cache, when the write keeps one.

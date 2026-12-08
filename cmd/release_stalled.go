@@ -229,7 +229,7 @@ func writeAuthority(ctx context.Context, r *taskrunner.Runner, subject string) (
 			if err := add.UnmarshalCBOR(bytes.NewReader(f.Task.Args)); err != nil {
 				continue
 			}
-			if len(add.Release.RemoveProofs) > 0 || len(add.Release.AbortProofs) > 0 {
+			if len(add.Release.RemoveProofs) > 0 || len(add.Release.AbortProofs) > 0 || len(add.Release.StripeProofs) > 0 {
 				found, ok = add.Release, true // the latest wins
 			}
 		}

@@ -161,13 +161,14 @@ flowchart TB
 
 - `registry.Postgres` is one struct satisfying the registry seams
   (`Registry` plus the intent, location, inclusion, blob-ref, GC, multipart,
-  park, and catalog usage stores) and `logstore.Meta`.
+  park, stripe piece and catalog usage stores) and `logstore.Meta`.
 - `taskrunner` is libforge's package and imports nothing from ingot. `New` registers
   `s3frontend`'s handlers for every queue on the one runner
   `provideTaskRunner` builds, and `registry` returns the statements and task
   specs a handler commits with.
 - `uploader.Forge` is one struct behind `Uploader`,
-  `StreamingBodyUploader`, `DeferredBodyUploader`, and `BlobRemover`.
+  `StreamingBodyUploader`, `DeferredBodyUploader`, `BlobRemover`, and
+  `StripeUploader`.
 - `internal/testfakes` (test-only fakes), `tokenstore` (empty; only the
   dormant login paths would read it), `regionkey`, `tenantkey`, `revocation`,
   `blake3tree` and the `internal/` helpers are omitted. `blockstore/locator`'s indexer-backed
@@ -300,6 +301,7 @@ sequenceDiagram
             B->>BC: CreateTemp: tee the same bytes into a .tmp-* file<br/>(none with cache_writes: false#59; a failed copy is dropped, the PUT goes on)
         end
         Note over B,P: a failed PUT fails the request: the allocation is aborted<br/>(within 10 s) and the client retries#59; so does UnsupportedDigestCode
+        Note over B,P: in a region that codes (stripe_k, stripe_m) the piece is a stripe chunk:<br/>/stripe/add allocates a slot per piece, the envelope is coded (5 MiB or more)<br/>or copied to three slots, one PUT per slot, and the add below concludes them<br/>under the multihash of S and records each piece where the receipt locates it
     end
     B->>R: PutEncryptionParams(region-wrapped CEK, FEE geometry) per blob
     loop each blob (concludeBody → addBlob)
@@ -328,7 +330,7 @@ sequenceDiagram
     Q->>R: RootCommitWrites, written with the task's own commit:<br/>the batch's catalog blocks journaled under its segment (catalog_journal,<br/>skipped once the segment has shipped), the root's advance (guarded: it must<br/>find the root it started from), blob_refs gains this version, each claim<br/>taking over the write's pending reference (row deleted, expiry cancelled#59;<br/>an expired one fails the change: SlowDown), superseded version rows removed,<br/>a queue-space-shard.release task, due after the grace, per digest whose<br/>claims reached 0#59;<br/>the bucket's object totals gain this version and lose each discarded one,<br/>and the hour's object_usage row takes the totals
     Q-->>B: the change's result (version id, seq)
     B-->>C: 200 + ETag (+ x-amz-version-id when versioning is configured)
-    Note over B,U: a task runner worker runs each queue-space-shard.release once its grace passes:<br/>crypto-shred (its blob_encryption_params row deleted), then /blob/remove
+    Note over B,U: a task runner worker runs each queue-space-shard.release once its grace passes:<br/>crypto-shred (its blob_encryption_params row deleted), then /blob/remove<br/>(/stripe/remove for a stripe)
 ```
 
 - A streamed blob whose body fails aborts its allocation at once. One a
@@ -426,6 +428,7 @@ sequenceDiagram
         Note over B,LY: Current for the head, otherwise seek the prev tree at<br/>RevSeqKey(seq) and confirm the stored VersionID (see version-tree)
     end
     Note over B: delete marker: 404 NoSuchKey (current) or 405 (versioned),<br/>then preconditions and selectBytes (Range, or partNumber via Body.PartSizes)
+    Note over B: readableBody: a body stored as stripes answers 501 NotImplemented
     B->>R: bodyOpener: unless the manifest marks the body plaintext,<br/>blob_encryption_params + blob_locations for the blobs the range covers,<br/>one query each (a missing row fails the read)
     loop each covering blob or catalog block
         opt encrypted blob (FEE)
@@ -474,7 +477,7 @@ Cross-references: [`architecture.md` §7.4](./architecture.md#74-read-getobject)
 [§8](./architecture.md#8-retrieval-addressing-when-bodies-need-a-sharded-dag-index).
 
 Sources: `s3frontend/object.go` (GetObject, HeadObject, selectBytes),
-`s3frontend/version.go` (resolveVersion), `s3frontend/decrypt.go`
+`s3frontend/stripe.go` (readableBody), `s3frontend/version.go` (resolveVersion), `s3frontend/decrypt.go`
 (bodyOpener, decryptingOpener), `bucket/chunker.go` (BlobRangeOpener),
 `blockstore/layered.go`, `blockstore/blobcache.go`,
 `blockstore/forge.go` (doRetrieve), `blockstore/cache.go`,
@@ -973,7 +976,7 @@ flowchart TB
     kp -->|"CaptureShipAuthority<br/>at every queue-bucket.commit append,<br/>borrowable stores only"| commit
     commit --> catship["queue-bucket.ship"]
     ship -->|"no commit capture<br/>holding a chain"| catship
-    kp -->|"CaptureAuthority when a write<br/>queues a release"| relargs["queue-space-shard.release args:<br/>/blob/remove and /blob/abort chains"]
+    kp -->|"CaptureAuthority when a write<br/>queues a release"| relargs["queue-space-shard.release args:<br/>/blob/remove, /blob/abort and /stripe/remove chains"]
     ship --> async["releases, aborts and<br/>registration renewals"]
     relargs -->|"read first"| async
     static --> hc["hilt client:<br/>every /s3/* invocation"]

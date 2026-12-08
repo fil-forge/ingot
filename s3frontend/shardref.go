@@ -7,7 +7,9 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/versitygw/s3err"
 	"github.com/multiformats/go-multihash"
+	"go.uber.org/zap"
 
+	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
 	"github.com/fil-forge/ingot/uploader"
 	"github.com/fil-forge/libforge/taskrunner"
@@ -19,6 +21,19 @@ import (
 func (b *Backend) addBlob(ctx context.Context, space did.DID, bucket string, digest multihash.Multihash, size int64, mode string, sb *uploader.StreamedBlob, release spaceshardqueue.ReleaseTask) (taskrunner.TaskID, error) {
 	ref, err := b.blobs.Add(ctx, space, bucket, digest, size, mode, sb, release)
 	if errors.Is(err, spaceshardqueue.ErrBusy) {
+		return ref, s3err.GetAPIError(s3err.ErrSlowDown)
+	}
+	return ref, err
+}
+
+// addStripe is addBlob for a stripe, named by the multihash of S: the add
+// concludes the puts of its pieces. A stripe the upload service did not
+// accept is one the client sends again, as is an add that found a release
+// of the stripe still running.
+func (b *Backend) addStripe(ctx context.Context, space did.DID, bucket string, digest multihash.Multihash, size int64, pieces []uploader.UploadedBlob, release spaceshardqueue.ReleaseTask) (taskrunner.TaskID, error) {
+	ref, err := b.blobs.AddStripe(ctx, space, bucket, msbucket.StripeLink(digest), size, pieces, release)
+	if errors.Is(err, spaceshardqueue.ErrBusy) || errors.Is(err, uploader.ErrStripeNotAccepted) {
+		b.logger.Warn("stripe not added; the client is told to retry", zap.Stringer("space", space), zap.Error(err))
 		return ref, s3err.GetAPIError(s3err.ErrSlowDown)
 	}
 	return ref, err
