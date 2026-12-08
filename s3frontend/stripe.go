@@ -221,7 +221,11 @@ func (recs *recordsByStripe) get(ctx context.Context, digest multihash.Multihash
 	}
 	// The catalog is read from the network too: a record that is not S's
 	// would read another stripe's pieces.
-	if got, err := rec.Link(); err != nil || !got.Equals(s) {
+	got, err := rec.Link()
+	if err != nil {
+		return stripecmds.Record{}, fmt.Errorf("s3frontend: stripe %s record: %w", s, err)
+	}
+	if !got.Equals(s) {
 		return stripecmds.Record{}, fmt.Errorf("s3frontend: stripe %s: the catalog holds a record of %s", s, got)
 	}
 	recs.known[string(digest)] = rec
