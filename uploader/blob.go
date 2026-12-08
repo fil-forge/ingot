@@ -26,6 +26,11 @@ type BlobLocation struct {
 	Provider string // provider/node DID that issued the location commitment
 	URL      string // retrieval URL for the blob
 	Size     int64  // whole-blob byte length
+	// Stripe and Copies are set for a blob stored as a stripe of copies:
+	// the multihash of S, and every copy's location in slot order, the
+	// first being this one.
+	Stripe multihash.Multihash
+	Copies []BlobLocation
 }
 
 // UploadedBlob is a blob sent to its provider (see StreamedBlob.Parked).

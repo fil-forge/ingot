@@ -214,8 +214,9 @@ is then a `/stripe/add` chain, not a `/blob/add` one. Each copy holds the
 whole blob under its own digest, so the lookup from a catalog block to a
 byte range inside a segment works unchanged and reading a segment needs no
 stripe record. The first copy's location is recorded for the CAR, as in
-step 5; the other copies' locations are not recorded yet. `/index/add`
-follows as before.
+step 5, and every copy's location is recorded as a piece of the stripe
+(`registry.Postgres.PutStripePieces`), so a read of the segment or of a
+block in it tries each copy in turn. `/index/add` follows as before.
 
 Before each ship attempt sends anything, the two stripes are written on the
 segment's row (`car_stripe` and `index_stripe`, the multihash of each S):
@@ -708,10 +709,12 @@ of the parts they drop the same way. `ReleaseNow`, `DrainSpace` and
 queues: the queue that holds no task of a subject has nothing to run.
 
 A read of a stripe opens each piece by the piece's own digest. The local
-locator finds no blob location or inclusion for it and takes the node from
-the piece's row (`registry.Postgres.PieceLocation`), any located one when
-pieces share a digest. The row holds no size, so the location's range is
-open-ended and the read names its own range. Given the stripe's record,
+locator finds no blob location or inclusion for it and takes the nodes from
+the piece rows with that digest (`registry.Postgres.PieceLocations`), every
+copy when pieces share a digest. A row holds no size, so the location's
+range is open-ended and the read names its own range. The read tier
+(`blockstore.Forge`) tries a digest's locations in turn, and has the locator
+forget a piece's location when its node answers `NotAllocated`. Given the stripe's record,
 `s3frontend` reads a range of the stripe's stored bytes from its data pieces
 in the order the layout deals them, or from one copy
 (`stripeBodyOpener`), and decrypts it with the parameters under S. A piece

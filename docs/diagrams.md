@@ -444,14 +444,19 @@ sequenceDiagram
         else network (blockstore.Forge)
             LY->>LC: Locate(space, digest)
             alt whole blob in blob_locations
-                LC-->>LY: provider URL + whole-blob range
+                LC-->>LY: provider URL + whole-blob range,<br/>then its other copies' stripe_pieces rows
             else inner block via shard_inclusions
-                LC-->>LY: shard location + inclusive byte range
+                LC-->>LY: shard location + inclusive byte range,<br/>then the shard's other copies
             else a stripe's piece via stripe_pieces (by the piece's digest)
-                LC-->>LY: the piece's provider URL, open-ended range
+                LC-->>LY: every located row's provider URL, open-ended range
             end
-            LY->>P: content/retrieve (UCAN, audience = the commitment's provider,<br/>proofs from reqscope.ProofStore#59;<br/>narrowed to the ciphertext span for an encrypted blob)
-            P-->>LY: ranged bytes, length-checked
+            loop each location until one answers
+                LY->>P: content/retrieve (UCAN, audience = the commitment's provider,<br/>proofs from reqscope.ProofStore#59;<br/>narrowed to the ciphertext span for an encrypted blob)
+                P-->>LY: ranged bytes, length-checked
+                opt NotAllocated
+                    LY->>LC: Forget(space, digest, node): clears the piece row's location
+                end
+            end
         end
         opt encrypted blob (FEE)
             Note over B: aesstream.SpanReader decrypts the span as it streams#59;<br/>a tampered chunk fails authentication mid-stream (ErrCorrupted)
