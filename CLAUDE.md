@@ -158,10 +158,13 @@ Internal:
   (`ObjectCountWrites`, which a bucket commit writes with its root: the
   objects it adds and takes away go onto the bucket's two totals, gained and
   lost, and the totals into the hour's row; and `ObjectUsageStore`, the
-  hourly rows and what of them hilt has acknowledged),
+  hourly rows and what of them hilt has acknowledged), `stripe.go`
+  (`StripeStore`: a stripe's pieces in `stripe_pieces`, and the put state
+  of a parked stripe's),
   `locallocator.go` (the read tier's `Locator`). One `*Postgres` satisfies
   all of them.
-- **`queue/`** — one package per task queue, each built over the runner
+- **`queue/`** — one package per task queue, and `spacequeuelib` for what
+  two of them share, each queue built over the runner
   with what its handlers need, registering them in its `New`, with typed
   calls for its sync tasks and specs for the async ones other queues spawn.
   `s3frontend.New` builds them from the end of the queue order back, each
@@ -169,9 +172,18 @@ Internal:
   bucket queue hands the catalog log its ship callback.
   The packages:
   `shardqueue` (`queue-shard`, the cache's copies), `spaceshardqueue`
-  (`queue-space-shard`, the tasks on one blob in one space; the releases
-  bucket commits and part writes owe come back from `registry` as data,
-  and the queue that applies those writes queues them through it),
+  (`queue-space-shard`, the tasks on one blob in one space),
+  `spacestripequeue` (`queue-space-stripe`, the tasks on one erasure coding
+  stripe in one space), `spacequeuelib` (no queue: what those two do the
+  same way, with no branch on which calls it: the subject, the pending
+  reference an add takes, the checks a release makes, the crypto-shred, the
+  action names, waits and retry policies, and `Authority`, the chains a
+  request captures for the releases it leaves; what differs is written in
+  each queue's package, its expiry, release, `Flush`, `ReleaseNow`,
+  `DropRefsNow`, `DrainSpace` and accept calls included; the releases bucket
+  commits and part writes owe come back from `registry` as data, the blobs'
+  and the stripes' in lists of their own, and the task that applies those
+  writes calls each queue's `QueueWrites` for its own),
   `bucketqueue` (`queue-bucket`,
   every change to a bucket: `.commit` applies an ordered list of key
   changes to one Tx under the version tree's write rule, failing a change
@@ -205,7 +217,7 @@ Internal:
   runner (`provideTaskRunner` in `module.go`) over the `ingot` schema; its
   tables are migrated in the migration hook, and `Server` starts and stops
   it. Queues in order: `queue-multipart-upload`, `queue-bucket`,
-  `queue-space-shard`, `queue-shard`.
+  `queue-space-shard`, `queue-space-stripe`, `queue-shard`.
   `queue-multipart-upload` (`queue/multipartqueue`), subject the
   upload ID: an upload's create, add-part, accept, complete, abort and reap,
   one at a time, the accept queuing a
@@ -219,12 +231,25 @@ Internal:
   `queue-space-shard` (`queue/spaceshardqueue`), subject space/hex digest: a blob's release,
   a parked blob's `queue-space-shard.accept` (its conclude), a write's sync
   `queue-space-shard.add` (its pending reference, in `blob_pending_refs`)
-  and the reference's `queue-space-shard.expire` at 24 h. Its own tests each use a schema of their own
+  and the reference's `queue-space-shard.expire` at 24 h;
+  `queue-space-stripe` (`queue/spacestripequeue`), subject
+  space/hex multihash of S: a stripe's sync `queue-space-stripe.add`
+  (`Add`: its pending reference, its `stripe_pieces` rows and its
+  conclude; `Park`: the same add with `AddTask.Park` set, which concludes
+  nothing and stores each piece's put state on its row), a parked stripe's
+  `queue-space-stripe.accept` (its conclude, from the stored put state),
+  the reference's `queue-space-stripe.expire` and the stripe's
+  release (`/stripe/remove`). The manifest says which digests are stripes'
+  (`Body.Striped`), the commit that drops or claims them carries it
+  (`ClaimDrop.Stripe`, `BlobClaim.Stripe`), and the registry lists what the
+  commit owes each queue apart (`CommitWrites.StripeReleases`,
+  `StripeExpiries`). Its own tests each use a schema of their own
   (`taskrunnertest`), so the runner tests need no Ingot tables.
 - **`uploader/`** — `forge.go`/`blob.go`/`stream.go`/`upload.go`: `Forge`
   behind `Uploader` (`SubmitShard`), `DeferredBodyUploader` (`ConcludeBlobs`,
   `AbortBlob`), `StreamingBodyUploader` (`StartBlob`, `PutBlob`: allocate by
-  digest code, send as the body arrives), `BlobRemover`, and
+  digest code, send as the body arrives), `BlobRemover`, `StripeUploader`
+  (`stripe.go`: `StartStripe`, `ConcludeStripe`, `RemoveStripe`), and
   `AuthorityCapturer` (`CaptureAuthority`/`PrepareAuthority`, the authority
   a task a request queues runs with later); captures the per-space
   ship authority (1h TTL) from in-request writes: `shipProofs` from body
@@ -495,8 +520,8 @@ forge-mode daemon. Two tiers:
 ## Code generation & migrations
 
 - **cborgen:** `make gen` (`go generate ./...`, whose one directive runs
-  `gen/`) regenerates `bucket/cbor_gen.go`, `bucket/cbor_gen_tuple.go`,
-  `registry/cbor_gen.go` and `s3frontend/cbor_gen.go` (the task argument
+  `gen/`) regenerates `bucket/cbor_gen.go`, `bucket/cbor_gen_tuple.go` and
+  the `cbor_gen.go` of each package under `queue/` (the task argument
   types). `mst/cbor_gen.go` is separate. `make gen-check` fails on a stale
   `bucket/cbor_gen*.go`; verify a no-op diff after touching any generated
   type.

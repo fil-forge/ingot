@@ -50,6 +50,7 @@ import (
 	"github.com/fil-forge/ingot/queue/multipartqueue"
 	"github.com/fil-forge/ingot/queue/shardqueue"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/regionkey"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/tenantkey"
@@ -86,6 +87,8 @@ type Backend struct {
 	// blobs runs the tasks on one blob in one space: a write's references,
 	// its accept, its release.
 	blobs *spaceshardqueue.Queue
+	// stripes runs the tasks on one stripe in one space.
+	stripes *spacestripequeue.Queue
 	// buckets runs the queue-bucket tasks: every change to a bucket.
 	buckets *bucketqueue.Queue
 	// uploads runs the queue-multipart-upload tasks: every change to a
@@ -364,6 +367,17 @@ func New(d Deps) (*Backend, error) {
 	var err error
 	b.shards, err = shardqueue.New(d.Tasks, shardqueue.Deps{Cache: d.Cache, Intents: d.Intents, TTL: d.CacheTTL, Removed: b.cacheRemoved, Logger: logger})
 	if err == nil {
+		// Deps holds no stripe uploader or piece store, so the queue runs
+		// with neither: a stripe's add, accept or release fails for good.
+		b.stripes, err = spacestripequeue.New(d.Tasks, spacestripequeue.Deps{
+			Intents:   d.Intents,
+			Claims:    d.Claims,
+			Authority: b.proofs,
+			Concluded: b.multipartMetrics.pass,
+			Logger:    logger,
+		})
+	}
+	if err == nil {
 		bd := spaceshardqueue.Deps{
 			Intents:   d.Intents,
 			Parks:     d.Parks,
@@ -394,6 +408,7 @@ func New(d Deps) (*Backend, error) {
 			Buckets:      d.Authority,
 			Authority:    b.proofs,
 			Blobs:        b.blobs,
+			Stripes:      b.stripes,
 			ReleaseGrace: d.ReleaseGrace,
 			Logger:       logger,
 		}

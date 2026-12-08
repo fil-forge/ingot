@@ -1,4 +1,4 @@
-package spaceshardqueue
+package spacequeuelib
 
 import (
 	"strings"

@@ -24,6 +24,7 @@ import (
 	"github.com/fil-forge/ingot/queue/multipartqueue"
 	"github.com/fil-forge/ingot/queue/shardqueue"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/s3frontend"
 	"github.com/fil-forge/libforge/taskrunner"
@@ -67,6 +68,7 @@ func policyBackend(t *testing.T, authority bucketauthority.BucketAuthority) *s3f
 			{Name: multipartqueue.Name},
 			{Name: bucketqueue.Name},
 			{Name: spaceshardqueue.Name},
+			{Name: spacestripequeue.Name},
 			{Name: shardqueue.Name},
 		},
 	})

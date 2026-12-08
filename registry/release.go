@@ -43,7 +43,8 @@ func ReleasedIntent(space did.DID, digest multihash.Multihash) Statement {
 // PendingRef is the write that records a pending reference to digest in
 // space, taken by the queue-space-shard.add add and dropped at deadline by
 // the queue-space-shard.expire expire unless a claim or a part row takes it
-// over first.
+// over first. A stripe's is taken by a queue-space-stripe.add and dropped by
+// a queue-space-stripe.expire.
 func PendingRef(add, expire taskrunner.TaskID, space did.DID, digest multihash.Multihash, deadline time.Time) Statement {
 	// An add run again after a checkpoint finds its reference recorded.
 	return Statement{

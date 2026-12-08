@@ -266,4 +266,7 @@ type ClaimDrop struct {
 	ObjectKey string
 	VersionID string
 	Space     did.DID
+	// Stripe says the digest is a stripe's, as the discarded version's
+	// manifest has it (bucket.Body.Striped).
+	Stripe bool
 }

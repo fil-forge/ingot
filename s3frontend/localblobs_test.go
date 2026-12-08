@@ -20,6 +20,7 @@ import (
 	"github.com/fil-forge/ingot/queue/multipartqueue"
 	"github.com/fil-forge/ingot/queue/shardqueue"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/libforge/taskrunner/taskrunnertest"
 )
@@ -41,6 +42,7 @@ func newShardFixture(t *testing.T, ttl time.Duration) *shardFixture {
 			{Name: multipartqueue.Name},
 			{Name: bucketqueue.Name},
 			{Name: spaceshardqueue.Name},
+			{Name: spacestripequeue.Name},
 			{Name: shardqueue.Name, Workers: 2},
 		},
 		Node:         "did:web:ingot.test",

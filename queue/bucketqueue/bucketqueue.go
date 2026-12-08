@@ -31,7 +31,9 @@ import (
 	"github.com/fil-forge/ingot/internal/authority"
 	"github.com/fil-forge/ingot/internal/tracing"
 	"github.com/fil-forge/ingot/mst"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/uploader"
 	"github.com/fil-forge/libforge/taskrunner"
@@ -60,6 +62,8 @@ type Deps struct {
 	Authority *authority.Resolver
 	// Blobs drains a deleted bucket's space of its blobs' releases.
 	Blobs *spaceshardqueue.Queue
+	// Stripes drains it of its stripes' releases.
+	Stripes *spacestripequeue.Queue
 	// ReleaseGrace is how long after a commit a blob it drops the last
 	// claim on is released.
 	ReleaseGrace time.Duration
@@ -93,6 +97,7 @@ type Queue struct {
 	buckets      bucketauthority.BucketAuthority
 	proofs       *authority.Resolver
 	blobs        *spaceshardqueue.Queue
+	stripes      *spacestripequeue.Queue
 	releaseGrace time.Duration
 	blobList     msbucket.BlobListSizes
 	logger       *zap.Logger
@@ -116,6 +121,7 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		buckets:      d.Buckets,
 		proofs:       d.Authority,
 		blobs:        d.Blobs,
+		stripes:      d.Stripes,
 		releaseGrace: d.ReleaseGrace,
 		blobList:     d.BlobList,
 		logger:       d.Logger,
@@ -146,8 +152,8 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 // request that queued it.
 type Authority struct {
 	// Release is the authority the releases of dropped claims remove their
-	// blobs with.
-	Release spaceshardqueue.ReleaseTask
+	// blobs and stripes with.
+	Release spacequeuelib.Authority
 }
 
 // Outcome is what a commit reports to the request that ran it.
@@ -260,7 +266,15 @@ func (q *Queue) runCommit(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 		if err != nil {
 			return nil, err
 		}
-		if err := spaceshardqueue.ApplyWrites(ctx, ex, w, args.Release); err != nil {
+		// The writes list what they owe by kind, and each kind's queue
+		// queues its own.
+		if err := w.Apply(ctx, ex); err != nil {
+			return nil, err
+		}
+		if err := spaceshardqueue.QueueWrites(ctx, ex, w, args.Release); err != nil {
+			return nil, err
+		}
+		if err := spacestripequeue.QueueWrites(ctx, ex, w, args.Release); err != nil {
 			return nil, err
 		}
 		if err := q.queueAwaitedShip(ctx, ex, tx.State()); err != nil {

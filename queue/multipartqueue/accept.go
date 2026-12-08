@@ -14,7 +14,7 @@ import (
 	mh "github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 
-	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/taskrunner"
 )
@@ -203,7 +203,7 @@ func (q *Queue) awaitBlobAccepts(ctx context.Context, space did.DID, parts []reg
 	var waiting [][]taskrunner.TaskID
 	for _, p := range parts {
 		for _, d := range p.BlobDigests {
-			subject := spaceshardqueue.Subject(space, d)
+			subject := spacequeuelib.Subject(space, d)
 			if !seen[subject] {
 				seen[subject] = true
 				if len(due[subject]) > 0 {

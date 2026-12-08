@@ -223,7 +223,7 @@ failed and waits to retry is not replaced by a new submission, so queueing
 another beside it on every part and every Complete would multiply the
 concludes sent to an upload service that is already failing.
 
-A blob's accept runs under the blob's own subject (`spaceshardqueue.Subject`:
+A blob's accept runs under the blob's own subject (`spacequeuelib.Subject`:
 the space and the digest), the one the blob's releases and a write's adds
 run under, so a blob's conclude never overlaps its release or a reference
 being taken. It is a replacement due now, so a blob has at most one accept
@@ -562,6 +562,69 @@ later (`pendingRefTTL`, about when the provider expires an allocation that
 is never concluded), both in its own commit. An add waits at most 30 s
 (`addWaitLimit`) for a release ahead of it; past that the request fails with
 SlowDown for the client to retry.
+
+A stripe has a queue of its own, `queue-space-stripe`, in a package of its
+own (`queue/spacestripequeue`). Its subject is the space and the multihash
+of S, the link of the stripe's record, and its tasks are the stripe's add
+(`Queue.Add`), a parked stripe's accept, the expiry of the add's reference
+and the stripe's release. What the two queues do the same way is in
+`queue/spacequeuelib`, which knows neither: the subject, the pending
+reference an add takes, the checks a release makes before it acts, the
+crypto-shred, the action names, the waits and the retry policies. Each
+queue has handlers of its own for the rest, the expiry and the release
+among them, and its own `Flush`, `ReleaseNow`, `DropRefsNow`, `DrainSpace`
+and accept calls, which act on that queue alone. The add writes the intent and a `stripe_pieces` row for each
+slot, and commits them with the reference before it concludes the pieces'
+puts (`ConcludeStripe`). It succeeds only when the
+`/stripe/accept` receipt is a success that names S, and then records each
+piece where the receipt locates it. A stripe the space holds already is
+concluded all the same: the upload service accepts none of the new pieces,
+and the receipt locates the ones it holds. The release sends
+`/stripe/remove`, which the upload service answers with success for a stripe
+it does not hold, and deletes the piece rows with the intent and the
+encryption parameters kept under S. A stripe has no location or cached
+copy, and its park is on its piece rows, so its release looks none up and
+queues no eviction. Pieces are keyed by slot because they can share a
+digest: every piece of a stripe of copies has the same one.
+
+The stripe queue also parks a stripe, as the blob queue parks a part's
+blob. An add that parks (`Queue.Park`, `AddTask.Park`) takes the reference
+and concludes nothing: it
+writes the intent as `parked` and stores each piece's put state (its size,
+the add and accept tasks, the put invocation) on the piece's
+`stripe_pieces` row, with no network call, so everything commits with the
+add. The put state is on the piece rows because `blob_parks` is keyed by
+digest and two pieces of a stripe can share one. The put invocation is as
+sensitive as a blob park's. A stripe the space holds, or has parked
+already, keeps what it has, and the pieces the new write sent expire on
+their nodes: a stripe has no abort. `queue-space-stripe.accept`
+(`spacestripequeue.AcceptSpec`) concludes the stored pieces in slot order under the
+conclude timeout, makes the checks the add makes on the receipt, records
+each piece's location, clears the put state and marks accepted the parts
+the stripe completes (`registry.AcceptedStripeParts`), in its commit. It
+does nothing for a stripe with no park or with no reference left, and for a
+stripe already located it only marks the parts. A stripe the upload service
+does not accept (`ErrStripeNotAccepted`) never will be: the accept clears
+the put state at a checkpoint and fails for good, leaving the rows and the
+intent for the release, and its parts parked. Any other failure retries as
+a blob's accept does.
+
+The manifest says whether a body's digests are blobs' or stripes'
+(`Body.Striped`). The kind is decided there, once, and travels as separate
+lists from then on. A commit that discards a striped body marks its claim
+drops (`ClaimDrop.Stripe`), and the registry lists the releases those drops
+owe apart from the blobs' (`CommitWrites.StripeReleases` beside `Releases`),
+as it lists the expiries a claim of a stripe (`BlobClaim.Stripe`) takes over
+apart (`StripeExpiries` beside `Expiries`). The task that commits the writes
+applies them (`CommitWrites.Apply`) and then calls each queue's
+`QueueWrites`, which queues its own kind's releases and cancels its own
+kind's expiries. A request captures one authority for the releases it
+leaves (`spacequeuelib.Authority`: the chains for `/blob/remove`,
+`/blob/abort` and `/stripe/remove`), which the commit and abort tasks
+store, and each queue's release task carries only the chains its release
+reads (`ReleaseFrom`): `/blob/remove` and `/blob/abort` for a blob,
+`/stripe/remove` for a stripe. DeleteBucket drains each queue's releases in
+turn.
 
 The row the write records takes its references over. A PutObject's or
 CopyObject's commit claims each blob with the add's task ID

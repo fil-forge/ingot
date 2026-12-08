@@ -11,7 +11,9 @@ import (
 	"github.com/fil-forge/ingot/queue/bucketqueue"
 	"github.com/fil-forge/ingot/queue/multipartqueue"
 	"github.com/fil-forge/ingot/queue/shardqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	cbg "github.com/whyrusleeping/cbor-gen"
 )
 
@@ -43,9 +45,20 @@ func main() {
 	); err != nil {
 		panic(err)
 	}
+	if err := cfg.WriteMapEncodersToFile("../queue/spacequeuelib/cbor_gen.go", "spacequeuelib",
+		spacequeuelib.Authority{},
+	); err != nil {
+		panic(err)
+	}
 	if err := cfg.WriteMapEncodersToFile("../queue/spaceshardqueue/cbor_gen.go", "spaceshardqueue",
 		spaceshardqueue.AddTask{},
 		spaceshardqueue.ReleaseTask{},
+	); err != nil {
+		panic(err)
+	}
+	if err := cfg.WriteMapEncodersToFile("../queue/spacestripequeue/cbor_gen.go", "spacestripequeue",
+		spacestripequeue.AddTask{},
+		spacestripequeue.ReleaseTask{},
 	); err != nil {
 		panic(err)
 	}

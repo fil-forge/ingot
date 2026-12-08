@@ -106,11 +106,14 @@ func ManifestVersionID(mf *msbucket.ObjectManifest) string {
 // discardedVersion records a version permanently removed by a commit, for the
 // claim drops the commit carries (§8). seq disambiguates the claim rows:
 // unversioned generations share the "null" version id but never a claim id
-// (claimVersionID).
+// (claimVersionID). striped is whether the version's body is stored as
+// stripes, kept here because the drops are recorded after its manifest was
+// read.
 type discardedVersion struct {
 	versionID string
 	seq       uint64
 	digests   []multihash.Multihash
+	striped   bool
 }
 
 // Reserve allocates a version seq and mints its id ahead of the commit,
@@ -316,7 +319,7 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 				if err != nil {
 					return cid.Undef, err
 				}
-				discards = append(discards, discardedVersion{superseded.VersionID, superseded.Seq, digests})
+				discards = append(discards, discardedVersion{superseded.VersionID, superseded.Seq, digests, supersededMf.Body.Striped()})
 				discardSeqs = append(discardSeqs, superseded.Seq)
 				tx.AddGCCandidate(superseded.Manifest)
 			}
@@ -339,7 +342,7 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 						if err != nil {
 							return cid.Undef, err
 						}
-						discards = append(discards, discardedVersion{registry.NullVersionID, newLeaf.NullSeq, digests})
+						discards = append(discards, discardedVersion{registry.NullVersionID, newLeaf.NullSeq, digests, nullEm.Manifest.Body.Striped()})
 						discardSeqs = append(discardSeqs, newLeaf.NullSeq)
 						if prevTree, err = prevTree.Delete(ctx, nullKey); err != nil {
 							return cid.Undef, fmt.Errorf("prev delete null: %w", err)
@@ -453,7 +456,7 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 		}
 		q.addClaims(tx, st, key, claimVersionID(vid, seq), claimed, refs)
 		for _, d := range discards {
-			q.dropClaims(sc, st, key, claimVersionID(d.versionID, d.seq), d.digests)
+			q.dropClaims(sc, st, key, claimVersionID(d.versionID, d.seq), d.digests, d.striped)
 		}
 
 		// The bucket's object count: this version adds one, and each it
@@ -527,7 +530,7 @@ func (q *Queue) applyDeleteVersion(ctx context.Context, sc *commitScope, key, ve
 			if err != nil {
 				return cid.Undef, err
 			}
-			q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, mf), mf.Seq), digests)
+			q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, mf), mf.Seq), digests, mf.Body.Striped())
 			res.Found, res.DeleteMarker = true, mf.DeleteMarker
 			// The version is gone for good, so the bucket stops counting it.
 			tx.CountObjectRemoved()
@@ -604,7 +607,7 @@ func (q *Queue) applyDeleteVersion(ctx context.Context, sc *commitScope, key, ve
 		if err != nil {
 			return cid.Undef, err
 		}
-		q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, targetMf), targetMf.Seq), digests)
+		q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, targetMf), targetMf.Seq), digests, targetMf.Body.Striped())
 		res.Found, res.DeleteMarker = true, targetMf.DeleteMarker
 		// The version is gone for good, so the bucket stops counting it.
 		tx.CountObjectRemoved()

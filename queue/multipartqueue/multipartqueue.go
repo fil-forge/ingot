@@ -28,7 +28,9 @@ import (
 	"github.com/fil-forge/ingot/blockstore"
 	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/queue/bucketqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/taskrunner"
 )
@@ -240,7 +242,7 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 type AbortTask struct {
 	// Release is the authority the releases of the parts' blobs remove them
 	// with: the request's, or the create request's for the auto-abort.
-	Release spaceshardqueue.ReleaseTask
+	Release spacequeuelib.Authority
 	// Auto marks the auto-abort, which leaves an upload already completed or
 	// gone alone instead of failing with ErrNoSuchUpload.
 	Auto bool
@@ -260,7 +262,7 @@ type (
 type addPartCall struct {
 	part     registry.MultipartPart
 	tree     *registry.PartTree
-	release  spaceshardqueue.ReleaseTask
+	release  spacequeuelib.Authority
 	released []mh.Multihash
 }
 
@@ -335,7 +337,7 @@ func (q *Queue) runCreate(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 // addPartWaitLimit fails with ErrBusy. An upload no longer open is
 // ErrNoSuchUpload, and a reference to one of the part's blobs already gone
 // registry.ErrReferenceExpired.
-func (q *Queue) AddPart(ctx context.Context, part registry.MultipartPart, tree *registry.PartTree, release spaceshardqueue.ReleaseTask) ([]mh.Multihash, error) {
+func (q *Queue) AddPart(ctx context.Context, part registry.MultipartPart, tree *registry.PartTree, release spacequeuelib.Authority) ([]mh.Multihash, error) {
 	call := &addPartCall{part: part, tree: tree, release: release}
 	spec := uploadSpec(part.UploadID, AddPartAction, nil)
 	expires := time.Now().Add(addPartWaitLimit)
@@ -367,7 +369,15 @@ func (q *Queue) runAddPart(ctx context.Context, ex *taskrunner.Exec, _ taskrunne
 		return nil, err
 	}
 	w.Spawns = append(w.Spawns, acceptSpec(call.part.UploadID, time.Now().Add(q.limits.AcceptDelay)))
-	if err := spaceshardqueue.ApplyWrites(ctx, ex, w, call.release); err != nil {
+	// The writes list what they owe by kind, and each kind's queue queues
+	// its own.
+	if err := w.Apply(ctx, ex); err != nil {
+		return nil, err
+	}
+	if err := spaceshardqueue.QueueWrites(ctx, ex, w, call.release); err != nil {
+		return nil, err
+	}
+	if err := spacestripequeue.QueueWrites(ctx, ex, w, call.release); err != nil {
 		return nil, err
 	}
 	var released []mh.Multihash
@@ -506,13 +516,14 @@ func (q *Queue) runReap(ctx context.Context, ex *taskrunner.Exec, t taskrunner.T
 	return nil, ex.Write(ctx, st.SQL, st.Args...)
 }
 
-// spawnReleases queues, with the task, a release due at of each of digests
-// in space, carrying release's authority.
-func spawnReleases(ctx context.Context, ex *taskrunner.Exec, space did.DID, digests []mh.Multihash, release spaceshardqueue.ReleaseTask, at time.Time) error {
+// spawnReleases queues, with the task, a release due at of each of digests,
+// blobs in space, carrying the chains of auth a blob's release reads.
+func spawnReleases(ctx context.Context, ex *taskrunner.Exec, space did.DID, digests []mh.Multihash, auth spacequeuelib.Authority, at time.Time) error {
+	release := spaceshardqueue.ReleaseFrom(auth)
 	specs := make([]taskrunner.Spec, len(digests))
 	for i, d := range digests {
 		var err error
-		if specs[i], err = release.Spec(space, d, at); err != nil {
+		if specs[i], err = spaceshardqueue.ReleaseSpec(space, d, at, release); err != nil {
 			return err
 		}
 	}

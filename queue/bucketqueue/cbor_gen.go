@@ -80,7 +80,7 @@ func (t *BucketCommitTask) MarshalCBOR(w io.Writer) error {
 
 	}
 
-	// t.Release (spaceshardqueue.ReleaseTask) (struct)
+	// t.Release (spacequeuelib.Authority) (struct)
 	if len("Release") > 1000000 {
 		return xerrors.Errorf("Value in field \"Release\" was too long")
 	}
@@ -189,7 +189,7 @@ func (t *BucketCommitTask) UnmarshalCBOR(r io.Reader) (err error) {
 
 				}
 			}
-			// t.Release (spaceshardqueue.ReleaseTask) (struct)
+			// t.Release (spacequeuelib.Authority) (struct)
 		case "Release":
 
 			{

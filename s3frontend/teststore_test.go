@@ -23,7 +23,9 @@ import (
 	"github.com/fil-forge/ingot/queue/bucketqueue"
 	"github.com/fil-forge/ingot/queue/multipartqueue"
 	"github.com/fil-forge/ingot/queue/shardqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/libforge/taskrunner/taskrunnertest"
@@ -88,6 +90,7 @@ func newTestStoreWithLease(t testing.TB, ttl time.Duration) *testStore {
 			// Commits run sync, in the request; the workers run ships.
 			{Name: bucketqueue.Name, Workers: 2},
 			{Name: spaceshardqueue.Name, Workers: 2},
+			{Name: spacestripequeue.Name, Workers: 2},
 			{Name: shardqueue.Name, Workers: 2},
 		},
 		LeaseTTL:     ttl,
@@ -325,10 +328,10 @@ func (s *testStore) ListReleasesBySpace(ctx context.Context, space did.DID) ([]p
 	}
 	var out []pendingRelease
 	for _, t := range tasks {
-		if t.Action != spaceshardqueue.ReleaseAction || t.State != "pending" {
+		if t.Action != spacequeuelib.ReleaseAction || t.State != "pending" {
 			continue
 		}
-		sp, d, err := spaceshardqueue.ParseSubject(t.Subject)
+		sp, d, err := spacequeuelib.ParseSubject(t.Subject)
 		if err != nil {
 			return nil, err
 		}
@@ -347,7 +350,7 @@ func (s *testStore) ListReleasesBySpace(ctx context.Context, space did.DID) ([]p
 // EnqueueRelease queues the release of digest in space at notBefore, as a
 // commit dropping its last claim would, with no authority of its own.
 func (s *testStore) EnqueueRelease(ctx context.Context, space did.DID, digest multihash.Multihash, notBefore time.Time) error {
-	spec, err := (spaceshardqueue.ReleaseTask{}).Spec(space, digest, notBefore)
+	spec, err := spaceshardqueue.ReleaseSpec(space, digest, notBefore, spaceshardqueue.ReleaseTask{})
 	if err != nil {
 		return err
 	}
@@ -360,9 +363,9 @@ func (s *testStore) EnqueueRelease(ctx context.Context, space did.DID, digest mu
 func (s *testStore) ReleasingDigests(ctx context.Context, space did.DID, digests []multihash.Multihash) (map[string]bool, error) {
 	subjects := make([]string, len(digests))
 	for i, d := range digests {
-		subjects[i] = spaceshardqueue.Subject(space, d)
+		subjects[i] = spacequeuelib.Subject(space, d)
 	}
-	pending, err := s.tasks.Pending(ctx, spaceshardqueue.Name, subjects, taskrunner.WithActions(spaceshardqueue.ReleaseAction))
+	pending, err := s.tasks.Pending(ctx, spaceshardqueue.Name, subjects, taskrunner.WithActions(spacequeuelib.ReleaseAction))
 	if err != nil {
 		return nil, err
 	}
@@ -397,7 +400,7 @@ func (b *Backend) SweepPendingReleases(ctx context.Context) (int, error) {
 	before := map[taskrunner.TaskID]bool{}
 	seen := map[string]bool{}
 	for _, t := range tasks {
-		if t.Action != spaceshardqueue.ReleaseAction || t.State != "pending" {
+		if t.Action != spacequeuelib.ReleaseAction || t.State != "pending" {
 			continue
 		}
 		before[t.ID] = true
@@ -406,7 +409,7 @@ func (b *Backend) SweepPendingReleases(ctx context.Context) (int, error) {
 			subjects = append(subjects, t.Subject)
 		}
 		if t.Attempts > 0 {
-			if _, err := storeFor(b).tasks.Expedite(ctx, spaceshardqueue.Name, t.Subject, spaceshardqueue.ReleaseAction); err != nil {
+			if _, err := storeFor(b).tasks.Expedite(ctx, spaceshardqueue.Name, t.Subject, spacequeuelib.ReleaseAction); err != nil {
 				return 0, err
 			}
 		}
@@ -442,7 +445,7 @@ func (s *testStore) runDueExpiries(ctx context.Context, b *Backend) error {
 	now := time.Now()
 	seen := map[string]bool{}
 	for _, t := range tasks {
-		if t.Action != spaceshardqueue.ExpireAction || t.State != "pending" || seen[t.Subject] {
+		if t.Action != spacequeuelib.ExpireAction || t.State != "pending" || seen[t.Subject] {
 			continue
 		}
 		if t.NotBefore != nil && t.NotBefore.After(now) {
@@ -460,8 +463,8 @@ func (s *testStore) runDueExpiries(ctx context.Context, b *Backend) error {
 // PendingExpiries returns the queue-space-shard.expire tasks pending on
 // digest in space: the expiries of the pending references writes hold on it.
 func (s *testStore) PendingExpiries(ctx context.Context, space did.DID, digest multihash.Multihash) ([]taskrunner.TaskID, error) {
-	subject := spaceshardqueue.Subject(space, digest)
-	pending, err := s.tasks.Pending(ctx, spaceshardqueue.Name, []string{subject}, taskrunner.WithActions(spaceshardqueue.ExpireAction))
+	subject := spacequeuelib.Subject(space, digest)
+	pending, err := s.tasks.Pending(ctx, spaceshardqueue.Name, []string{subject}, taskrunner.WithActions(spacequeuelib.ExpireAction))
 	if err != nil {
 		return nil, err
 	}
@@ -483,9 +486,15 @@ func (s *testStore) PutPart(ctx context.Context, p registry.MultipartPart, tree 
 	if err != nil {
 		return nil, err
 	}
-	specs, err := spaceshardqueue.OwedSpecs(w, spaceshardqueue.ReleaseTask{})
-	if err != nil {
-		return nil, err
+	// A part's blobs are blobs, so what its writes owe is all on the blob
+	// queue.
+	specs := slices.Clone(w.Spawns)
+	for _, r := range w.Releases {
+		spec, err := spaceshardqueue.ReleaseSpec(r.Space, r.Digest, r.At, spaceshardqueue.ReleaseTask{})
+		if err != nil {
+			return nil, err
+		}
+		specs = append(specs, spec)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -570,10 +579,10 @@ func releaseSpaces(t *testing.T, mem *testStore) []did.DID {
 	require.NoError(t, err, "queued releases")
 	var out []did.DID
 	for _, task := range tasks {
-		if task.Action != spaceshardqueue.ReleaseAction {
+		if task.Action != spacequeuelib.ReleaseAction {
 			continue
 		}
-		space, _, err := spaceshardqueue.ParseSubject(task.Subject)
+		space, _, err := spacequeuelib.ParseSubject(task.Subject)
 		require.NoError(t, err, "space-shard subject")
 		if !slices.Contains(out, space) {
 			out = append(out, space)
