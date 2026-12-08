@@ -93,7 +93,8 @@ and decoded. Fewer than k left ends the read: GetObject opens the first
 stripe of the range before it answers, so that case answers 503
 ServiceUnavailable with no body, and later in the body it ends the
 response short. A stripe of copies is read from one copy, and from the
-next from the byte reached when one fails.
+next copy from the byte reached when one fails or stalls: a read asked for
+again starts at the next location (`blockstore.WithLocationOffset`).
 
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
@@ -751,7 +752,8 @@ node it reads from (`blockstore.NodeOf`). Given the stripe's record,
 in the order the layout deals them, opened in parallel, or from one copy
 (`recordsByStripe.open`), and decrypts it with the parameters under S. A
 record read from the catalog must link to S. A piece
-that cannot be opened fails the read: nothing is rebuilt from parity.
+that cannot be read is read around from parity (see "In a region that
+codes" above).
 
 The row the write records takes its references over. A PutObject's or
 CopyObject's commit claims each blob with the add's task ID

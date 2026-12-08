@@ -241,7 +241,9 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 	if n.lost[string(digest)] {
 		return nil, blockstore.ErrNotFound
 	}
-	if n.stalled[string(digest)] {
+	// A stalled piece is the first copy's: a read that starts at another
+	// location reaches a node that answers.
+	if n.stalled[string(digest)] && blockstore.LocationOffset(ctx) == 0 {
 		return stalledRead{ctx}, nil
 	}
 	for _, sl := range n.slots {
