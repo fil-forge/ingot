@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/fil-forge/versitygw/s3response"
 
@@ -83,22 +84,6 @@ func TestStripeBodyOpenerReadsARangeOfAStripeFromItsNodes(t *testing.T) {
 			require.True(t, bytes.Equal(body[start:end+1], got), "the range read back differs from the bytes stored (%d bytes read, %d wanted)", len(got), end-start+1)
 		})
 	}
-}
-
-func TestStripeBodyOpenerFailsTheReadWhenADataPieceCannotBeOpened(t *testing.T) {
-	b, _, nodes := newStripeBackend(t)
-	body := codedBody()
-	refs, records := putStripe(t, b, nodes, body)
-	nodes.lose(nodes.sent()[0].digests(t)[1])
-	ctx, space := context.Background(), bucketSpace(t, b)
-
-	opener, err := b.stripeBodyOpener(ctx, space, refs, records, false, 0, int64(len(body))-1)
-	require.NoError(t, err, "opener")
-	rc := msbucket.OpenBodyRange(ctx, opener, space, refs, 0, int64(len(body))-1)
-	defer rc.Close()
-	_, err = io.ReadAll(rc)
-
-	require.ErrorContains(t, err, "stripe piece 1")
 }
 
 func TestStripeBodyOpenerRefusesAStripeItHasNoRecordOf(t *testing.T) {
@@ -243,4 +228,96 @@ func TestAPinnedCopyReadsItsStripeRecordsSeveralAtOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, len(digests))
 	require.Greater(t, cat.max, 1, "records loaded at once")
+}
+
+// codedPieces puts a coded body under any-key and returns it with the
+// digests of its stripe's pieces, data then parity.
+func codedPieces(t *testing.T, b *Backend, nodes *stripeNodes) ([]byte, [][]byte) {
+	t.Helper()
+	body := testBody(5<<20 + 12345)
+	putObjV(t, b, "any-key", body)
+	return body, nodes.sent()[0].digests(t)
+}
+
+func TestGetObjectReadsAroundAPieceThatFails(t *testing.T) {
+	for name, fail := range map[string]func(nodes *stripeNodes, pieces [][]byte){
+		"a data piece lost before the read": func(n *stripeNodes, p [][]byte) { n.lose(p[1]) },
+		"a data piece failing part way":     func(n *stripeNodes, p [][]byte) { n.failAfter(p[0], 1<<20+5, -1) },
+		"a data piece failing once":         func(n *stripeNodes, p [][]byte) { n.failAfter(p[2], 300_000, 1) },
+		// With every parity piece lost, only asking for the piece again reads past it.
+		"a data piece failing once with no parity left": func(n *stripeNodes, p [][]byte) {
+			for _, parity := range p[anyK:] {
+				n.lose(parity)
+			}
+			n.failAfter(p[2], 300_000, 1)
+		},
+		"a data piece that stalls":       func(n *stripeNodes, p [][]byte) { n.stall(p[2]) },
+		"two data pieces lost":           func(n *stripeNodes, p [][]byte) { n.lose(p[0]); n.lose(p[2]) },
+		"a data and a parity piece lost": func(n *stripeNodes, p [][]byte) { n.lose(p[1]); n.lose(p[anyK]) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			setPieceStallTimeout(t, 200*time.Millisecond)
+			b, _, nodes := newStripeBackend(t)
+			body, pieces := codedPieces(t, b, nodes)
+			fail(nodes, pieces)
+
+			_, got, err := getObjV(t, b, "any-key", "")
+			require.NoError(t, err, "GetObject")
+			require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored (%d bytes read, %d wanted)", len(got), len(body))
+
+			start, end := len(body)/3, len(body)-3
+			got = getRange(t, b, "any-key", fmt.Sprintf("bytes=%d-%d", start, end))
+			require.True(t, bytes.Equal(body[start:end+1], got), "the range read back differs from the bytes stored")
+		})
+	}
+}
+
+func TestGetObjectReadsAStripeOfCopiesPastACopyThatFailsPartWay(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	body := testBody(70_000)
+	putObjV(t, b, "any-key", body)
+	nodes.failAfter(nodes.sent()[0].digests(t)[0], 30_000, 1)
+
+	_, got, err := getObjV(t, b, "any-key", "")
+
+	require.NoError(t, err, "GetObject")
+	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
+}
+
+func TestGetObjectAnswersServiceUnavailableWhenFewerThanKPiecesOpen(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	_, pieces := codedPieces(t, b, nodes)
+	// anyM+1 pieces lost leaves anyK-1.
+	for _, p := range pieces[:anyM+1] {
+		nodes.lose(p)
+	}
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.Equal(t, errServiceUnavailable, err)
+}
+
+func TestGetObjectEndsTheBodyWhenFewerThanKPiecesRemainPartWay(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	body, pieces := codedPieces(t, b, nodes)
+	for _, p := range pieces[:anyM+1] {
+		nodes.failAfter(p, 1<<20+5, -1)
+	}
+	bucket, key := "bk", "any-key"
+
+	out, err := b.GetObject(context.Background(), &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+	require.NoError(t, err, "GetObject answers before the pieces fail")
+	defer out.Body.Close()
+	got, err := io.ReadAll(out.Body)
+
+	require.ErrorIs(t, err, errStripeUnreadable)
+	require.Less(t, len(got), len(body), "bytes read before the body ended")
+}
+
+// setPieceStallTimeout sets how long a read of a piece may go unanswered
+// for the test.
+func setPieceStallTimeout(t *testing.T, d time.Duration) {
+	old := pieceStallTimeout
+	pieceStallTimeout = d
+	t.Cleanup(func() { pieceStallTimeout = old })
 }

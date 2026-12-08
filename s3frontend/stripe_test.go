@@ -9,6 +9,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -48,6 +49,10 @@ type stripeNodes struct {
 	removed  []cid.Cid
 	// lost are the digests of the pieces the nodes no longer serve.
 	lost map[string]bool
+	// failing are the pieces whose reads fail part way, and stalled those
+	// whose reads never answer, by digest.
+	failing map[string]*pieceFailure
+	stalled map[string]bool
 	// startErr and concludeErr, when set, are the answers to a /stripe/add
 	// and to a conclude. A test that changes concludeErr between concludes
 	// sets it with failConcludes.
@@ -73,7 +78,7 @@ type sentSlot struct {
 }
 
 func newStripeNodes() *stripeNodes {
-	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}}
+	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, stalled: map[string]bool{}}
 }
 
 func (n *stripeNodes) StartBlob(ctx context.Context, space did.DID, size int64) (uploader.StreamedBlob, error) {
@@ -230,20 +235,57 @@ func (n *stripeNodes) GetBlock(context.Context, did.DID, cid.Cid) (block.Block, 
 
 // OpenBlob serves a piece from the bytes a slot was sent, unless the piece
 // is lost.
-func (n *stripeNodes) OpenBlob(_ context.Context, _ did.DID, digest multihash.Multihash) (io.ReadCloser, error) {
+func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.Multihash) (io.ReadCloser, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.lost[string(digest)] {
 		return nil, blockstore.ErrNotFound
 	}
+	if n.stalled[string(digest)] {
+		return stalledRead{ctx}, nil
+	}
 	for _, sl := range n.slots {
 		sum := sha256.Sum256(sl.data)
 		if d, _ := multihash.Encode(sum[:], multihash.SHA2_256); bytes.Equal(d, digest) {
-			return io.NopCloser(bytes.NewReader(sl.data)), nil
+			var r io.Reader = bytes.NewReader(sl.data)
+			if f := n.failing[string(digest)]; f != nil && f.times != 0 {
+				f.times--
+				r = io.MultiReader(io.LimitReader(r, int64(f.after)), iotest.ErrReader(errors.New("the node went away")))
+			}
+			return io.NopCloser(r), nil
 		}
 	}
 	return nil, blockstore.ErrNotFound
 }
+
+// pieceFailure is a piece whose next times reads fail after after bytes;
+// times < 0 is every read.
+type pieceFailure struct{ after, times int }
+
+// failAfter makes the reads of the piece with the given digest fail after
+// after bytes, times times (every time when times < 0).
+func (n *stripeNodes) failAfter(digest []byte, after, times int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.failing[string(digest)] = &pieceFailure{after: after, times: times}
+}
+
+// stall makes the reads of the piece with the given digest never answer.
+func (n *stripeNodes) stall(digest []byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.stalled[string(digest)] = true
+}
+
+// stalledRead is a read that answers only when its request is cancelled.
+type stalledRead struct{ ctx context.Context }
+
+func (s stalledRead) Read([]byte) (int, error) {
+	<-s.ctx.Done()
+	return 0, s.ctx.Err()
+}
+
+func (stalledRead) Close() error { return nil }
 
 // lose makes the nodes serve no piece with the given digest.
 func (n *stripeNodes) lose(digest []byte) {

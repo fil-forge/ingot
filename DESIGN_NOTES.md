@@ -85,6 +85,16 @@ records the part carries. A CopyObject that pins a source of stripes lists
 the same stripes, with their records, and its reference to each counts
 while a piece of the stripe is located.
 
+A coded stripe is read from its data pieces, opened in parallel
+(`s3frontend/stripe_read.go`). A piece that fails, or sends nothing for
+30 s, is asked for again from the byte it reached; when it fails again the
+rest of the stripe is read from k of the pieces left, data before parity,
+and decoded. Fewer than k left ends the read: GetObject opens the first
+stripe of the range before it answers, so that case answers 503
+ServiceUnavailable with no body, and later in the body it ends the
+response short. A stripe of copies is read from one copy, and from the
+next from the byte reached when one fails.
+
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
 need (the release proofs). A Put covers PutObject, CopyObject, CompleteMultipartUpload and
