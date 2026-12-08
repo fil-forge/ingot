@@ -950,6 +950,11 @@ func (b *Backend) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.
 		cr := fmt.Sprintf("bytes %d-%d/%d", startOffset, startOffset+length-1, objSize)
 		contentRange = &cr
 	}
+	if mf.Body.Striped() {
+		if body, err = openFirstStripe(body); err != nil {
+			return nil, err
+		}
+	}
 
 	// x-amz-object-lock-* headers and the tag count of the resolved version
 	// (docs/s3-object-lock.md §8; docs/s3-object-tagging.md §5).
