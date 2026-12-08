@@ -664,9 +664,10 @@ type uploaderResult struct {
 // provideUploader builds the guppy-style edge client that ships to Forge via
 // the upload service (/blob/add → /ucan/conclude → /blob/accept → /index/add).
 // The same client both ships sealed catalog shards (Uploader) and streams
-// individual body blobs (Streaming).
-func provideUploader(blobClient blobHTTPClient, c *forgeclient.Client, logger *zap.Logger) (uploaderResult, error) {
-	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: blobClient.Client, Logger: logger})
+// individual body blobs (Streaming). In a region that codes (StripeK set) it
+// stores each shard and its index as uploader.CatalogCopies copies.
+func provideUploader(cfg config.Config, blobClient blobHTTPClient, c *forgeclient.Client, logger *zap.Logger) (uploaderResult, error) {
+	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: blobClient.Client, Logger: logger, CatalogStripes: cfg.StripeK > 0})
 	if err != nil {
 		return uploaderResult{}, err
 	}

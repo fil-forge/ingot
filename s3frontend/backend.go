@@ -417,6 +417,9 @@ func New(d Deps) (*Backend, error) {
 			ReleaseGrace: d.ReleaseGrace,
 			Logger:       logger,
 		}
+		// Whatever StripeK is: rows written while the region coded name
+		// stripes after it stops.
+		bd.CatalogStripes = d.Stripes
 		if d.tuneBuckets != nil {
 			d.tuneBuckets(&bd)
 		}

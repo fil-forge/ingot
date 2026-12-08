@@ -77,6 +77,13 @@ type SegmentMeta struct {
 	// (the CAR + this index) — the registrations DeleteBucket must release.
 	IndexDigest multihash.Multihash
 
+	// CARStripe and IndexStripe are the multihashes of the stripes the
+	// segment's CAR and its index blob are stored as, recorded before a ship
+	// sends anything. Both are nil for a segment whose ship stores blobs.
+	// They are what DeleteBucket removes, so a ship interrupted at any point
+	// leaves nothing the row does not name.
+	CARStripe, IndexStripe multihash.Multihash
+
 	// DeadBytes is how much of this segment was dead on arrival, recorded
 	// when it shipped: the bytes of its blocks that its last op-root no
 	// longer reached. -1 when it wasn't measured. Meaningful only once
@@ -122,6 +129,11 @@ type Meta interface {
 	// this segment (catalog roots are the MST roots durable on Forge), and
 	// the drop of its journaled blocks. The caller checkpoints them.
 	MarkSegmentShipped(ctx context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error
+
+	// MarkSegmentStripes records the stripes a ship is about to store the
+	// segment's CAR and its index blob as. A ship calls it on every attempt,
+	// with the same values each time.
+	MarkSegmentStripes(ctx context.Context, plane blockstore.Plane, seq uint64, car, index multihash.Multihash) error
 
 	// DeleteSegment removes a segment row (cascades to op-root rows).
 	DeleteSegment(ctx context.Context, plane blockstore.Plane, seq uint64) error

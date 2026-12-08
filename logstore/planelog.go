@@ -425,6 +425,9 @@ func (pl *PlaneLog) shipOne(ctx context.Context, w blockstore.Writes, seg *Segme
 		if err := seg.seal(ctx, pl.meta); err != nil {
 			return fmt.Errorf("logstore: record %s segment %d seal: %w", pl.plane, seg.Seq(), err)
 		}
+		if err := pl.recordStripes(ctx, seg); err != nil {
+			return err
+		}
 		indexDigest, err := pl.pc.Flush(ctx, seg)
 		if err != nil {
 			return fmt.Errorf("logstore: ship %s segment %d: %w", pl.plane, seg.Seq(), err)
@@ -441,6 +444,27 @@ func (pl *PlaneLog) shipOne(ctx context.Context, w blockstore.Writes, seg *Segme
 	}
 	seg.markShipped(shippedAt)
 	pl.runRetention(ctx)
+	return nil
+}
+
+// recordStripes writes on seg's row the stripes its Flush is about to store,
+// when the plane has a Stripes hook and the hook names any. It runs before
+// every Flush: a Flush that is interrupted has stored only what the row
+// names, so DeleteBucket can remove it.
+func (pl *PlaneLog) recordStripes(ctx context.Context, seg *Segment) error {
+	if pl.pc.Stripes == nil {
+		return nil
+	}
+	car, index, err := pl.pc.Stripes(seg)
+	if err != nil {
+		return fmt.Errorf("logstore: stripes of %s segment %d: %w", pl.plane, seg.Seq(), err)
+	}
+	if len(car) == 0 {
+		return nil
+	}
+	if err := pl.meta.MarkSegmentStripes(ctx, pl.plane, seg.Seq(), car, index); err != nil {
+		return fmt.Errorf("logstore: record %s segment %d stripes: %w", pl.plane, seg.Seq(), err)
+	}
 	return nil
 }
 

@@ -54,6 +54,12 @@ type Deps struct {
 	Sessions SessionLister
 	// Remover releases a deleted bucket's catalog segments from its space.
 	Remover uploader.BlobRemover
+	// CatalogStripes removes the stripes a deleted bucket's catalog segments
+	// and index blobs are stored as, each named on its segment's row. It is
+	// wired whether or not the region codes, since rows written while it
+	// coded name stripes. Nil fails the delete of a bucket whose rows name
+	// any.
+	CatalogStripes uploader.StripeUploader
 	// Buckets deletes a bucket's space.
 	Buckets bucketauthority.BucketAuthority
 	// Authority lends a delete's request authority to the tasks it drains.
@@ -90,6 +96,7 @@ type Queue struct {
 	log          blockstore.Log
 	sessions     SessionLister
 	remover      uploader.BlobRemover
+	stripes      uploader.StripeUploader
 	buckets      bucketauthority.BucketAuthority
 	proofs       *authority.Resolver
 	blobs        *spaceshardqueue.Queue
@@ -113,6 +120,7 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		log:          d.Log,
 		sessions:     d.Sessions,
 		remover:      d.Remover,
+		stripes:      d.CatalogStripes,
 		buckets:      d.Buckets,
 		proofs:       d.Authority,
 		blobs:        d.Blobs,

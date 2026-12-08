@@ -48,6 +48,8 @@ type fakeMeta struct {
 	// hangs, as on a connection lost in a failover.
 	sealGate   chan struct{}
 	onSealWait func(seq uint64)
+	// failStripes, if set, is what every MarkSegmentStripes call fails with.
+	failStripes error
 }
 
 type shipEvent struct {
@@ -215,6 +217,18 @@ func (f *fakeMeta) stamp(st shipStamp) {
 	m.IndexDigest = st.indexDigest
 	m.DeadBytes = st.deadBytes
 	f.shipped = append(f.shipped, shipEvent{seq: st.seq, plane: st.plane, rowSealed: m.State == StateSealed && len(m.SHA256) > 0})
+}
+
+func (f *fakeMeta) MarkSegmentStripes(_ context.Context, _ blockstore.Plane, seq uint64, car, index multihash.Multihash) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failStripes != nil {
+		return f.failStripes
+	}
+	if m, ok := f.segments[seq]; ok {
+		m.CARStripe, m.IndexStripe = car, index
+	}
+	return nil
 }
 
 func (f *fakeMeta) DeleteSegment(_ context.Context, plane blockstore.Plane, seq uint64) error {
@@ -1311,4 +1325,105 @@ func TestAppendGoesOnWhenTheFullSegmentsSealIsNotRecorded(t *testing.T) {
 	require.Len(t, meta.shipped, 1)
 	require.Equal(t, first, meta.shipped[0].seq)
 	require.True(t, meta.shipped[0].rowSealed, "segment %d shipped while its row wasn't stamped sealed", first)
+}
+
+// stripes is the pair of stripes a segment's row records.
+type stripes struct{ car, index multihash.Multihash }
+
+// soleRowStripes is the stripes on meta's only segment row.
+func soleRowStripes(t *testing.T, meta *fakeMeta) stripes {
+	t.Helper()
+	meta.mu.Lock()
+	defer meta.mu.Unlock()
+	require.Len(t, meta.segments, 1, "segment rows")
+	for _, m := range meta.segments {
+		return stripes{m.CARStripe, m.IndexStripe}
+	}
+	return stripes{}
+}
+
+// openStoreWithOneSealedSegment opens a store whose catalog plane ships
+// with pc's Flush and Stripes, and seals one segment in it.
+func openStoreWithOneSealedSegment(t *testing.T, pc PlaneConfig) (*Store, *fakeMeta) {
+	t.Helper()
+	pc.SealBytes, pc.SealAge, pc.Ship = 64, time.Hour, true
+	meta := newFakeMeta()
+	s, err := Open(t.Context(), Config{Dir: t.TempDir(), Meta: meta, Catalog: pc, Logger: zaptest.NewLogger(t)})
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	// The batch is over SealBytes, so it seals its segment.
+	_, err = s.AppendBatch(t.Context(), []block.Block{makeBlock(t, make([]byte, 80))},
+		blockstore.OpRoot{Bucket: "any-bucket", Root: makeRoot(t, "any-root")})
+	require.NoError(t, err, "append")
+	waitFor(t, "the segment to seal", func() bool {
+		s.catalog.catMu.RLock()
+		defer s.catalog.catMu.RUnlock()
+		return len(s.catalog.sealed) == 1
+	})
+	return s, meta
+}
+
+// anyStripes is a Stripes hook that names the same two stripes for every
+// segment, and the stripes it names.
+func anyStripes() (func(*Segment) (multihash.Multihash, multihash.Multihash, error), stripes) {
+	want := stripes{car: multihash.Multihash("any car stripe"), index: multihash.Multihash("any index stripe")}
+	return func(*Segment) (multihash.Multihash, multihash.Multihash, error) { return want.car, want.index, nil }, want
+}
+
+func TestShipRecordsBothStripesOnTheRowBeforeTheFlushRuns(t *testing.T) {
+	hook, want := anyStripes()
+	var meta *fakeMeta
+	var atFlush stripes
+	s, meta := openStoreWithOneSealedSegment(t, PlaneConfig{
+		Stripes: hook,
+		Flush: func(context.Context, *Segment) (multihash.Multihash, error) {
+			atFlush = soleRowStripes(t, meta)
+			return nil, nil
+		},
+	})
+
+	require.NoError(t, s.Ship(t.Context(), nopWrites{}))
+
+	require.Equal(t, want, atFlush)
+}
+
+func TestTheRowKeepsBothStripesWhenTheFlushFails(t *testing.T) {
+	hook, want := anyStripes()
+	down := errors.New("upload service down")
+	s, meta := openStoreWithOneSealedSegment(t, PlaneConfig{
+		Stripes: hook,
+		Flush:   func(context.Context, *Segment) (multihash.Multihash, error) { return nil, down },
+	})
+
+	require.ErrorIs(t, s.Ship(t.Context(), nopWrites{}), down)
+
+	require.Equal(t, want, soleRowStripes(t, meta))
+}
+
+func TestShipRecordsNoStripesWithoutAStripesHook(t *testing.T) {
+	s, meta := openStoreWithOneSealedSegment(t, PlaneConfig{
+		Flush: func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil },
+	})
+
+	require.NoError(t, s.Ship(t.Context(), nopWrites{}))
+
+	require.Equal(t, stripes{}, soleRowStripes(t, meta))
+}
+
+func TestShipFailsBeforeTheFlushWhenTheStripesCannotBeRecorded(t *testing.T) {
+	hook, _ := anyStripes()
+	flushed := false
+	s, meta := openStoreWithOneSealedSegment(t, PlaneConfig{
+		Stripes: hook,
+		Flush: func(context.Context, *Segment) (multihash.Multihash, error) {
+			flushed = true
+			return nil, nil
+		},
+	})
+	meta.failStripes = errors.New("registry down")
+
+	err := s.Ship(t.Context(), nopWrites{})
+
+	require.ErrorIs(t, err, meta.failStripes)
+	require.False(t, flushed, "the segment was flushed with no record of its stripes")
 }
