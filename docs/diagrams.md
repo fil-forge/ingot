@@ -207,7 +207,7 @@ flowchart TB
         commit["queue-bucket.commit: manifest + MST splice into OpStaging,<br/>one fsynced AppendBatch into the bucket's log,<br/>guarded root advance journaling the new blocks<br/>in Postgres (catalog_journal), 200 to the client"]
         seal["open segment seals at SealBytes / SealBlocks / SealAge<br/>(CAR + .idx + .ops)"]
         ship["queue-bucket.ship: /blob/add the sealed CAR<br/>(in a region that codes, /stripe/add of three copies),<br/>PUT, conclude, accept"]
-        incl["blob_locations (the CAR) + shard_inclusions<br/>(inner byte ranges), then the guarded<br/>forge_root_cid advance, the segment's journal<br/>rows deleted, and retention"]
+        incl["blob_locations (the CAR) + shard_inclusions<br/>(inner byte ranges), stripe_pieces for each copy<br/>of the CAR (in a region that codes), then the guarded<br/>forge_root_cid advance, the segment's journal<br/>rows deleted, and retention"]
         commit --> seal --> ship --> incl
     end
 

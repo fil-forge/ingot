@@ -215,9 +215,10 @@ byte range inside a segment works unchanged and reading a segment needs no
 stripe record. The first copy's location is recorded for the CAR, as in
 step 5, and every copy's location is recorded as a piece of the stripe
 (`registry.Postgres.PutStripePieces`), so a read of the segment or of a
-block in it tries each copy in turn. `/index/add` follows as before. The segment's row keeps the CAR's size (`size_bytes`)
-and, written with `index_digest` when the segment is marked shipped, the
-index blob's (`index_size`). At DeleteBucket each segment's CAR and index
+block in it tries each copy in turn. `/index/add` follows as before. The
+segment's row keeps the CAR's size (`size_bytes`) and, written with
+`index_digest` when the segment is marked shipped, the index blob's
+(`index_size`). At DeleteBucket each segment's CAR and index
 blob is removed twice: `/stripe/remove` for the S its digest and the size
 on the segment's row name (`uploader.CatalogStripe`), and `/blob/remove`, which releases a segment
 shipped before the region began coding. An index with no recorded size was
