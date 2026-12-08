@@ -96,6 +96,14 @@ response short. A stripe of copies is read from one copy, and from the
 next copy from the byte reached when one fails or stalls: a read asked for
 again starts at the next location (`blockstore.WithLocationOffset`).
 
+A piece that sends wrong bytes is found by the chunk that fails
+authentication (`s3frontend/stripe_check.go`): the chunk is decrypted again
+with each piece left out in turn, and when none of those decrypts, every
+whole piece is hashed against its digest in the record. The pieces found
+are read around for the rest of the body. Ranges of pieces have no check
+of their own, so a body stored as received, or a copy, that sends wrong
+bytes is served as sent.
+
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
 need (the release proofs). A Put covers PutObject, CopyObject, CompleteMultipartUpload and

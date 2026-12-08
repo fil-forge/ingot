@@ -55,6 +55,8 @@ type stripeNodes struct {
 	// refused counts the opens of a piece still to be refused.
 	refused map[string]int
 	stalled map[string]bool
+	// wrong are the pieces the nodes send with their bytes flipped.
+	wrong map[string]bool
 	// open counts the piece reads opened and not yet closed.
 	open int
 	// startErr and concludeErr, when set, are the answers to a /stripe/add
@@ -75,7 +77,7 @@ type sentSlot struct {
 }
 
 func newStripeNodes() *stripeNodes {
-	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, stalled: map[string]bool{}, refused: map[string]int{}}
+	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, stalled: map[string]bool{}, refused: map[string]int{}, wrong: map[string]bool{}}
 }
 
 func (n *stripeNodes) StartBlob(ctx context.Context, space did.DID, size int64) (uploader.StreamedBlob, error) {
@@ -214,6 +216,15 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 		sum := sha256.Sum256(sl.data)
 		if d, _ := multihash.Encode(sum[:], multihash.SHA2_256); bytes.Equal(d, digest) {
 			var r io.Reader = bytes.NewReader(sl.data)
+			if n.wrong[string(digest)] {
+				flipped := bytes.Clone(sl.data)
+				// A pattern of the piece's own, so that wrong pieces do not
+				// cancel out when parity is decoded from them.
+				for i := range flipped {
+					flipped[i] ^= byte(i) | 1 ^ digest[len(digest)-1]
+				}
+				r = bytes.NewReader(flipped)
+			}
 			if f := n.failing[string(digest)]; f != nil && f.times != 0 {
 				f.times--
 				r = io.MultiReader(io.LimitReader(r, int64(f.after)), iotest.ErrReader(errors.New("the node went away")))
@@ -265,6 +276,14 @@ func (n *stripeNodes) refuse(digest []byte, times int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.refused[string(digest)] = times
+}
+
+// sendWrong makes the nodes send the piece with the given digest with its
+// bytes flipped.
+func (n *stripeNodes) sendWrong(digest []byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.wrong[string(digest)] = true
 }
 
 // stall makes the reads of the piece with the given digest never answer.

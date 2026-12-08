@@ -334,6 +334,43 @@ func TestGetObjectEndsTheBodyWhenFewerThanKPiecesRemainPartWay(t *testing.T) {
 	require.Less(t, len(got), len(body), "bytes read before the body ended")
 }
 
+func TestGetObjectReadsPastAPieceThatSendsWrongBytes(t *testing.T) {
+	for name, fail := range map[string]func(nodes *stripeNodes, pieces [][]byte){
+		"a data piece":    func(n *stripeNodes, p [][]byte) { n.sendWrong(p[1]) },
+		"two data pieces": func(n *stripeNodes, p [][]byte) { n.sendWrong(p[0]); n.sendWrong(p[2]) },
+		"a parity piece read in place of a lost data piece": func(n *stripeNodes, p [][]byte) {
+			n.lose(p[0])
+			n.sendWrong(p[anyK])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, _, nodes := newStripeBackend(t)
+			body, pieces := codedPieces(t, b, nodes)
+			fail(nodes, pieces)
+
+			_, got, err := getObjV(t, b, "any-key", "")
+			require.NoError(t, err, "GetObject")
+			require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored (%d bytes read, %d wanted)", len(got), len(body))
+
+			start, end := len(body)/3, len(body)-3
+			got = getRange(t, b, "any-key", fmt.Sprintf("bytes=%d-%d", start, end))
+			require.True(t, bytes.Equal(body[start:end+1], got), "the range read back differs from the bytes stored")
+		})
+	}
+}
+
+func TestGetObjectAnswersServiceUnavailableWhenMoreThanMPiecesSendWrongBytes(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	_, pieces := codedPieces(t, b, nodes)
+	for _, p := range pieces[:anyM+1] {
+		nodes.sendWrong(p)
+	}
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.Equal(t, errServiceUnavailable, err)
+}
+
 // setPieceStallTimeout sets how long a read of a piece may go unanswered
 // for the test.
 func setPieceStallTimeout(t *testing.T, d time.Duration) {

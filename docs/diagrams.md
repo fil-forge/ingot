@@ -475,7 +475,10 @@ sequenceDiagram
   stripe's data pieces (or one copy) are located through `stripe_pieces`
   and fetched in parallel. A piece that fails or stalls is asked for again,
   then read around from k of the others (`s3frontend/stripe_read.go`);
-  fewer than k before the first byte is a 503, after it a short body.
+  fewer than k before the first byte is a 503, after it a short body. A
+  chunk that fails authentication finds the piece that sent wrong bytes by
+  leaving each out in turn, then by hashing whole pieces
+  (`s3frontend/stripe_check.go`), and the read goes on around it.
 - Manifest coordinates are plaintext: blob offsets, `Body.Size`, ETag and
   Content-Length never change with encryption. A blob's digest names the
   stored — for an encrypted blob, ciphertext — bytes; only the per-blob open
@@ -490,7 +493,7 @@ Cross-references: [`architecture.md` §7.4](./architecture.md#74-read-getobject)
 [§8](./architecture.md#8-retrieval-addressing-when-bodies-need-a-sharded-dag-index).
 
 Sources: `s3frontend/object.go` (GetObject, HeadObject, selectBytes),
-`s3frontend/stripe.go` (recordsByStripe), `s3frontend/stripe_read.go`, `s3frontend/version.go` (resolveVersion), `s3frontend/decrypt.go`
+`s3frontend/stripe.go` (recordsByStripe), `s3frontend/stripe_read.go`, `s3frontend/stripe_check.go`, `s3frontend/version.go` (resolveVersion), `s3frontend/decrypt.go`
 (bodyOpener, decryptingOpener), `bucket/chunker.go` (BlobRangeOpener),
 `blockstore/layered.go`, `blockstore/blobcache.go`,
 `blockstore/forge.go` (doRetrieve), `blockstore/cache.go`,

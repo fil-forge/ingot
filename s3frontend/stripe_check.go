@@ -1,0 +1,133 @@
+package s3frontend
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"maps"
+
+	"github.com/fil-forge/ucantone/did"
+	"github.com/filecoin-project/go-fee/aesstream"
+	"github.com/multiformats/go-multihash"
+
+	msbucket "github.com/fil-forge/ingot/bucket"
+)
+
+// checkedStripeRange is a stripe's decrypted range that, when a chunk fails
+// authentication, looks for the pieces that sent wrong bytes and reads on
+// around them from the byte it reached. Ranges of pieces are not checked
+// against anything but the chunks' tags, so a stripe stored as received is
+// read without this check.
+type checkedStripeRange struct {
+	o        *decryptingOpener
+	ctx      context.Context
+	space    did.DID
+	ref      msbucket.BlobRef
+	pos, end int64
+	cur      io.ReadCloser
+	err      error
+}
+
+func (r *checkedStripeRange) Read(p []byte) (int, error) {
+	for r.err == nil {
+		n, err := r.cur.Read(p)
+		r.pos += int64(n)
+		if !errors.Is(err, aesstream.ErrCorrupted) {
+			return n, err
+		}
+		if n > 0 {
+			return n, nil
+		}
+		_ = r.cur.Close()
+		r.cur = nil
+		found, ferr := r.o.findWrongPieces(r.ctx, r.space, r.ref, r.pos)
+		switch {
+		case ferr != nil:
+			r.err = ferr
+		case !found:
+			r.err = err
+		default:
+			r.cur, r.err = r.o.decrypt(r.ctx, r.space, r.ref, r.pos, r.end, r.o.stripes.wrong[string(r.ref.Digest)])
+		}
+	}
+	return 0, r.err
+}
+
+func (r *checkedStripeRange) Close() error {
+	if r.cur == nil {
+		return nil
+	}
+	return r.cur.Close()
+}
+
+// findWrongPieces marks the pieces of a coded stripe that sent wrong bytes
+// for the chunk holding plaintext byte pos, and reports whether it found
+// any. It decrypts the chunk again with each piece left out in turn, and
+// when none of those decrypts, checks every whole piece against its digest.
+func (o *decryptingOpener) findWrongPieces(ctx context.Context, space did.DID, ref msbucket.BlobRef, pos int64) (bool, error) {
+	rec, err := o.stripes.get(ctx, ref.Digest)
+	if err != nil {
+		return false, err
+	}
+	rs := rec.ReedSolomon
+	if rs == nil {
+		// shortcut: a copy that sends wrong bytes is not looked for, so the
+		// read ends; check the copy's digest when that is seen.
+		return false, nil
+	}
+	wrong := maps.Clone(o.stripes.wrong[string(ref.Digest)])
+	if wrong == nil {
+		wrong = map[int]bool{}
+	}
+	for slot := range rs.Pieces {
+		if wrong[slot] || len(rs.Pieces)-len(wrong)-1 < int(rs.K) {
+			continue
+		}
+		excluded := maps.Clone(wrong)
+		excluded[slot] = true
+		if o.decrypts(ctx, space, ref, pos, excluded) {
+			o.stripes.markWrong(ref.Digest, slot)
+			return true, nil
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+	}
+	found := false
+	for slot, piece := range rs.Pieces {
+		if !wrong[slot] && !o.pieceMatches(ctx, space, piece) {
+			o.stripes.markWrong(ref.Digest, slot)
+			found = true
+		}
+	}
+	return found, ctx.Err()
+}
+
+// decrypts reports whether the chunk holding plaintext byte pos decrypts
+// with the pieces in the slots excluded left out.
+func (o *decryptingOpener) decrypts(ctx context.Context, space did.DID, ref msbucket.BlobRef, pos int64, excluded map[int]bool) bool {
+	rc, err := o.decrypt(ctx, space, ref, pos, pos, excluded)
+	if err != nil {
+		return false
+	}
+	defer rc.Close()
+	_, err = io.Copy(io.Discard, rc)
+	return err == nil
+}
+
+// pieceMatches reports whether the whole piece read hashes to its digest. A
+// piece that cannot be read matches: the stripe's reader reads around it.
+func (o *decryptingOpener) pieceMatches(ctx context.Context, space did.DID, piece multihash.Multihash) bool {
+	dec, err := multihash.Decode(piece)
+	if err != nil {
+		return false
+	}
+	rc, err := o.read.OpenBlob(ctx, space, piece)
+	if err != nil {
+		return true
+	}
+	defer rc.Close()
+	sum, err := multihash.SumStream(rc, dec.Code, -1)
+	return err != nil || bytes.Equal(sum, piece)
+}

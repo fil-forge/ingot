@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"sync"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
@@ -200,6 +201,23 @@ type recordsByStripe struct {
 	catalog blockstore.Reader
 	space   did.DID
 	logger  *zap.Logger
+	// wrong are the slots of each stripe found to send wrong bytes, read
+	// around for the rest of the body.
+	wrong map[string]map[int]bool
+}
+
+// markWrong reads the rest of the body around the stripe's piece in slot.
+func (recs *recordsByStripe) markWrong(digest multihash.Multihash, slot int) {
+	if recs.wrong == nil {
+		recs.wrong = map[string]map[int]bool{}
+	}
+	if recs.wrong[string(digest)] == nil {
+		recs.wrong[string(digest)] = map[int]bool{}
+	}
+	recs.wrong[string(digest)][slot] = true
+	if recs.logger != nil {
+		recs.logger.Warn("stripe piece sent wrong bytes; reading around it", zap.Stringer("stripe", msbucket.StripeLink(digest)), zap.Int("slot", slot))
+	}
 }
 
 // catalogRecords reads the records of space's stripes from the catalog.
@@ -330,6 +348,11 @@ func (b *Backend) stripeBodyOpener(ctx context.Context, space did.DID, stripes m
 // digest, which the read tier locates at the node that holds it. Nothing is
 // fetched until the first Read.
 func (recs *recordsByStripe) open(ctx context.Context, read blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64) (io.ReadCloser, error) {
+	return recs.openExcluding(ctx, read, space, digest, start, end, recs.wrong[string(digest)])
+}
+
+// openExcluding is open reading around the pieces in the slots excluded.
+func (recs *recordsByStripe) openExcluding(ctx context.Context, read blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64, excluded map[int]bool) (io.ReadCloser, error) {
 	st, err := recs.get(ctx, digest)
 	if err != nil {
 		return nil, err
@@ -354,10 +377,12 @@ func (recs *recordsByStripe) open(ctx context.Context, read blockstore.BlobReade
 	if logger == nil {
 		logger = zap.NewNop()
 	}
+	failed := map[int]bool{}
+	maps.Copy(failed, excluded)
 	return &codedStripeReader{
 		ctx: ctx, read: read, space: space, s: s, pieces: pieces, layout: layout, logger: logger,
 		off: uint64(start), end: uint64(end) + 1,
-		retried: map[int]bool{}, failed: map[int]bool{},
+		retried: map[int]bool{}, failed: failed,
 	}, nil
 }
 
