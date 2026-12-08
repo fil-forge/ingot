@@ -90,6 +90,7 @@ format, with one arm per value kind:
 ```ipldsch
 type ObjectValue union {
   | ObjectManifest   "/objectmanifest/1"   # the key's single version (§2.3)
+  | StripedManifest  "/objectmanifest/2"   # the same, for a body stored as stripes
   | ObjectManifestV0 "/objectmanifest/0"   # decode only: read as an ObjectManifest
   | ObjectLeaf       "/objectleaf/0"       # the per-key version group, once superseded (§5.2)
 } representation keyed
@@ -116,7 +117,17 @@ the extents its range covers. `"/objectmanifest/0"` blocks, whose inline list st
 caller past the decode sees the old form. Writes always use `"/objectmanifest/1"`, and an Ingot
 older than the revision fails on those blocks with the no-known-key error.
 
-cbor-gen generates the union codec directly — a two-arm struct of `omitempty` pointers whose
+`"/objectmanifest/2"` holds the manifest of a body stored as erasure coding stripes
+(`StripedManifest`). It has the `"/objectmanifest/1"` manifest's fields and keys, except that
+its body lists `[S, offset]` stripe entries under `"st"` (S is the DAG-CBOR, SHA2-256 link of a
+stripe's record), with the rest in `"/stripeextent/0"` extent blocks, where the other body lists
+blobs. A body lists one or the other: a striped body has no blob list, so the encoding cannot
+hold both. `ObjectValue` writes an `ObjectManifest` whose `Body.Stripes` is set under this key,
+refuses one that lists blobs too, and decodes the arm back into an `ObjectManifest`, so callers
+see one manifest type. An Ingot that knows only `"/objectmanifest/1"` fails on a striped
+manifest with the no-known-key error.
+
+cbor-gen generates the union codec directly — a struct of `omitempty` pointers whose
 map keys are the union keys — but its generated decoder *skips* unknown map keys silently, so
 `bucket/leaf.go` wraps it in strict types that require exactly one arm: `ObjectValue` (either
 arm; the read-dispatch sites), and `EnvelopedManifest` / `EnvelopedLeaf` (one specific arm;
@@ -154,6 +165,7 @@ type ObjectLeaf struct {
 type ValueUnion struct {
     ManifestV0 *ObjectManifestV0 `cborgen:"/objectmanifest/0,omitempty"` // decode only
     Manifest   *ObjectManifest   `cborgen:"/objectmanifest/1,omitempty"`
+    Striped    *StripedManifest  `cborgen:"/objectmanifest/2,omitempty"` // a body of stripes
     Leaf       *ObjectLeaf       `cborgen:"/objectleaf/0,omitempty"`
 }
 ```

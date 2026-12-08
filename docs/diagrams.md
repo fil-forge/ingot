@@ -823,7 +823,7 @@ flowchart TB
     root["bucket MST root<br/>(buckets.root_cid)"]
     leafk["MST leaf: plain object key"]
     union["ValueUnion<br/>(exactly one arm)"]
-    mans["arm /objectmanifest/1<br/>single-version key:<br/>the manifest itself, one-block read<br/>(/objectmanifest/0 decodes into it)"]
+    mans["arm /objectmanifest/1<br/>single-version key:<br/>the manifest itself, one-block read<br/>(/objectmanifest/0 decodes into it;<br/>/objectmanifest/2 holds a striped body's)"]
     leaf["arm /objectleaf/0<br/>ObjectLeaf"]
     cur["Current: VersionNode<br/>(Seq, VersionID, Manifest CID)"]
     prev["Prev: per-key sub-MST of noncurrent versions<br/>keyed RevSeqKey(seq): %016x of bit-inverted seq,<br/>so a forward walk is newest-first"]
