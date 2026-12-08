@@ -49,8 +49,15 @@ type stripeNodes struct {
 	// lost are the digests of the pieces the nodes no longer serve.
 	lost map[string]bool
 	// startErr and concludeErr, when set, are the answers to a /stripe/add
-	// and to a conclude.
+	// and to a conclude. A test that changes concludeErr between concludes
+	// sets it with failConcludes.
 	startErr, concludeErr error
+	// gate, when set, holds every conclude until it is closed (hold), and
+	// entered signals each one as it starts.
+	gate    chan struct{}
+	entered chan struct{}
+	// concludes counts the concludes started.
+	concludes int
 }
 
 // sentStripe is one /stripe/add and the bytes its slots were sent.
@@ -133,7 +140,44 @@ func (n *stripeNodes) PutBlob(ctx context.Context, blob uploader.StreamedBlob, b
 	return nil
 }
 
-func (n *stripeNodes) ConcludeStripe(_ context.Context, pieces []uploader.UploadedBlob) (cid.Cid, []uploader.BlobLocation, error) {
+// hold makes every conclude from now on wait until the returned func is
+// called. Each conclude signals n.entered as it starts.
+func (n *stripeNodes) hold() (release func()) {
+	gate := make(chan struct{})
+	n.mu.Lock()
+	n.gate, n.entered = gate, make(chan struct{}, 16)
+	n.mu.Unlock()
+	return sync.OnceFunc(func() { close(gate) })
+}
+
+// failConcludes makes every conclude from now on answer err, or succeed
+// again when err is nil.
+func (n *stripeNodes) failConcludes(err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.concludeErr = err
+}
+
+// concluded returns how many concludes have started.
+func (n *stripeNodes) concluded() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.concludes
+}
+
+func (n *stripeNodes) ConcludeStripe(ctx context.Context, pieces []uploader.UploadedBlob) (cid.Cid, []uploader.BlobLocation, error) {
+	n.mu.Lock()
+	n.concludes++
+	gate, entered := n.gate, n.entered
+	n.mu.Unlock()
+	if gate != nil {
+		entered <- struct{}{}
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return cid.Undef, nil, ctx.Err()
+		}
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.concludeErr != nil {

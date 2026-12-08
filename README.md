@@ -78,8 +78,8 @@ A write splits into two paths:
   which versions still claim each blob and releases it (`/blob/remove`) when
   the count reaches zero.
   With the scheme setting set (`stripe_k` and `stripe_m`, off by default) the
-  region codes: a PutObject or CopyObject body is stored as erasure coding
-  stripes through `/stripe/add`, each stripe chunk of 5 MiB or more coded
+  region codes: a PutObject or CopyObject body and each multipart part is
+  stored as erasure coding stripes through `/stripe/add`, each stripe chunk of 5 MiB or more coded
   into `stripe_k` data pieces and `stripe_m` parity pieces and a smaller one
   stored as three full copies, and released with `/stripe/remove`. Such a
   body is written and not yet read: a GET or a copy of it answers
@@ -240,13 +240,14 @@ every one it finds.
 | `ingot.local_blobs.reads` | Body-blob reads, by `tier`: `local` or `network` (the local hit ratio) |
 
 Multipart uploads' parts are accepted while the client uploads them, each
-blob by a `queue-space-shard.accept` task the upload's
+blob by a `queue-space-shard.accept` task and each stripe of a part stored
+as stripes by a `queue-space-stripe.accept` task, which the upload's
 `queue-multipart-upload.accept` queues (see DESIGN_NOTES), and report:
 
 | Metric | Meaning |
 | -- | -- |
 | `ingot.multipart.parked_age` | Seconds the oldest parked part of an open upload has waited for acceptance, read from the part rows when collected; 0 when none waits. Parts are accepted within seconds, so growth means the acceptance queue is stuck |
-| `ingot.multipart.accept_passes` | Part blobs concluded, by `outcome`: `accepted` or `failed` (the blob's accept retries; a timed-out conclude included) |
+| `ingot.multipart.accept_passes` | Part blobs and part stripes concluded, by `outcome`: `accepted` or `failed` (the accept retries; a timed-out conclude included) |
 | `ingot.multipart.complete_deferred` | CompleteMultipartUpload requests answered OperationAborted because the parts' accepts did not finish in time. Botocore clients (the AWS CLI) treat that as a failed upload |
 
 Upload sizes are histograms, with bucket bounds at powers of 4. Failed

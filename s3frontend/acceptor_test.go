@@ -47,8 +47,8 @@ func cancelQueuedAccepts(t *testing.T, b *Backend, uploadID string) {
 
 // runAccepts runs one accept of uploadID's parked parts, as the queue's
 // worker would, in place of the one UploadPart queued, and waits for the
-// blobs' accepts it queues, as Complete does. A blob's accept that fails
-// leaves its part parked.
+// blobs' and the stripes' accepts it queues, as Complete does. A blob's or
+// a stripe's accept that fails leaves its part parked.
 func runAccepts(t *testing.T, b *Backend, uploadID string) error {
 	t.Helper()
 	cancelQueuedAccepts(t, b, uploadID)
@@ -71,19 +71,21 @@ func runAccepts(t *testing.T, b *Backend, uploadID string) error {
 	if err != nil {
 		return err
 	}
-	due, err := b.blobs.ExpediteAccepts(ctx, spaceshardqueue.Name, sess.Space)
-	if err != nil {
-		return err
-	}
 	expires := time.Now().Add(10 * time.Second)
-	for _, p := range parts {
-		for _, d := range p.BlobDigests {
-			subject := spaceshardqueue.Subject(sess.Space, d)
-			if len(due[subject]) == 0 {
-				continue
-			}
-			if err := b.blobs.Flush(ctx, subject, expires); err != nil {
-				return err
+	for _, queue := range spaceQueues {
+		due, err := b.blobs.ExpediteAccepts(ctx, queue, sess.Space)
+		if err != nil {
+			return err
+		}
+		for _, p := range parts {
+			for _, d := range p.BlobDigests {
+				subject := spaceshardqueue.Subject(sess.Space, d)
+				if len(due[subject]) == 0 {
+					continue
+				}
+				if err := b.blobs.Flush(ctx, subject, expires); err != nil {
+					return err
+				}
 			}
 		}
 	}

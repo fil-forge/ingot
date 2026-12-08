@@ -131,8 +131,13 @@ Internal:
   provider as the body arrives, teeing an object's bytes into the cache; a
   failed stream fails the request and aborts its allocation, and an
   allocation a dead request leaves is expired by the provider), `stripe.go`
-  (in a region that codes, each piece of a PutObject or CopyObject body is
-  stored as a stripe instead: coded from 5 MiB, three copies under it).
+  (in a region that codes, each piece of a PutObject or CopyObject body
+  and of a multipart part is stored as a stripe instead: coded from 5 MiB,
+  three copies under it; a part's stripes are parked at UploadPart and
+  concluded by their accepts, their records ride on the part row to the
+  Complete's commit, and
+  `stripeBodyOpener` reads them back for a Complete that hashes a part
+  again, the only read of a stripe).
 - **`bucketop/`** — `Coordinator`/`Tx`: per-bucket write transaction
   (snapshot root, staging buffer, `Mark`/`Restore` per change, `Append`:
   one fsynced batch to the log). It takes no lock: the bucket's
@@ -187,9 +192,11 @@ Internal:
   `.ship`, queued when a segment seals), `multipartqueue`
   (`queue-multipart-upload`, every change to a multipart upload: its create,
   parts, accept, Complete, abort and reap; the accept queues a
-  `queue-space-shard.accept` per parked blob, which concludes it while the
-  client uploads, and Complete validates the part list, assembles the
-  object and commits it as a `queue-bucket.commit` child).
+  `queue-space-shard.accept` per parked blob, or a
+  `queue-space-stripe.accept` per stripe of a part stored as stripes, which
+  concludes it while the client uploads, and Complete validates the part
+  list, assembles the object and commits it as a `queue-bucket.commit`
+  child).
 - **`taskrunner`** (libforge's `github.com/fil-forge/libforge/taskrunner`, not a package of this repo) — durable task queues in Postgres (one tasks table and
   one leases table per queue), serialized per (queue, subject) by a lease
   row. A task's tree (its handler plus sync children in later queues) adds
@@ -215,7 +222,9 @@ Internal:
   `queue-multipart-upload` (`queue/multipartqueue`), subject the
   upload ID: an upload's create, add-part, accept, complete, abort and reap,
   one at a time, the accept queuing a
-  `queue-space-shard.accept` for each blob of the upload's parked parts;
+  `queue-space-shard.accept` for each blob of the upload's parked parts
+  and a `queue-space-stripe.accept` for each stripe of those stored as
+  stripes;
   `queue-bucket` (`queue/bucketqueue`), subject the bucket's space
   DID: every change to a bucket, placed on the instance holding its catalog
   log; `queue-shard` (`queue/shardqueue`), subject the hex
@@ -335,7 +344,7 @@ Internal:
   the same `OTEL_EXPORTER_OTLP_*` variables, metrics). Local blob storage's
   instruments (`ingot.local_blobs.*`: usage by directory, budget and
   stalled-upload gauges, removals by reason, reads by tier), the multipart
-  accept's (`ingot.multipart.*`: parked-part age, blob concludes by outcome,
+  accept's (`ingot.multipart.*`: parked-part age, blob and stripe concludes by outcome,
   deferred Completes), the catalog journal's (`ingot.catalog_journal.*`:
   blocks, bytes, oldest age) and the totals' (`ingot.buckets.count`,
   `ingot.objects.count`: read from the buckets' object counts at each

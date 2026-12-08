@@ -60,8 +60,9 @@ trace is the
 [PutObject diagram](./docs/diagrams.md#putobject-stream-and-upload-in-the-request-commit-on-the-bucket-queue).
 
 **In a region that codes** (the scheme setting, `stripe_k` and `stripe_m`)
-a PutObject or CopyObject body is stored as erasure coding stripes
-(`s3frontend/stripe.go`), and none of its bytes go through `/blob/add`. The
+a PutObject or CopyObject body, and each part of a multipart upload, is
+stored as erasure coding stripes (`s3frontend/stripe.go`), and none of its
+bytes go through `/blob/add`. The
 split's pieces are stripe chunks of at most `stripe_k` blobs less a cell
 each, so that every piece fits a blob. A chunk is sealed as a blob is, into
 its envelope or as received, and `/stripe/add` allocates a slot on a node
@@ -78,7 +79,8 @@ a setup error: the write fails as an internal error and the log says so.
 The commit writes each stripe's record as a catalog block, whose CID is S,
 beside the manifest, whose body lists the stripes (`Body.Stripes`). A body
 of stripes is written and not yet read: GetObject, CopyObject and
-UploadPartCopy answer NotImplemented for one.
+UploadPartCopy answer NotImplemented for one. The one read of a stripe is a
+Complete's, of a part it has to hash again.
 
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
@@ -230,6 +232,31 @@ would be. The tree material lives in its own table (`multipart_part_trees`),
 read only by Complete and deleted once the object commits; every other part
 listing leaves it on disk.
 
+**In a region that codes** a part is stored as stripes by the rule a
+PutObject body is: coded from 5 MiB, three copies under it. `UploadPart`
+parks each stripe through its `queue-space-stripe.add` in part mode
+(`Queue.ParkStripe`), which concludes nothing, and records the part
+`parked`, with the encoded record of each stripe
+(`multipart_parts.stripe_records`). The part is accepted as a part of blobs
+is: the upload's accept queues a `queue-space-stripe.accept` for each of its
+stripes, which concludes the stripe's pieces and marks `accepted` the parts
+the stripe completes, and Complete waits for the accepts of the parts it
+names. A stripe the upload service does not accept leaves its part `parked`
+with no park behind it: Complete answers InvalidPart, and the client uploads
+the part again. Complete passes the records to the commit, which writes each
+as a catalog block and lists the stripes in the manifest. When Complete has
+to hash a part again it reads the part's stripes from their data pieces, by
+the same records, after their accepts have located the pieces (see
+"References"). A replaced part, a part the Complete leaves out, an abort and
+the auto-abort release a part's stripes as they release its blobs, each on
+`queue-space-stripe`: the part row says which kind it names
+(`BlobRelease.Stripe`), and a stripe's release sends `/stripe/remove` and
+deletes the parameters under S. `UploadPartCopy` stores the bytes it copies
+as stripes too. An upload whose parts are stored both ways, which a region
+that began or stopped coding while the upload was open leaves, cannot make
+one object: Complete answers InvalidPart, and the client aborts the upload
+and sends it again.
+
 The part rows are the acceptance queue. `UploadPart` parks every blob of
 the part through its `queue-space-shard.add`, then records the part as
 `parked`, with each blob's plaintext length. The same transaction queues the
@@ -238,8 +265,9 @@ upload's `queue-multipart-upload.accept` (`queue/multipartqueue/accept.go`,
 accept pending. That accept runs on the upload's own subject, in turn with
 its other changes, and does nothing unless the session is `open`. It makes no network calls: it lists the upload's parked parts and
 queues, with its commit, a `queue-space-shard.accept` for each of their
-blobs that has none pending (`spaceshardqueue.AcceptSpecs`), and marks a part
-with no blobs accepted. A pending accept is left to do the work: one that has
+blobs that has none pending (`spaceshardqueue.AcceptSpecs`), or a
+`queue-space-stripe.accept` for each stripe of a part stored as stripes, and
+marks a part with no blobs accepted. A pending accept is left to do the work: one that has
 failed and waits to retry is not replaced by a new submission, so queueing
 another beside it on every part and every Complete would multiply the
 concludes sent to an upload service that is already failing.
@@ -291,7 +319,7 @@ park and fails for good, leaving its parts parked with no park behind them.
 Complete answers InvalidPart for such a part, and the part uploaded again
 parks a new allocation. `ingot.multipart.parked_age` (read from
 the part rows when it is collected), `ingot.multipart.accept_passes` (blob
-concludes, by outcome) and `ingot.multipart.complete_deferred` report the
+and stripe concludes, by outcome) and `ingot.multipart.complete_deferred` report the
 queue's health; the README lists them.
 
 Complete queues the accept of each blob of the parts it names that are still
@@ -302,7 +330,10 @@ waits to retry is not over, so Complete waits through its retries, unless a
 second accept of the same blob, queued beside it, succeeds first. Past the
 budget it answers OperationAborted. A named part still parked after the wait
 has a blob whose accept failed for good, and Complete fails for the client
-to retry; a part whose blob has gone answers InvalidPart.
+to retry; a part whose blob has gone answers InvalidPart. A part stored as
+stripes is waited for the same way, on `queue-space-stripe`: one whose
+stripe is still parked fails for the client to retry, and one whose stripe
+has no park left answers InvalidPart.
 
 An abort, an auto-abort or a part re-upload queues a release of a blob the
 upload's accept may be concluding. The release runs under the blob's
@@ -605,7 +636,8 @@ queues no eviction. Pieces are keyed by slot because they can share a
 digest: every piece of a stripe of copies has the same one.
 
 The queue also parks a stripe, as it parks a part's blob. An add in part
-mode (`Queue.ParkStripe`) takes the reference and concludes nothing: it
+mode (`Queue.ParkStripe`, which `UploadPart` runs for each stripe of a
+part) takes the reference and concludes nothing: it
 writes the intent as `parked` and stores each piece's put state (its size,
 the add and accept tasks, the put invocation) on the piece's
 `stripe_pieces` row, with no network call, so everything commits with the
@@ -634,7 +666,11 @@ releases those drops owe are marked the same (`BlobRelease.Stripe`), and
 kind's release reads: `/blob/remove` and `/blob/abort` for a blob,
 `/stripe/remove` for a stripe. A claim of a stripe (`BlobClaim.Stripe`)
 cancels the expiry it takes over on the stripe queue
-(`CommitWrites.StripeExpiries`). `ReleaseNow`, `DrainSpace` and
+(`CommitWrites.StripeExpiries`). A part row says the same of its digests
+(`stripe_records`): the part write cancels the expiries of a striped part's
+references on the stripe queue and marks the releases of the row it
+replaces by that row's kind, and an abort and a Complete mark the releases
+of the parts they drop the same way. `ReleaseNow`, `DrainSpace` and
 `DropRefsNow` are given digests or a space and no kind, and act on both
 queues: the queue that holds no task of a subject has nothing to run.
 

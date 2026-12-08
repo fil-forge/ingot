@@ -534,13 +534,14 @@ sequenceDiagram
             B->>U: /blob/abort the surplus allocation
         end
     end
+    Note over B,U: in a region that codes the part's pieces are stripes instead (see the PutObject diagram):<br/>each stripe's queue-space-stripe.add in part mode (ParkStripe) concludes nothing and stores<br/>each piece's put state on its stripe_pieces row, and the part row is recorded parked with the stripes' records
     B->>M: run sync: queue-multipart-upload.add-part, behind the upload's other changes<br/>(waiting past 30 s: SlowDown)
-    M->>R: PartWrites, with the task's commit: the part row (parked, span_lengths), open sessions<br/>only (otherwise NoSuchUpload)#59; the adds' references taken over (rows deleted, expiries<br/>cancelled)#59; a queue-space-shard.release task, due now, for each blob the replaced row<br/>named and this part does not, returned to run#59; a refused part expires its references at once (dropRefsNow)
+    M->>R: PartWrites, with the task's commit: the part row (parked, span_lengths), open sessions<br/>only (otherwise NoSuchUpload)#59; the adds' references taken over (rows deleted, expiries<br/>cancelled)#59; a queue-space-shard.release task, due now, for each blob the replaced row<br/>named and this part does not (a queue-space-stripe.release for a stripe of a replaced row<br/>stored as stripes), returned to run#59; a refused part expires its references at once (dropRefsNow)
     M->>A: in the same commit: queue the upload's accept,<br/>a replacement due now (at most one pending per upload)
     B->>U: releaseNow: wait for the workers to run the tasks above, due at once (/blob/abort of the parks#59;<br/>a blob another part or the session still names is stale for that reference)
     B-->>C: part ETag (part md5#59; for a copy, of the copied bytes)
     A->>R: GetSession (nothing to do unless open)#59; ListParkedParts, a page at a time
-    A->>S: with the task's commit: a queue-space-shard.accept per blob of the parked parts,<br/>a replacement due now (at most one pending per blob)#59; a part with no blobs accepted
+    A->>S: with the task's commit: a queue-space-shard.accept per blob of the parked parts,<br/>or a queue-space-stripe.accept per stripe of a parked part stored as stripes,<br/>a replacement due now (at most one pending per blob or stripe)#59; a part with no blobs accepted
     Note over S: runs under the blob's subject, so never beside the blob's release<br/>or a write's add of it
     alt located (a dedup)
         S->>S: nothing to conclude
@@ -551,6 +552,7 @@ sequenceDiagram
     end
     S->>R: with the task's commit: park swapped for the location while the concluded park<br/>(by AddTask) stands#59; intent accepted (published stays)#59; a park beside a standing<br/>location dropped#59; the blob taken off its parts' lists of blobs still to accept, while it is located, and a part left with none accepted
     Note over S,R: a failed conclude fails the task and records nothing#59; the retry concludes again<br/>(a repeat to sprue)#59; 5 attempts from 5 s, doubling, up to 1 min
+    Note over S,R: a parked stripe's queue-space-stripe.accept does the same under the stripe's subject:<br/>it concludes the stored pieces (/stripe/accept receipt), locates each piece, clears the put state<br/>and takes the stripe off its parts' lists#59; a stripe the upload service does not accept<br/>loses its put state, and its accept fails for good
     C->>B: CompleteMultipartUpload(parts)
     B->>M: run sync: queue-multipart-upload.complete, to start within the complete wait (10 s)<br/>behind the upload's other changes, another Complete included
     alt it did not start in time
@@ -569,24 +571,24 @@ sequenceDiagram
         end
         Note over B,C: from here the body is padded with a newline every<br/>complete_multipart_keepalive (5 s), and any error goes in the 200's body
         M->>R: manifest spans from each part's span_lengths<br/>(rows without them: intent size + FEE geometry)
-        M->>S: queue the accept of each blob of the named parts still parked, committed at once,<br/>then bring them forward and wait for them, within the accept wait (30 s) in all#59;<br/>their writes commit before Complete reads the parts and assembles the tree
+        M->>S: queue the accept of each blob or stripe of the named parts still parked, committed at once,<br/>then bring them forward and wait for them, within the accept wait (30 s) in all#59;<br/>their writes commit before Complete reads the parts and assembles the tree
         alt the accepts did not finish in time
             B-->>C: OperationAborted in the 200's body#59; the upload stays open
-        else a named part still parked (its blob's accept failed)
+        else a named part still parked (its blob's or stripe's accept failed)
             B-->>C: an error in the 200's body, for the client to retry#59; the upload stays open
-        else a named part not accepted with the blobs the request validated
+        else a named part not accepted with the blobs or stripes the request validated
             B-->>C: InvalidPart in the 200's body#59; the upload stays open<br/>for the client to upload the part again
         else every named part accepted
             M->>Q: run sync as a child: queue-bucket.commit, a Put under what was reported<br/>(see the PutObject diagram), with its reserved version and If-Match/If-None-Match#59;<br/>refused (errReservationSuperseded) if the key gained a later seq,<br/>or the versioning no longer fits the report#59; the claims land<br/>with the root's advance, set-based
-            M->>R: in the same commit: the session moves open to completed (guarded), the part trees<br/>are deleted, a release due now of each unlisted part's blob, and<br/>queue-multipart-upload.reap due one session TTL out
+            M->>R: in the same commit: the session moves open to completed (guarded), the part trees<br/>are deleted, a release due now of each unlisted part's blob or stripe, and<br/>queue-multipart-upload.reap due one session TTL out
             B->>U: releaseNow: the unlisted parts' releases, within 10 s
             B-->>C: the result ends the body: ETag = md5-of-part-md5s + "-N"
         end
     end
     C->>B: AbortMultipartUpload
     B->>M: run sync: queue-multipart-upload.abort (completed or gone: NoSuchUpload)
-    M->>R: with the task's commit: a queue-space-shard.release, due now, for each part blob still<br/>there to release (published or missing intents skipped)#59; the session deleted (parts cascade)
-    B->>U: releaseNow, within 10 s in all: per blob, crypto-shred, then /blob/abort a parked blob<br/>(cause = AddTask) or /blob/remove an accepted one#59; local rows deleted<br/>in the task's commit#59; the task runner retries the rest
+    M->>R: with the task's commit: a queue-space-shard.release, due now, for each part blob still<br/>there to release, or a queue-space-stripe.release for a part's stripe (published or missing<br/>intents skipped)#59; the session deleted (parts cascade)
+    B->>U: releaseNow, within 10 s in all: per blob, crypto-shred, then /blob/abort a parked blob<br/>(cause = AddTask) or /blob/remove an accepted one, or /stripe/remove a stripe#59; local rows deleted<br/>in the task's commit#59; the task runner retries the rest
     Note over M,R: the auto-abort runs the same task, async, one session TTL after the create: an<br/>open upload only, nothing otherwise, retried without limit (1 s to 5 min)#59; the reap,<br/>one session TTL after a Complete, deletes the completed session and its parts and releases nothing
 ```
 
@@ -620,6 +622,12 @@ sequenceDiagram
 - A blob with neither a park nor a location when its accept reaches it has
   gone from its provider. The accept leaves its part `parked`, and Complete
   answers `InvalidPart`; nothing keeps a part's bytes to upload them again.
+- A part stored as stripes names stripes in its row, which carries their
+  records (`stripe_records`). Its accepts and releases are
+  `queue-space-stripe` tasks on the subject of the space and the multihash
+  of S, queued, brought forward and waited for as a blob's are. A stripe the
+  upload service does not accept loses its put state: its part stays
+  `parked`, and Complete answers `InvalidPart`.
 - Complete reports its response headers through versitygw's
   `CompleteMultipartUploadReportingHeaders` before it accepts the parts,
   and the response commits to 200 at the report, as S3's does. A reserved
@@ -634,6 +642,8 @@ Sources: `s3frontend/multipart.go` (all verbs, ingestPart, parkBlobs),
 `queue/multipartqueue/multipartqueue.go` (runCreate, runAddPart, runAbort,
 sessionReleases, runReap), `queue/multipartqueue/complete.go` (complete),
 `queue/multipartqueue/accept.go` (runAccept, acceptRequested),
+`s3frontend/shardref.go` (parkStripe), `queue/spaceshardqueue/stripe.go`
+(ParkStripe, runStripeAccept),
 `registry/multipartqueue.go` (PartWrites, CompletedSession),
 `queue/bucketqueue/version.go` (Reserve, applyPut), `queue/bucketqueue/bucketqueue.go` (putPreCheck),
 `queue/spaceshardqueue/spaceshardqueue.go` (runAccept), `registry/accept.go`,
@@ -647,12 +657,13 @@ sessionReleases, runReap), `queue/multipartqueue/complete.go` (complete),
 A part row's `state` is the upload's acceptance queue. A blob's accept
 marks `accepted` the parked parts that name it once all their blobs are
 located, so a row a later upload of the same part number replaced, which
-names other blobs, waits for those blobs' accepts.
+names other blobs, waits for those blobs' accepts. A part stored as stripes
+names stripes, and each stripe's accept marks it the same way.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> parked : queue-multipart-upload.add-part (UploadPart, once its blobs are parked)#59;<br/>queues the upload's accept in the same transaction
-    parked --> accepted : the queue-space-shard.accept of its last blob to be located#59;<br/>a part with no blobs, by the upload's accept
+    [*] --> parked : queue-multipart-upload.add-part (UploadPart, once its blobs or stripes are parked)#59;<br/>queues the upload's accept in the same transaction
+    parked --> accepted : the queue-space-shard.accept of its last blob to be located,<br/>or the queue-space-stripe.accept of its last stripe#59;<br/>a part with no blobs, by the upload's accept
     parked --> [*] : replaced (releases queued with the replacement),<br/>or the session's teardown cascades
     accepted --> [*] : replaced (releases queued with the replacement),<br/>or the session's teardown cascades
 ```
@@ -660,8 +671,11 @@ stateDiagram-v2
 - A part with a blob that has neither a park nor a location stays `parked`:
   its blob has gone from its provider, and Complete refuses the part
   (`InvalidPart`), since nothing keeps a part's bytes to upload them again.
-- A replacement queues releases for the blobs the replaced row named and the
-  new one does not, in the same transaction. Each is stale while a part, a
+  So does a part with a stripe the upload service did not accept, whose put
+  state its accept cleared.
+- A replacement queues releases for the blobs or stripes the replaced row
+  named and the new one does not, in the same transaction, each on the queue
+  of the replaced row's kind. Each is stale while a part, a
   claim or a pending reference in the space still names its blob. The
   request runs them itself when it can, rather than leave them to the
   runner's workers.
@@ -732,11 +746,11 @@ flowchart TB
     end
 
     uploading -->|"single-shot write's queue-space-shard.add: conclude, accept,<br/>or a blob_locations hit (dedup, the stream aborted);<br/>an object's local copy is adopted into the cache"| accepted
-    uploading -->|"stripe's queue-space-stripe.add: stripe_pieces rows<br/>written, the pieces' puts concluded (/stripe/accept receipt),<br/>each piece located"| accepted
+    uploading -->|"single-shot write's stripe's queue-space-stripe.add: stripe_pieces rows<br/>written, the pieces' puts concluded (/stripe/accept receipt),<br/>each piece located"| accepted
     uploading -->|"part's queue-space-shard.add (parkBlobs):<br/>the part streamed to its provider;<br/>blob_parks row written"| parked
     parked -->|"queue-space-shard.accept (queued by the upload's accept, in the background<br/>or run by Complete): /ucan/conclude; its commit swaps the blob_parks row for blob_locations"| accepted
-    uploading -->|"stripe's queue-space-stripe.add in part mode (ParkStripe):<br/>nothing concluded; each piece's put state<br/>written to its stripe_pieces row"| parked
-    parked -->|"queue-space-stripe.accept: /ucan/conclude of the stored pieces<br/>(/stripe/accept receipt); its commit locates each piece<br/>and clears the put state"| accepted
+    uploading -->|"part's stripe's queue-space-stripe.add in part mode (parkBlobs, ParkStripe):<br/>nothing concluded; each piece's put state<br/>written to its stripe_pieces row"| parked
+    parked -->|"queue-space-stripe.accept (queued by the upload's accept, in the background<br/>or run by Complete): /ucan/conclude of the stored pieces<br/>(/stripe/accept receipt); its commit locates each piece<br/>and clears the put state"| accepted
     uploading -->|"queue-space-shard.release, queued by the expiry of a failed add's<br/>pending reference (brought forward by Add): /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove"| gone([deleted])
     parked -->|"queue-space-shard.release: /blob/abort (cause AddTask),<br/>or /blob/remove if the provider says accepted;<br/>rows deleted in the task's commit;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove,<br/>piece rows deleted with their put state"| gone
     accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove,<br/>piece rows deleted, no cached copy"| gone
@@ -801,8 +815,9 @@ flowchart TB
 - A stripe's tasks are on `queue-space-stripe`, on the subject of the space
   and the multihash of S. Its add writes the intent and the `stripe_pieces`
   rows with the reference before it concludes the pieces' puts. In part
-  mode (`ParkStripe`) the add concludes nothing and stores each piece's put
-  state on its row, and the stripe's `queue-space-stripe.accept` concludes
+  mode (`ParkStripe`, a multipart part's stripe) the add concludes nothing
+  and stores each piece's put state on its row, and the stripe's
+  `queue-space-stripe.accept` concludes
   the stored pieces, locates them and clears the put state; a stripe the
   upload service does not accept loses its put state and its accept fails
   for good. Its release sends `/stripe/remove` and deletes the rows and the
@@ -810,7 +825,10 @@ flowchart TB
   its park is on its piece rows. The manifest says
   which digests are stripes': a commit that discards a striped body marks
   the releases it owes, which are queued on the stripe queue, and a claim of
-  a stripe cancels the expiry it takes over there.
+  a stripe cancels the expiry it takes over there. A part row stored as
+  stripes says the same of its digests: its write, its replacement, an abort
+  and a Complete queue its stripes' releases and cancel its references'
+  expiries on the stripe queue.
 - A same-space copy takes a pending reference to each source blob through a
   copy-mode `queue-space-shard.add`, which fails the copy with NoSuchKey
   unless the space has the blob located; its claims take the references
@@ -829,7 +847,7 @@ Sources: `registry/stores.go` (state consts), `s3frontend/object.go`
 `queue/multipartqueue/multipartqueue.go` (sessionReleases),
 `queue/multipartqueue/accept.go`, `registry/accept.go`, `queue/spaceshardqueue/spaceshardqueue.go`
 (runRelease, runAdd, runExpire), `queue/spaceshardqueue/stripe.go`
-(runStripeAdd, runStripeRelease),
+(runStripeAdd, runStripeAccept, runStripeRelease),
 `registry/stores_postgres.go` (CountReferences, PendingRefByExpiry),
 `registry/bucketcommit.go` (claimWrites, dropWrites), `registry/multipartqueue.go`
 (refWrites),
@@ -1264,6 +1282,7 @@ erDiagram
         bigint span_lengths "each blob's span in the object, bytes before encryption (digests are of the stored blob); NULL before 00030"
         text checksum
         text state "parked, accepted: the upload's accept queue"
+        bytea stripe_records "a part stored as stripes: each stripe's record, written by Complete; NULL for a part of blobs"
     }
     multipart_part_trees {
         text upload_id PK, FK
