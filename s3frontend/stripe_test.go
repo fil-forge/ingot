@@ -524,20 +524,6 @@ func TestPutObjectReportsARoutingPolicyThatCannotPlaceAStripe(t *testing.T) {
 	require.False(t, errors.As(err, &apiErr), "a configuration error is not an S3 error the client retries: %v", err)
 }
 
-func TestABodyStoredAsStripesIsNotReadYet(t *testing.T) {
-	b, _, _ := newStripeBackend(t)
-	putObjV(t, b, "any-key", codedBody())
-	bucket, source := "bk", "bk/any-key"
-	ctx := context.Background()
-
-	_, _, getErr := getObjV(t, b, "any-key", "")
-	_, copyErr := b.CopyObject(ctx, s3response.CopyObjectInput{Bucket: &bucket, Key: aws.String("any-copy"), CopySource: &source})
-
-	want := s3err.GetAPIError(s3err.ErrNotImplemented)
-	require.Equal(t, want, getErr, "GetObject")
-	require.Equal(t, want, copyErr, "CopyObject")
-}
-
 func TestPutObjectStoresABodyAsReceivedInAStripeUnderABucketWithoutEncryption(t *testing.T) {
 	b, mem, nodes := newStripeBackend(t)
 	setNone(t, b)
