@@ -69,6 +69,7 @@ func (b *Backend) storedBodyOpener(ctx context.Context, space did.DID, body msbu
 	var stripes *recordsByStripe
 	if body.Striped() {
 		stripes = catalogRecords(b.read, space)
+		stripes.logger = b.logger
 	}
 	return b.rangeOpener(ctx, space, blobs, stripes, plaintext, start, end)
 }
