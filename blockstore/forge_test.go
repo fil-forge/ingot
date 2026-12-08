@@ -2,7 +2,11 @@ package blockstore
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/fil-forge/libforge/blobindex"
@@ -10,6 +14,7 @@ import (
 	"github.com/fil-forge/libforge/testutil"
 	ucanlib "github.com/fil-forge/libforge/ucan"
 	"github.com/fil-forge/ucantone/did"
+	edm "github.com/fil-forge/ucantone/errors/datamodel"
 	"github.com/fil-forge/ucantone/multikey/ed25519"
 	"github.com/fil-forge/ucantone/ucan/container"
 	"github.com/ipfs/go-cid"
@@ -81,4 +86,93 @@ func TestForgeRetrieveWithoutAuthority(t *testing.T) {
 		require.Error(t, err, "expected authority-gap error")
 		require.Contains(t, err.Error(), "no retrieval authority")
 	})
+}
+
+// copiesLocator locates a digest at one node for each URL, and records the
+// nodes Forget is told of.
+type copiesLocator struct {
+	locs      []locator.Location
+	forgotten []did.DID
+}
+
+func (c *copiesLocator) Locate(context.Context, []did.DID, mh.Multihash) ([]locator.Location, error) {
+	return c.locs, nil
+}
+
+func (c *copiesLocator) LocateMany(context.Context, []did.DID, []mh.Multihash) (blobindex.MultihashMap[[]locator.Location], error) {
+	return nil, nil
+}
+
+func (c *copiesLocator) Forget(_ context.Context, _ did.DID, _ mh.Multihash, node did.DID) error {
+	c.forgotten = append(c.forgotten, node)
+	return nil
+}
+
+// newCopiesForge is a Forge over a blob stored at one node for each of urls,
+// whose fetch from a URL answers with answers[url]: an error, or the bytes.
+func newCopiesForge(t *testing.T, answers map[string]any, urls ...string) (*Forge, *copiesLocator, []did.DID) {
+	t.Helper()
+	signer, err := ed25519.GenerateIssuer()
+	require.NoError(t, err, "generate signer")
+	loc := &copiesLocator{}
+	var nodes []did.DID
+	for _, u := range urls {
+		target, err := url.Parse(u)
+		require.NoError(t, err)
+		node := testutil.RandomDID(t)
+		nodes = append(nodes, node)
+		loc.locs = append(loc.locs, locator.Location{
+			Commitment: locator.Commitment{Node: node, Location: []commands.CborURL{commands.CborURL(*target)}},
+			Range:      blobindex.Range{Start: 0, End: 3},
+		})
+	}
+	f, err := NewForge(ForgeConfig{Locator: loc, Signer: signer})
+	require.NoError(t, err, "NewForge")
+	f.fetch = func(_ context.Context, _ did.DID, _ mh.Multihash, _ locator.Location, target commands.CborURL, _, _ int64) (io.ReadCloser, int64, error) {
+		switch a := answers[target.URL().String()].(type) {
+		case error:
+			return nil, 0, a
+		case string:
+			return io.NopCloser(strings.NewReader(a)), int64(len(a)), nil
+		}
+		return nil, 0, fmt.Errorf("no answer for %s", target.URL())
+	}
+	return f, loc, nodes
+}
+
+func TestForgeReadsTheNextCopyWhenANodeFails(t *testing.T) {
+	f, _, _ := newCopiesForge(t, map[string]any{
+		"http://node-a/blob": errors.New("connection refused"),
+		"http://node-b/blob": "blob",
+	}, "http://node-a/blob", "http://node-b/blob")
+
+	rc, err := f.OpenBlob(t.Context(), testutil.RandomDID(t), mh.Multihash("any"))
+	require.NoError(t, err)
+	got, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.Equal(t, "blob", string(got))
+}
+
+func TestForgeForgetsANodeThatNoLongerHoldsTheBlob(t *testing.T) {
+	notAllocated := fmt.Errorf("forge: retrieve: %w", edm.ErrorModel{ErrorName: "NotAllocated", Message: "no allocation"})
+	f, loc, nodes := newCopiesForge(t, map[string]any{
+		"http://node-a/blob": notAllocated,
+		"http://node-b/blob": errors.New("connection refused"),
+		"http://node-c/blob": "blob",
+	}, "http://node-a/blob", "http://node-b/blob", "http://node-c/blob")
+
+	_, err := f.OpenBlob(t.Context(), testutil.RandomDID(t), mh.Multihash("any"))
+	require.NoError(t, err)
+	require.Equal(t, []did.DID{nodes[0]}, loc.forgotten)
+}
+
+func TestForgeFailsWithEveryNodesErrorWhenNoCopyAnswers(t *testing.T) {
+	f, _, _ := newCopiesForge(t, map[string]any{
+		"http://node-a/blob": errors.New("node a is down"),
+		"http://node-b/blob": errors.New("node b is down"),
+	}, "http://node-a/blob", "http://node-b/blob")
+
+	_, err := f.OpenBlob(t.Context(), testutil.RandomDID(t), mh.Multihash("any"))
+	require.ErrorContains(t, err, "node a is down")
+	require.ErrorContains(t, err, "node b is down")
 }

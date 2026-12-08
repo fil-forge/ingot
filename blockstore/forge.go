@@ -9,6 +9,7 @@ import (
 	"net/url"
 
 	"github.com/fil-forge/libforge/blobindex"
+	"github.com/fil-forge/libforge/commands"
 	"github.com/fil-forge/libforge/digestutil"
 
 	indexclient "github.com/fil-forge/indexing-service/pkg/client"
@@ -53,7 +54,9 @@ var ErrNotFound = errors.New("blockstore: not found")
 // with no scoped store (one that never passed through the IAM layer, such
 // as a background job) cannot retrieve.
 type Forge struct {
-	locator    locator.Locator
+	locator locator.Locator
+	// fetch is retrieveAt, which tests replace.
+	fetch      func(ctx context.Context, space did.DID, digest mh.Multihash, loc locator.Location, target commands.CborURL, start, end int64) (io.ReadCloser, int64, error)
 	signer     ucan.Issuer // service identity (issuer of /content/retrieve invocations)
 	httpClient *http.Client
 	logger     *zap.Logger
@@ -126,12 +129,14 @@ func NewForge(cfg ForgeConfig) (*Forge, error) {
 		loc = locator.NewIndexLocator(idxClient, newAuthorizeRetrieval(cfg.Signer, indexerDID))
 	}
 
-	return &Forge{
+	f := &Forge{
 		locator:    loc,
 		signer:     cfg.Signer,
 		httpClient: httpc,
 		logger:     logger,
-	}, nil
+	}
+	f.fetch = f.retrieveAt
+	return f, nil
 }
 
 // retrieve resolves c within space through the locator and issues a
@@ -172,12 +177,56 @@ func (f *Forge) doRetrieve(ctx context.Context, space did.DID, digest mh.Multiha
 		return nil, 0, ErrNotFound
 	}
 
-	loc := locations[0]
-	cm := loc.Commitment
-	if len(cm.Location) == 0 {
-		return nil, 0, fmt.Errorf("forge: empty location URL set for %s", digestutil.Format(digest))
+	// Each location, and each of its URLs, is tried in turn: the copies of a
+	// blob stored as copies are its locations. A node that answers that it
+	// does not hold the blob is forgotten.
+	var errs []error
+	for _, loc := range locations {
+		if len(loc.Commitment.Location) == 0 {
+			errs = append(errs, fmt.Errorf("forge: empty location URL set for %s at %s", digestutil.Format(digest), loc.Commitment.Node))
+			continue
+		}
+		for _, target := range loc.Commitment.Location {
+			rc, n, err := f.fetch(ctx, space, digest, loc, target, start, end)
+			if err == nil {
+				return rc, n, nil
+			}
+			errs = append(errs, err)
+			if ctx.Err() != nil {
+				return nil, 0, errors.Join(errs...)
+			}
+			if isNotAllocated(err) {
+				f.forget(ctx, space, loc)
+			}
+		}
 	}
-	target := cm.Location[0]
+	return nil, 0, errors.Join(errs...)
+}
+
+// notAllocated is the name of the failure a storage node answers a retrieve
+// with when it does not hold the blob in the space.
+const notAllocated = "NotAllocated"
+
+func isNotAllocated(err error) bool {
+	var named interface{ Name() string }
+	return errors.As(err, &named) && named.Name() == notAllocated
+}
+
+// forget has the locator forget loc's node, when it can.
+func (f *Forge) forget(ctx context.Context, space did.DID, loc locator.Location) {
+	fg, ok := f.locator.(locator.Forgetter)
+	if !ok {
+		return
+	}
+	if err := fg.Forget(ctx, space, loc.Commitment.Content, loc.Commitment.Node); err != nil {
+		f.logger.Warn("forge: forget a location", zap.Stringer("node", loc.Commitment.Node), zap.Error(err))
+	}
+}
+
+// retrieveAt issues the /content/retrieve of start..end of loc to target, one
+// URL of loc's node.
+func (f *Forge) retrieveAt(ctx context.Context, space did.DID, digest mh.Multihash, loc locator.Location, target commands.CborURL, start, end int64) (io.ReadCloser, int64, error) {
+	cm := loc.Commitment
 
 	// Narrow the located range to the caller's inclusive sub-range. loc.Range
 	// is inclusive too and, for a whole blob, starts at 0 — so the sub-range
