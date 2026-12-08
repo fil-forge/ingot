@@ -177,9 +177,14 @@ func (f *Forge) doRetrieve(ctx context.Context, space did.DID, digest mh.Multiha
 		return nil, 0, ErrNotFound
 	}
 
-	// Each location, and each of its URLs, is tried in turn: the copies of a
-	// blob stored as copies are its locations. A node that answers that it
-	// does not hold the blob is forgotten.
+	// Each location, and each of its URLs, is tried in turn, from the one
+	// the ctx's location offset names: the copies of a blob stored as copies
+	// are its locations. A node that answers that it does not hold the blob
+	// is forgotten.
+	if n, _ := ctx.Value(locationOffsetKey{}).(int); n%len(locations) != 0 {
+		n %= len(locations)
+		locations = append(locations[n:len(locations):len(locations)], locations[:n]...)
+	}
 	var errs []error
 	for _, loc := range locations {
 		if len(loc.Commitment.Location) == 0 {
@@ -201,6 +206,15 @@ func (f *Forge) doRetrieve(ctx context.Context, space did.DID, digest mh.Multiha
 		}
 	}
 	return nil, 0, errors.Join(errs...)
+}
+
+type locationOffsetKey struct{}
+
+// WithLocationOffset makes the reads through ctx try a blob's locations from
+// the n-th, wrapping round, so that a read asked for again after a failure
+// part way tries another copy first.
+func WithLocationOffset(ctx context.Context, n int) context.Context {
+	return context.WithValue(ctx, locationOffsetKey{}, n)
 }
 
 // notAllocated is the name of the failure a storage node answers a retrieve
