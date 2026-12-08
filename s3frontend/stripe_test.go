@@ -216,7 +216,8 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 		sum := sha256.Sum256(sl.data)
 		if d, _ := multihash.Encode(sum[:], multihash.SHA2_256); bytes.Equal(d, digest) {
 			var r io.Reader = bytes.NewReader(sl.data)
-			if n.wrong[string(digest)] {
+			// A wrong piece is the first copy's, as a stalled one is.
+			if n.wrong[string(digest)] && blockstore.LocationOffset(ctx) == 0 {
 				flipped := bytes.Clone(sl.data)
 				// A pattern of the piece's own, so that wrong pieces do not
 				// cancel out when parity is decoded from them.

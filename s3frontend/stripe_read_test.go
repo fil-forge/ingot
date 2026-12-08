@@ -359,6 +359,18 @@ func TestGetObjectReadsPastAPieceThatSendsWrongBytes(t *testing.T) {
 	}
 }
 
+func TestGetObjectReadsAStripeOfCopiesFromAnotherCopyWhenOneSendsWrongBytes(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	body := testBody(70_000)
+	putObjV(t, b, "any-key", body)
+	nodes.sendWrong(nodes.sent()[0].digests(t)[0])
+
+	_, got, err := getObjV(t, b, "any-key", "")
+
+	require.NoError(t, err, "GetObject")
+	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
+}
+
 func TestGetObjectAnswersServiceUnavailableWhenMoreThanMPiecesSendWrongBytes(t *testing.T) {
 	b, _, nodes := newStripeBackend(t)
 	_, pieces := codedPieces(t, b, nodes)

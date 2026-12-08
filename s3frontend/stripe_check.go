@@ -7,9 +7,11 @@ import (
 	"io"
 	"maps"
 
+	"github.com/fil-forge/libforge/erasure"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/filecoin-project/go-fee/aesstream"
 	"github.com/multiformats/go-multihash"
+	"go.uber.org/zap"
 
 	msbucket "github.com/fil-forge/ingot/bucket"
 )
@@ -17,8 +19,10 @@ import (
 // checkedStripeRange is a stripe's decrypted range that, when a chunk fails
 // authentication, looks for the pieces that sent wrong bytes and reads on
 // around them from the byte it reached. Ranges of pieces are not checked
-// against anything but the chunks' tags, so a stripe stored as received is
-// read without this check.
+// against anything but the chunks' tags.
+// shortcut: a stripe stored as received has no tags, so wrong bytes from a
+// piece are served as sent; hash its pieces too if plaintext buckets are
+// offered on striped regions.
 type checkedStripeRange struct {
 	o        *decryptingOpener
 	ctx      context.Context
@@ -72,9 +76,23 @@ func (o *decryptingOpener) findWrongPieces(ctx context.Context, space did.DID, r
 	}
 	rs := rec.ReedSolomon
 	if rs == nil {
-		// shortcut: a copy that sends wrong bytes is not looked for, so the
-		// read ends; check the copy's digest when that is seen.
+		// The copy read is the one at the location offset: read on from the
+		// next while one is left.
+		if recs := o.stripes; recs.wrongCopies[string(ref.Digest)]+1 < int(rec.Copies.Copies) {
+			if recs.wrongCopies == nil {
+				recs.wrongCopies = map[string]int{}
+			}
+			recs.wrongCopies[string(ref.Digest)]++
+			if recs.logger != nil {
+				recs.logger.Warn("stripe copy sent wrong bytes; reading the next", zap.Stringer("stripe", msbucket.StripeLink(ref.Digest)))
+			}
+			return true, nil
+		}
 		return false, nil
+	}
+	layout, err := erasure.NewLayout(rs.Size, rs.K, uint64(len(rs.Pieces))-rs.K, rs.CellSize)
+	if err != nil {
+		return false, err
 	}
 	wrong := maps.Clone(o.stripes.wrong[string(ref.Digest)])
 	if wrong == nil {
@@ -96,7 +114,7 @@ func (o *decryptingOpener) findWrongPieces(ctx context.Context, space did.DID, r
 	}
 	found := false
 	for slot, piece := range rs.Pieces {
-		if !wrong[slot] && !o.pieceMatches(ctx, space, piece) {
+		if !wrong[slot] && !o.pieceMatches(ctx, space, piece, int64(layout.PieceSize(slot))) {
 			o.stripes.markWrong(ref.Digest, slot)
 			found = true
 		}
@@ -116,14 +134,15 @@ func (o *decryptingOpener) decrypts(ctx context.Context, space did.DID, ref msbu
 	return err == nil
 }
 
-// pieceMatches reports whether the whole piece read hashes to its digest. A
-// piece that cannot be read matches: the stripe's reader reads around it.
-func (o *decryptingOpener) pieceMatches(ctx context.Context, space did.DID, piece multihash.Multihash) bool {
+// pieceMatches reports whether the whole piece, size bytes, hashes to its
+// digest. A piece that cannot be read, or stalls, matches: the stripe's
+// reader reads around it.
+func (o *decryptingOpener) pieceMatches(ctx context.Context, space did.DID, piece multihash.Multihash, size int64) bool {
 	dec, err := multihash.Decode(piece)
 	if err != nil {
 		return false
 	}
-	rc, err := o.read.OpenBlob(ctx, space, piece)
+	rc, err := openGuarded(ctx, o.read, space, piece, 0, size-1, 0)
 	if err != nil {
 		return true
 	}

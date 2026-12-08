@@ -202,8 +202,10 @@ type recordsByStripe struct {
 	space   did.DID
 	logger  *zap.Logger
 	// wrong are the slots of each stripe found to send wrong bytes, read
-	// around for the rest of the body.
-	wrong map[string]map[int]bool
+	// around for the rest of the body, and wrongCopies the copies of each
+	// stripe of copies found to, read past.
+	wrong       map[string]map[int]bool
+	wrongCopies map[string]int
 }
 
 // markWrong reads the rest of the body around the stripe's piece in slot.
@@ -360,7 +362,7 @@ func (recs *recordsByStripe) openExcluding(ctx context.Context, read blockstore.
 	s := msbucket.StripeLink(digest)
 	rs := st.ReedSolomon
 	if rs == nil {
-		return &copiesReader{ctx: ctx, read: read, space: space, digest: st.Copies.Digest, tries: int(st.Copies.Copies), off: start, end: end}, nil
+		return &copiesReader{ctx: ctx, read: read, space: space, digest: st.Copies.Digest, tries: int(st.Copies.Copies), off: start, end: end, attempt: recs.wrongCopies[string(digest)]}, nil
 	}
 	if uint64(len(rs.Pieces)) < rs.K {
 		return nil, fmt.Errorf("s3frontend: stripe %s records %d pieces for %d data pieces", s, len(rs.Pieces), rs.K)
