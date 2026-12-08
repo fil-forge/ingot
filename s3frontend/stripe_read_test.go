@@ -284,6 +284,19 @@ func TestGetObjectReadsAStripeOfCopiesPastACopyThatFailsPartWay(t *testing.T) {
 	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
 }
 
+func TestGetObjectReadsAStripeOfCopiesFromAnotherCopyWhenOneStalls(t *testing.T) {
+	setPieceStallTimeout(t, 200*time.Millisecond)
+	b, _, nodes := newStripeBackend(t)
+	body := testBody(70_000)
+	putObjV(t, b, "any-key", body)
+	nodes.stall(nodes.sent()[0].digests(t)[0])
+
+	_, got, err := getObjV(t, b, "any-key", "")
+
+	require.NoError(t, err, "GetObject")
+	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
+}
+
 func TestGetObjectAnswersServiceUnavailableWhenFewerThanKPiecesOpen(t *testing.T) {
 	b, _, nodes := newStripeBackend(t)
 	_, pieces := codedPieces(t, b, nodes)
