@@ -144,8 +144,9 @@ type Limits struct {
 // BodyReader reads an object's bytes back from its blobs.
 type BodyReader interface {
 	// BodyOpener opens the blobs that hold bytes [start, end] of a body in
-	// space, decrypting unless plaintext.
-	BodyOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error)
+	// space, decrypting unless plaintext. stripes, unless empty, says blobs
+	// names stripes and holds their encoded records.
+	BodyOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, stripes [][]byte, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error)
 	// PlaintextLen is the length of the span an encrypted blob of
 	// storedSize bytes covers.
 	PlaintextLen(ctx context.Context, space did.DID, digest mh.Multihash, storedSize int64) (int64, error)

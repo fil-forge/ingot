@@ -534,6 +534,7 @@ sequenceDiagram
             B->>U: /blob/abort the surplus allocation
         end
     end
+    Note over B,U: in a region that codes the part's pieces are stripes instead (see the PutObject diagram):<br/>each stripe's queue-space-shard.add concludes its pieces' puts, nothing is parked,<br/>and the part row is recorded accepted with the stripes' records
     B->>M: run sync: queue-multipart-upload.add-part, behind the upload's other changes<br/>(waiting past 30 s: SlowDown)
     M->>R: PartWrites, with the task's commit: the part row (parked, span_lengths), open sessions<br/>only (otherwise NoSuchUpload)#59; the adds' references taken over (rows deleted, expiries<br/>cancelled)#59; a queue-space-shard.release task, due now, for each blob the replaced row<br/>named and this part does not, returned to run#59; a refused part expires its references at once (dropRefsNow)
     M->>A: in the same commit: queue the upload's accept,<br/>a replacement due now (at most one pending per upload)
@@ -578,7 +579,7 @@ sequenceDiagram
             B-->>C: InvalidPart in the 200's body#59; the upload stays open<br/>for the client to upload the part again
         else every named part accepted
             M->>Q: run sync as a child: queue-bucket.commit, a Put under what was reported<br/>(see the PutObject diagram), with its reserved version and If-Match/If-None-Match#59;<br/>refused (errReservationSuperseded) if the key gained a later seq,<br/>or the versioning no longer fits the report#59; the claims land<br/>with the root's advance, set-based
-            M->>R: in the same commit: the session moves open to completed (guarded), the part trees<br/>are deleted, a release due now of each unlisted part's blob, and<br/>queue-multipart-upload.reap due one session TTL out
+            M->>R: in the same commit: the session moves open to completed (guarded), the part trees<br/>are deleted, a release due now of each unlisted part's blob or stripe, and<br/>queue-multipart-upload.reap due one session TTL out
             B->>U: releaseNow: the unlisted parts' releases, within 10 s
             B-->>C: the result ends the body: ETag = md5-of-part-md5s + "-N"
         end
@@ -652,6 +653,7 @@ names other blobs, waits for those blobs' accepts.
 ```mermaid
 stateDiagram-v2
     [*] --> parked : queue-multipart-upload.add-part (UploadPart, once its blobs are parked)#59;<br/>queues the upload's accept in the same transaction
+    [*] --> accepted : queue-multipart-upload.add-part of a part stored as stripes,<br/>which UploadPart concluded
     parked --> accepted : the queue-space-shard.accept of its last blob to be located#59;<br/>a part with no blobs, by the upload's accept
     parked --> [*] : replaced (releases queued with the replacement),<br/>or the session's teardown cascades
     accepted --> [*] : replaced (releases queued with the replacement),<br/>or the session's teardown cascades
@@ -1248,6 +1250,7 @@ erDiagram
         bigint span_lengths "each blob's span in the object, bytes before encryption (digests are of the stored blob); NULL before 00030"
         text checksum
         text state "parked, accepted: the upload's accept queue"
+        bytea stripe_records "a part stored as stripes: each stripe's record, written by Complete; NULL for a part of blobs"
     }
     multipart_part_trees {
         text upload_id PK, FK

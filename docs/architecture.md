@@ -1009,6 +1009,7 @@ CREATE TABLE ingot.multipart_parts (
     created_at    timestamptz NOT NULL DEFAULT now(),
     checksum      text   NOT NULL DEFAULT '',
     unaccepted    bytea[] NOT NULL DEFAULT '{}',         -- a parked part's blobs still to be accepted; each blob's accept takes itself off
+    stripe_records bytea[],                              -- a part stored as stripes: each stripe's encoded record, once, for Complete to write; NULL for a part of blobs
     PRIMARY KEY (upload_id, part_number),
     CHECK (span_lengths IS NULL OR cardinality(span_lengths) = cardinality(blob_digests))
 );

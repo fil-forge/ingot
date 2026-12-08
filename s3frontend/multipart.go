@@ -352,7 +352,7 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 	}
 	// A part keeps no local copy: nothing reads it before Complete, and
 	// Complete's object reads go to the provider.
-	written, err := b.splitBody(ctx, space, bodyReader, size, md5Src, sess.Plaintext, false, false, msbucket.WithoutTree())
+	written, err := b.splitBody(ctx, space, bodyReader, size, md5Src, sess.Plaintext, false, msbucket.WithoutTree())
 	if err != nil {
 		var apiErr s3err.APIError
 		if errors.As(err, &apiErr) {
@@ -365,6 +365,8 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 	// part is durable on the network as soon as the client sees success.
 	// Each blob's add records its park and takes the write's reference to
 	// it, which the part row takes over.
+	// A part stored as stripes is concluded here instead, and recorded
+	// accepted: Complete has nothing left to accept for it.
 	refs, err := b.parkBlobs(ctx, sess.Bucket, space, written)
 	if err != nil {
 		var apiErr s3err.APIError
@@ -384,6 +386,9 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 		SpanLengths: spanLengths(written.Blobs),
 		State:       registry.PartParked,
 		Refs:        refs,
+	}
+	if len(written.stripes) > 0 {
+		part.StripeRecords, part.State = written.stripeRecords(), registry.PartAccepted
 	}
 	var partTree *registry.PartTree
 	if tree != nil {
@@ -516,6 +521,8 @@ func (b *Backend) AbortMultipartUpload(ctx context.Context, input *s3.AbortMulti
 // is reused, and its stream's allocation given up. Every part blob streams:
 // a blob that did not (its PUT failed, or the upload service could not add it
 // by digest code) fails the part, and the client uploads it again.
+// A stripe's add concludes its pieces' puts instead: a stripe is never
+// parked.
 func (b *Backend) parkBlobs(ctx context.Context, bucket string, space did.DID, body writtenBody) ([]taskrunner.TaskID, error) {
 	release := b.releaseAuthority(ctx, space)
 	var refs []taskrunner.TaskID
@@ -528,6 +535,14 @@ func (b *Backend) parkBlobs(ctx context.Context, bucket string, space did.DID, b
 			continue
 		}
 		seen[k] = true
+		if st := body.stripes[k]; st != nil {
+			ref, err := b.addStripe(ctx, space, bucket, blob.Digest, body.sizes[k], st.pieces, release)
+			if err != nil {
+				return nil, err
+			}
+			refs = append(refs, ref)
+			continue
+		}
 		sb, ok := body.streamed[k]
 		if !ok {
 			return nil, fmt.Errorf("part blob %x did not stream to its provider", blob.Digest)

@@ -307,6 +307,12 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	var total int64
 	trueOffsets := make([]int64, 0, len(requested))
 	blobCount := 0
+	// The records of the parts stored as stripes, each once. A manifest
+	// lists blobs or stripes, so parts stored both ways (the region began to
+	// code, or stopped, while the upload was open) cannot make one object.
+	var stripeRecords [][]byte
+	recorded := map[string]bool{}
+	asBlobs := false
 	for i, sp := range requested {
 		if i < len(requested)-1 && sp.Size < backend.MinPartSize {
 			return CompleteResult{}, ErrPartTooSmall
@@ -314,6 +320,18 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 		trueOffsets = append(trueOffsets, total)
 		total += sp.Size
 		blobCount += len(sp.BlobDigests)
+		asBlobs = asBlobs || (len(sp.BlobDigests) > 0 && len(sp.StripeRecords) == 0)
+		for _, rec := range sp.StripeRecords {
+			if !recorded[string(rec)] {
+				recorded[string(rec)] = true
+				stripeRecords = append(stripeRecords, rec)
+			}
+		}
+	}
+	if asBlobs && len(stripeRecords) > 0 {
+		q.logger.Warn("multipart completion refused: its parts are stored partly as blobs and partly as stripes; the upload must be aborted and sent again",
+			zap.String("key", key), zap.String("uploadID", uploadID))
+		return CompleteResult{}, ErrMixedParts
 	}
 	// A manifest holds at most MaxBodyBlobs blobs. The default blob size never
 	// reaches it; a small max_blob_size can, and the completion is refused
@@ -452,7 +470,7 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	// re-reading a part only where its record cannot serve (bounded above,
 	// before the parts were accepted).
 	body := msbucket.Body{Size: blobs.Size(), PartSizes: partSizes, PartChecksums: partChecksums}
-	tree, err := q.multipartTree(ctx, bucketState.Space, sess.Plaintext, requested, trees, partOffsets, blobs)
+	tree, err := q.multipartTree(ctx, bucketState.Space, sess.Plaintext, requested, trees, partOffsets, blobs, stripeRecords)
 	if err != nil {
 		return CompleteResult{}, fmt.Errorf("multipartqueue: object tree: %w", err)
 	}
@@ -505,7 +523,7 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	// the reference-index claims and drops with the root's advance, all
 	// committed with this task. The commit re-checks the conditional-write
 	// preconditions against the version it supersedes.
-	put := &bucketqueue.PutChange{Manifest: mf, HasBlobs: true, Blobs: blobs, InitState: initState, Reserved: reserved, Completes: true}
+	put := &bucketqueue.PutChange{Manifest: mf, HasBlobs: true, Blobs: blobs, StripeRecords: stripeRecords, InitState: initState, Reserved: reserved, Completes: true}
 	if ifMatch != nil {
 		put.HasIfMatch, put.IfMatch = true, *ifMatch
 	}

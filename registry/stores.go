@@ -247,6 +247,10 @@ type MultipartPart struct {
 	// larger by the envelope. Nil on a row recorded before the lengths
 	// were kept; the reader then derives them per blob.
 	SpanLengths []int64
+	// StripeRecords says BlobDigests names stripes, each by the multihash of
+	// S, and holds the encoded record of each, once. Complete commits them
+	// with the object. Nil for a part stored as blobs.
+	StripeRecords [][]byte
 	// State is one of the Part* values; PutPart records PartParked.
 	State     string
 	CreatedAt time.Time

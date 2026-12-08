@@ -60,8 +60,9 @@ trace is the
 [PutObject diagram](./docs/diagrams.md#putobject-stream-and-upload-in-the-request-commit-on-the-bucket-queue).
 
 **In a region that codes** (the scheme setting, `stripe_k` and `stripe_m`)
-a PutObject or CopyObject body is stored as erasure coding stripes
-(`s3frontend/stripe.go`), and none of its bytes go through `/blob/add`. The
+a PutObject or CopyObject body, and each part of a multipart upload, is
+stored as erasure coding stripes (`s3frontend/stripe.go`), and none of its
+bytes go through `/blob/add`. The
 split's pieces are stripe chunks of at most `stripe_k` blobs less a cell
 each, so that every piece fits a blob. A chunk is sealed as a blob is, into
 its envelope or as received, and `/stripe/add` allocates a slot on a node
@@ -78,7 +79,8 @@ a setup error: the write fails as an internal error and the log says so.
 The commit writes each stripe's record as a catalog block, whose CID is S,
 beside the manifest, whose body lists the stripes (`Body.Stripes`). A body
 of stripes is written and not yet read: GetObject, CopyObject and
-UploadPartCopy answer NotImplemented for one.
+UploadPartCopy answer NotImplemented for one. The one read of a stripe is a
+Complete's, of a part it has to hash again.
 
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
@@ -229,6 +231,23 @@ object's `x-cid` and block list are therefore the same as a single PUT's
 would be. The tree material lives in its own table (`multipart_part_trees`),
 read only by Complete and deleted once the object commits; every other part
 listing leaves it on disk.
+
+**In a region that codes** a part is stored as stripes by the rule a
+PutObject body is: coded from 5 MiB, three copies under it. `UploadPart`
+concludes each stripe through its `queue-space-shard.add` and records the
+part `accepted`, with the encoded record of each stripe
+(`multipart_parts.stripe_records`), so nothing is parked and the upload's
+accept has nothing to do for it. Complete passes the records to the commit,
+which writes each as a catalog block and lists the stripes in the manifest.
+When Complete has to hash a part again it reads the part's stripes from
+their data pieces, by the same records (see "References"). A replaced part,
+a part the Complete leaves out, an abort and the auto-abort release a part's
+stripes as they release its blobs, and a stripe's release sends
+`/stripe/remove` and deletes the parameters under S. `UploadPartCopy` stores
+the bytes it copies as stripes too. An upload whose parts are stored both
+ways, which a region that began or stopped coding while the upload was open
+leaves, cannot make one object: Complete answers InvalidPart, and the client
+aborts the upload and sends it again.
 
 The part rows are the acceptance queue. `UploadPart` parks every blob of
 the part through its `queue-space-shard.add`, then records the part as

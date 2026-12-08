@@ -78,8 +78,8 @@ A write splits into two paths:
   which versions still claim each blob and releases it (`/blob/remove`) when
   the count reaches zero.
   With the scheme setting set (`stripe_k` and `stripe_m`, off by default) the
-  region codes: a PutObject or CopyObject body is stored as erasure coding
-  stripes through `/stripe/add`, each stripe chunk of 5 MiB or more coded
+  region codes: a PutObject or CopyObject body and each multipart part is
+  stored as erasure coding stripes through `/stripe/add`, each stripe chunk of 5 MiB or more coded
   into `stripe_k` data pieces and `stripe_m` parity pieces and a smaller one
   stored as three full copies, and released with `/stripe/remove`. Such a
   body is written and not yet read: a GET or a copy of it answers

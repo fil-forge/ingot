@@ -44,6 +44,10 @@ var (
 	// ErrTooManyBlobs refuses a Complete whose object would hold more blobs
 	// than a manifest does.
 	ErrTooManyBlobs = errors.New("too many blobs for one object")
+	// ErrMixedParts refuses a Complete whose parts are stored partly as
+	// blobs and partly as erasure coding stripes, which one object cannot
+	// list: the client aborts the upload and sends it again.
+	ErrMixedParts = errors.New("parts stored as blobs and as stripes")
 )
 
 // ChecksumTypeError refuses a Complete whose checksum type is not the one the

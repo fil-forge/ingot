@@ -131,8 +131,12 @@ Internal:
   provider as the body arrives, teeing an object's bytes into the cache; a
   failed stream fails the request and aborts its allocation, and an
   allocation a dead request leaves is expired by the provider), `stripe.go`
-  (in a region that codes, each piece of a PutObject or CopyObject body is
-  stored as a stripe instead: coded from 5 MiB, three copies under it).
+  (in a region that codes, each piece of a PutObject or CopyObject body
+  and of a multipart part is stored as a stripe instead: coded from 5 MiB,
+  three copies under it; a part's stripes are concluded at UploadPart, their
+  records ride on the part row to the Complete's commit, and
+  `stripeBodyOpener` reads them back for a Complete that hashes a part
+  again, the only read of a stripe).
 - **`bucketop/`** — `Coordinator`/`Tx`: per-bucket write transaction
   (snapshot root, staging buffer, `Mark`/`Restore` per change, `Append`:
   one fsynced batch to the log). It takes no lock: the bucket's
