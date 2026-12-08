@@ -198,8 +198,12 @@ func (r *codedStripeReader) openPieces(ranges map[int]erasure.Range) (map[int]io
 			readers[slot] = nil
 			continue
 		}
+		attempt := 0
+		if r.retried[slot] {
+			attempt = 1
+		}
 		wg.Go(func() {
-			rc, err := openGuarded(r.ctx, r.read, r.space, r.pieces[slot], int64(rg.Offset), int64(rg.Offset+rg.Length-1))
+			rc, err := openGuarded(r.ctx, r.read, r.space, r.pieces[slot], int64(rg.Offset), int64(rg.Offset+rg.Length-1), attempt)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -222,10 +226,10 @@ func (r *codedStripeReader) closeCur() error {
 
 func (r *codedStripeReader) Close() error { return r.closeCur() }
 
-// copiesReader reads stored bytes [off, end) of a stripe of copies, all of
+// copiesReader reads stored bytes [off, end] of a stripe of copies, all of
 // which have one digest: the read tier tries each copy in turn, and a read
-// that fails part way is opened again from where it stopped, once for each
-// copy.
+// that fails or stalls is opened again from where it stopped, from the next
+// copy, once for each copy.
 type copiesReader struct {
 	ctx    context.Context
 	read   blockstore.BlobReader
@@ -235,6 +239,9 @@ type copiesReader struct {
 
 	off, end int64 // end inclusive
 	cur      io.ReadCloser
+	// attempt counts the reads that failed, and is the copy the next read
+	// starts at.
+	attempt int
 }
 
 func (r *copiesReader) Read(p []byte) (int, error) {
@@ -242,21 +249,20 @@ func (r *copiesReader) Read(p []byte) (int, error) {
 		if r.off > r.end {
 			return 0, io.EOF
 		}
+		n, err := 0, error(nil)
 		if r.cur == nil {
-			rc, err := openGuarded(r.ctx, r.read, r.space, r.digest, r.off, r.end)
-			if err != nil {
-				return 0, fmt.Errorf("%w: %w", errStripeUnreadable, err)
+			r.cur, err = openGuarded(r.ctx, r.read, r.space, r.digest, r.off, r.end, r.attempt)
+		}
+		if err == nil {
+			n, err = r.cur.Read(p)
+			r.off += int64(n)
+			if err == nil || (err == io.EOF && r.off > r.end) {
+				return n, err
 			}
-			r.cur = rc
+			_ = r.cur.Close()
+			r.cur = nil
 		}
-		n, err := r.cur.Read(p)
-		r.off += int64(n)
-		if err == nil || (err == io.EOF && r.off > r.end) {
-			return n, err
-		}
-		_ = r.cur.Close()
-		r.cur = nil
-		if r.tries--; r.tries <= 0 || r.ctx.Err() != nil {
+		if r.attempt++; r.attempt >= r.tries || r.ctx.Err() != nil {
 			return n, fmt.Errorf("%w: %w", errStripeUnreadable, err)
 		}
 		if n > 0 {
@@ -272,10 +278,11 @@ func (r *copiesReader) Close() error {
 	return r.cur.Close()
 }
 
-// openGuarded opens stored bytes [start, end] of a piece, and fails the open
-// or a read of it that goes unanswered for pieceStallTimeout.
-func openGuarded(ctx context.Context, read blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64) (io.ReadCloser, error) {
-	ctx, cancel := context.WithCancel(ctx)
+// openGuarded opens stored bytes [start, end] of a piece, from its locations
+// starting at the attempt-th, and fails the open or a read of it that goes
+// unanswered for pieceStallTimeout.
+func openGuarded(ctx context.Context, read blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64, attempt int) (io.ReadCloser, error) {
+	ctx, cancel := context.WithCancel(blockstore.WithLocationOffset(ctx, attempt))
 	timer := time.AfterFunc(pieceStallTimeout, cancel)
 	rc, err := blockstore.OpenBlobRangeOf(ctx, read, space, digest, start, end)
 	timer.Stop()

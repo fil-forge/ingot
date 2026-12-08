@@ -181,7 +181,7 @@ func (f *Forge) doRetrieve(ctx context.Context, space did.DID, digest mh.Multiha
 	// the ctx's location offset names: the copies of a blob stored as copies
 	// are its locations. A node that answers that it does not hold the blob
 	// is invalidated.
-	if n, _ := ctx.Value(locationOffsetKey{}).(int); n%len(locations) != 0 {
+	if n := LocationOffset(ctx); n%len(locations) != 0 {
 		n = (n%len(locations) + len(locations)) % len(locations)
 		locations = append(locations[n:len(locations):len(locations)], locations[:n]...)
 	}
@@ -215,6 +215,12 @@ type locationOffsetKey struct{}
 // part way tries another copy first.
 func WithLocationOffset(ctx context.Context, n int) context.Context {
 	return context.WithValue(ctx, locationOffsetKey{}, n)
+}
+
+// LocationOffset is the location offset ctx carries, 0 when it carries none.
+func LocationOffset(ctx context.Context) int {
+	n, _ := ctx.Value(locationOffsetKey{}).(int)
+	return n
 }
 
 // notAllocated is the name of the failure a storage node answers a retrieve
