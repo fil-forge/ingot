@@ -20,10 +20,12 @@ import (
 	"github.com/fil-forge/versitygw/s3err"
 	"github.com/fil-forge/versitygw/s3response"
 	"github.com/filecoin-project/go-fee"
+	block "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fil-forge/ingot/blockstore"
 	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/internal/testfakes"
 	"github.com/fil-forge/ingot/regionkey"
@@ -44,6 +46,8 @@ type stripeNodes struct {
 	// blobAdds counts the blobs added outside a stripe.
 	blobAdds int
 	removed  []cid.Cid
+	// lost are the digests of the pieces the nodes no longer serve.
+	lost map[string]bool
 	// startErr and concludeErr, when set, are the answers to a /stripe/add
 	// and to a conclude.
 	startErr, concludeErr error
@@ -62,7 +66,7 @@ type sentSlot struct {
 }
 
 func newStripeNodes() *stripeNodes {
-	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}}
+	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}}
 }
 
 func (n *stripeNodes) StartBlob(ctx context.Context, space did.DID, size int64) (uploader.StreamedBlob, error) {
@@ -175,6 +179,35 @@ func (n *stripeNodes) RemoveStripe(_ context.Context, _ did.DID, s cid.Cid) erro
 	return nil
 }
 
+// GetBlock serves no catalog blocks: those come from the log tier.
+func (n *stripeNodes) GetBlock(context.Context, did.DID, cid.Cid) (block.Block, error) {
+	return nil, blockstore.ErrNotFound
+}
+
+// OpenBlob serves a piece from the bytes a slot was sent, unless the piece
+// is lost.
+func (n *stripeNodes) OpenBlob(_ context.Context, _ did.DID, digest multihash.Multihash) (io.ReadCloser, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.lost[string(digest)] {
+		return nil, blockstore.ErrNotFound
+	}
+	for _, sl := range n.slots {
+		sum := sha256.Sum256(sl.data)
+		if d, _ := multihash.Encode(sum[:], multihash.SHA2_256); bytes.Equal(d, digest) {
+			return io.NopCloser(bytes.NewReader(sl.data)), nil
+		}
+	}
+	return nil, blockstore.ErrNotFound
+}
+
+// lose makes the nodes serve no piece with the given digest.
+func (n *stripeNodes) lose(digest []byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.lost[string(digest)] = true
+}
+
 func (n *stripeNodes) removedStripes() []cid.Cid {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -219,6 +252,7 @@ func newStripeBackend(t *testing.T, mods ...func(*Deps)) (*Backend, *testStore, 
 	nodes := newStripeNodes()
 	b, mem := newDeferredBackend(t, &parkingUploader{}, append([]func(*Deps){func(d *Deps) {
 		d.Streaming, d.Stripes, d.Pieces = nodes, nodes, d.Registry.(*testStore)
+		d.Reads = blockstore.NewLayered(d.Cache, d.Log, nodes)
 		d.StripeK, d.StripeM = anyK, anyM
 	}}, mods...)...)
 	return b, mem, nodes

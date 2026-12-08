@@ -2,9 +2,11 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/fil-forge/ucantone/did"
+	"github.com/jackc/pgx/v5"
 	"github.com/multiformats/go-multihash"
 )
 
@@ -24,6 +26,8 @@ type StripeStore interface {
 	// StripePieces returns the pieces of stripe in space, in slot order. A
 	// digest that is no stripe's has none, which is not an error.
 	StripePieces(ctx context.Context, space did.DID, stripe multihash.Multihash) ([]StripePiece, error)
+	// PieceReader locates a piece by its own digest, for a read.
+	PieceReader
 }
 
 func (r *Postgres) StripePieces(ctx context.Context, space did.DID, stripe multihash.Multihash) ([]StripePiece, error) {
@@ -45,6 +49,21 @@ func (r *Postgres) StripePieces(ctx context.Context, space did.DID, stripe multi
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func (r *Postgres) PieceLocation(ctx context.Context, space did.DID, digest multihash.Multihash) (*BlobLocation, error) {
+	loc := BlobLocation{Space: space, Digest: digest, Size: pieceSizeUnknown}
+	err := r.pool.QueryRow(ctx,
+		`SELECT provider, url FROM ingot.stripe_pieces
+		  WHERE space = $1 AND digest = $2 AND url <> '' ORDER BY stripe, slot LIMIT 1`,
+		space, []byte(digest)).Scan(&loc.Provider, &loc.URL)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("registry: piece location: %w", err)
+	}
+	return &loc, nil
 }
 
 // The writes a queue-space-shard task records about a stripe, for the task to
