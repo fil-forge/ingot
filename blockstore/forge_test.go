@@ -153,6 +153,23 @@ func TestForgeReadsTheNextCopyWhenANodeFails(t *testing.T) {
 	require.Equal(t, "blob", string(got))
 }
 
+func TestForgeStartsAtTheLocationTheOffsetNames(t *testing.T) {
+	for offset, want := range map[int]string{0: "copy a", 1: "copy b", 2: "copy a", 3: "copy b"} {
+		t.Run(fmt.Sprintf("offset %d", offset), func(t *testing.T) {
+			f, _, _ := newCopiesForge(t, map[string]any{
+				"http://node-a/blob": "copy a",
+				"http://node-b/blob": "copy b",
+			}, "http://node-a/blob", "http://node-b/blob")
+
+			rc, err := f.OpenBlob(WithLocationOffset(t.Context(), offset), testutil.RandomDID(t), mh.Multihash("any"))
+			require.NoError(t, err)
+			got, err := io.ReadAll(rc)
+			require.NoError(t, err)
+			require.Equal(t, want, string(got))
+		})
+	}
+}
+
 func TestForgeForgetsANodeThatNoLongerHoldsTheBlob(t *testing.T) {
 	notAllocated := fmt.Errorf("forge: retrieve: %w", edm.ErrorModel{ErrorName: "NotAllocated", Message: "no allocation"})
 	f, loc, nodes := newCopiesForge(t, map[string]any{
