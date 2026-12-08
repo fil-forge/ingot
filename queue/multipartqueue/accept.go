@@ -29,17 +29,21 @@ import (
 // parts it completes. The blob's accept runs under the blob's own subject,
 // the one its releases and a write's adds run under, so it never overlaps
 // them: a release of the blob runs before the conclude, and the accept finds
-// the park gone, or after it, and removes the accepted blob.
+// the park gone, or after it, and removes the accepted blob. A part stored
+// as stripes names stripes, and each is accepted the same way by a
+// queue-space-stripe.accept under the stripe's subject (partDigests).
 
-// errAcceptWaitExpired is a wait for a blob's accept that ran out of the
-// accept wait.
+// errAcceptWaitExpired is a wait for a blob's or a stripe's accept that ran
+// out of the accept wait.
 var errAcceptWaitExpired = errors.New("multipartqueue: the parts' accepts did not finish in time")
 
 // runAccept is queue-multipart-upload.accept: it queues, with its commit, a
-// queue-space-shard.accept for each blob of the upload's parked parts, and
-// marks a part with no blobs accepted. A session that is gone or completed
-// has nothing to accept: an abort released its parts, and a Complete accepted
-// them all. Its result is the number of blobs it queued.
+// queue-space-shard.accept for each blob of the upload's parked parts and a
+// queue-space-stripe.accept for each stripe of those stored as stripes
+// (partAccepts), and marks a part with no blobs accepted. A session that is
+// gone or completed has nothing to accept: an abort released its parts, and
+// a Complete accepted them all. Its result is the number of accepts it
+// queued.
 func (q *Queue) runAccept(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
 	uploadID := t.Subject
 	sess, err := q.multipart.GetSession(ctx, uploadID)
@@ -74,7 +78,7 @@ func (q *Queue) runAccept(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 			}
 		}
 	}
-	specs, err := q.blobAccepts(ctx, sess.Space, parked)
+	specs, err := q.partAccepts(ctx, sess.Space, parked)
 	if err != nil {
 		return nil, err
 	}
@@ -84,19 +88,49 @@ func (q *Queue) runAccept(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 	return []byte(strconv.Itoa(len(specs))), nil
 }
 
-// blobAccepts returns the queue-space-shard.accept of each blob of parts in
-// space that has no accept pending, each once: parts can share a blob.
-func (q *Queue) blobAccepts(ctx context.Context, space did.DID, parts []registry.MultipartPart) ([]taskrunner.Spec, error) {
-	seen := map[string]bool{}
-	var digests []mh.Multihash
+// partDigests returns the digests parts name, each once (parts can share a
+// blob or a stripe), by kind: a part stored as stripes names stripes, each
+// by the multihash of S, and any other part names blobs.
+func partDigests(parts []registry.MultipartPart) (blobs, stripes []mh.Multihash) {
+	seenBlobs, seenStripes := map[string]bool{}, map[string]bool{}
 	for _, p := range parts {
+		if len(p.StripeRecords) > 0 {
+			for _, d := range p.BlobDigests {
+				if !seenStripes[string(d)] {
+					seenStripes[string(d)] = true
+					stripes = append(stripes, d)
+				}
+			}
+			continue
+		}
 		for _, d := range p.BlobDigests {
-			if !seen[string(d)] {
-				seen[string(d)] = true
-				digests = append(digests, d)
+			if !seenBlobs[string(d)] {
+				seenBlobs[string(d)] = true
+				blobs = append(blobs, d)
 			}
 		}
 	}
+	return blobs, stripes
+}
+
+// partAccepts returns the accept of each blob (blobAccepts) and each stripe
+// (stripeAccepts) of parts in space that has none pending.
+func (q *Queue) partAccepts(ctx context.Context, space did.DID, parts []registry.MultipartPart) ([]taskrunner.Spec, error) {
+	blobs, stripes := partDigests(parts)
+	specs, err := q.blobAccepts(ctx, space, blobs)
+	if err != nil {
+		return nil, err
+	}
+	stripeSpecs, err := q.stripeAccepts(ctx, space, stripes)
+	if err != nil {
+		return nil, err
+	}
+	return append(specs, stripeSpecs...), nil
+}
+
+// blobAccepts returns the queue-space-shard.accept of each of digests,
+// blobs in space, that has none pending.
+func (q *Queue) blobAccepts(ctx context.Context, space did.DID, digests []mh.Multihash) ([]taskrunner.Spec, error) {
 	specs, err := q.blobs.AcceptSpecs(ctx, space, digests)
 	if err != nil {
 		return nil, fmt.Errorf("blobs with no accept pending: %w", err)
@@ -104,8 +138,18 @@ func (q *Queue) blobAccepts(ctx context.Context, space did.DID, parts []registry
 	return specs, nil
 }
 
-// acceptRequested makes sure every part Complete names has its blobs
-// accepted on Forge. The upload's accept has been queueing its parts' blobs
+// stripeAccepts returns the queue-space-stripe.accept of each of stripes,
+// the multihashes of stripes' records in space, that has none pending.
+func (q *Queue) stripeAccepts(ctx context.Context, space did.DID, stripes []mh.Multihash) ([]taskrunner.Spec, error) {
+	specs, err := q.stripes.AcceptSpecs(ctx, space, stripes)
+	if err != nil {
+		return nil, fmt.Errorf("stripes with no accept pending: %w", err)
+	}
+	return specs, nil
+}
+
+// acceptRequested makes sure every part Complete names has its blobs, or
+// its stripes, accepted on Forge. The upload's accept has been queueing its parts' blobs
 // for acceptance while the client uploaded them; Complete queues the accept
 // of each blob of the parts it names that are still parked and have none
 // pending, after the
@@ -119,6 +163,8 @@ func (q *Queue) blobAccepts(ctx context.Context, space did.DID, parts []registry
 // released since the request validated it is no longer the part the client
 // named, and Complete fails with ErrInvalidPart; the client uploads it again.
 // One whose accept failed for good fails the request, which clients retry.
+// A part stored as stripes follows the same rules: one whose stripe the
+// upload service did not accept has no park left, and is ErrInvalidPart.
 // Accepts that do not finish within the accept wait, one waiting to retry
 // among them, fail with ErrInProgress rather than hold the request past the
 // client's read timeout.
@@ -150,7 +196,7 @@ func (q *Queue) acceptRequested(ctx context.Context, uploadID string, space did.
 		if cur.State == registry.PartAccepted || len(cur.BlobDigests) == 0 {
 			continue
 		}
-		parked, err := q.anyParked(ctx, space, cur.BlobDigests)
+		parked, err := q.anyParked(ctx, space, cur)
 		if err != nil {
 			return err
 		}
@@ -162,9 +208,9 @@ func (q *Queue) acceptRequested(ctx context.Context, uploadID string, space did.
 	return nil
 }
 
-// acceptAndWait queues the accept of each blob of the parts Complete names
-// that are still parked, committed at once, and waits for them, every step
-// bounded by expires.
+// acceptAndWait queues the accept of each blob and each stripe of the parts
+// Complete names that are still parked, committed at once, and waits for
+// them, every step bounded by expires.
 func (q *Queue) acceptAndWait(ctx context.Context, space did.DID, requested []registry.MultipartPart, expires time.Time) error {
 	ctx, cancel := context.WithDeadline(ctx, expires)
 	defer cancel()
@@ -174,44 +220,34 @@ func (q *Queue) acceptAndWait(ctx context.Context, space did.DID, requested []re
 			parked = append(parked, p)
 		}
 	}
-	specs, err := q.blobAccepts(ctx, space, parked)
+	specs, err := q.partAccepts(ctx, space, parked)
 	if err != nil {
 		return err
 	}
 	if _, err := q.runner.SubmitAll(ctx, specs); err != nil {
 		return err
 	}
-	return q.awaitBlobAccepts(ctx, space, requested, expires)
+	return q.awaitAccepts(ctx, space, requested, expires)
 }
 
-// awaitBlobAccepts waits, until expires, for the pending accepts of the
-// blobs of parts in space to be over, making each due now first. The
-// space's accepts are brought forward by their subjects in one statement,
-// which returns them and stops their being replaced, so each keeps its ID
-// whatever another upload submits meanwhile. Other uploads' accepts in the
-// space are due now already, so bringing them forward too changes nothing
-// for them. An accept that fails and waits to retry is waited for through
-// its retries: Complete succeeds if one of them does within the wait. A blob
-// with two accepts, queued by two submitters that each found none pending,
-// is waited for until either succeeds.
-func (q *Queue) awaitBlobAccepts(ctx context.Context, space did.DID, parts []registry.MultipartPart, expires time.Time) error {
-	due, err := q.blobs.ExpediteAccepts(ctx, space)
+// awaitAccepts waits, until expires, for the pending accepts of the blobs
+// and the stripes of parts in space to be over, making each due now first,
+// on the queue of its kind (dueBlobAccepts, dueStripeAccepts). An accept
+// that fails and waits to retry is waited for through its retries: Complete
+// succeeds if one of them does within the wait. A blob or a stripe with two
+// accepts, queued by two submitters that each found none pending, is waited
+// for until either succeeds.
+func (q *Queue) awaitAccepts(ctx context.Context, space did.DID, parts []registry.MultipartPart, expires time.Time) error {
+	blobs, stripes := partDigests(parts)
+	waiting, err := q.dueBlobAccepts(ctx, space, blobs)
 	if err != nil {
-		return fmt.Errorf("bring the blobs' accepts forward: %w", err)
+		return err
 	}
-	seen := map[string]bool{}
-	var waiting [][]taskrunner.TaskID
-	for _, p := range parts {
-		for _, d := range p.BlobDigests {
-			subject := spacequeuelib.Subject(space, d)
-			if !seen[subject] {
-				seen[subject] = true
-				if len(due[subject]) > 0 {
-					waiting = append(waiting, due[subject])
-				}
-			}
-		}
+	stripeWaits, err := q.dueStripeAccepts(ctx, space, stripes)
+	if err != nil {
+		return err
 	}
+	waiting = append(waiting, stripeWaits...)
 
 	var (
 		wg    sync.WaitGroup
@@ -219,12 +255,12 @@ func (q *Queue) awaitBlobAccepts(ctx context.Context, space did.DID, parts []reg
 		first error
 		slots = make(chan struct{}, acceptWaits)
 	)
-	for _, ids := range waiting {
+	for _, wait := range waiting {
 		slots <- struct{}{}
 		wg.Add(1)
 		go func() {
 			defer func() { <-slots; wg.Done() }()
-			err := q.blobs.AwaitAccepts(ctx, ids)
+			err := wait(ctx)
 			if errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(expires) {
 				err = errAcceptWaitExpired
 			}
@@ -241,10 +277,69 @@ func (q *Queue) awaitBlobAccepts(ctx context.Context, space did.DID, parts []reg
 	return first
 }
 
-// anyParked reports whether any of digests is still parked in space, its
-// accept yet to succeed.
-func (q *Queue) anyParked(ctx context.Context, space did.DID, digests []mh.Multihash) (bool, error) {
+// dueBlobAccepts makes the pending accepts of digests, blobs in space, due
+// now, and returns the wait for each blob that has any. The space's accepts
+// on queue-space-shard are brought forward by their subjects in one
+// statement, which returns them and stops their being replaced, so each
+// keeps its ID whatever another upload submits meanwhile. Other uploads'
+// accepts in the space are due now already, so bringing them forward too
+// changes nothing for them.
+func (q *Queue) dueBlobAccepts(ctx context.Context, space did.DID, digests []mh.Multihash) ([]func(context.Context) error, error) {
+	if len(digests) == 0 {
+		return nil, nil
+	}
+	due, err := q.blobs.ExpediteAccepts(ctx, space)
+	if err != nil {
+		return nil, fmt.Errorf("bring the blobs' accepts forward: %w", err)
+	}
+	var waits []func(context.Context) error
 	for _, d := range digests {
+		if ids := due[spacequeuelib.Subject(space, d)]; len(ids) > 0 {
+			waits = append(waits, func(ctx context.Context) error { return q.blobs.AwaitAccepts(ctx, ids) })
+		}
+	}
+	return waits, nil
+}
+
+// dueStripeAccepts is dueBlobAccepts for stripes, the multihashes of
+// stripes' records in space, whose accepts are on queue-space-stripe.
+func (q *Queue) dueStripeAccepts(ctx context.Context, space did.DID, stripes []mh.Multihash) ([]func(context.Context) error, error) {
+	if len(stripes) == 0 {
+		return nil, nil
+	}
+	due, err := q.stripes.ExpediteAccepts(ctx, space)
+	if err != nil {
+		return nil, fmt.Errorf("bring the stripes' accepts forward: %w", err)
+	}
+	var waits []func(context.Context) error
+	for _, s := range stripes {
+		if ids := due[spacequeuelib.Subject(space, s)]; len(ids) > 0 {
+			waits = append(waits, func(ctx context.Context) error { return q.stripes.AwaitAccepts(ctx, ids) })
+		}
+	}
+	return waits, nil
+}
+
+// anyParked reports whether any blob of p, or any stripe of a part stored
+// as stripes, is still parked in space, its accept yet to succeed. A stripe
+// is parked while its piece rows hold their put state.
+func (q *Queue) anyParked(ctx context.Context, space did.DID, p registry.MultipartPart) (bool, error) {
+	if len(p.StripeRecords) > 0 {
+		if q.pieces == nil {
+			return false, errors.New("multipartqueue: a part stored as stripes, and no stripe store")
+		}
+		for _, s := range p.BlobDigests {
+			parks, err := q.pieces.ParkedStripe(ctx, space, s)
+			if err != nil {
+				return false, fmt.Errorf("multipartqueue: lookup stripe park: %w", err)
+			}
+			if len(parks) > 0 {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	for _, d := range p.BlobDigests {
 		_, err := q.parks.GetPark(ctx, space, d)
 		if err == nil {
 			return true, nil

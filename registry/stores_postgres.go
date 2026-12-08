@@ -598,7 +598,7 @@ func digestsDropped(replaced, kept []multihash.Multihash) [][]byte {
 
 func (r *Postgres) ListParkedParts(ctx context.Context, uploadID string, after, limit int) ([]MultipartPart, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT part_number, etag_md5, size, checksum, blob_digests, span_lengths, state, created_at
+		`SELECT part_number, etag_md5, size, checksum, blob_digests, span_lengths, stripe_records, state, created_at
 		 FROM ingot.multipart_parts WHERE upload_id = $1 AND state = $2 AND part_number > $3
 		 ORDER BY part_number ASC LIMIT $4`,
 		uploadID, PartParked, after, limit)
@@ -632,7 +632,7 @@ func (r *Postgres) DeletePartTrees(ctx context.Context, uploadID string) error {
 
 func (r *Postgres) ListParts(ctx context.Context, uploadID string) ([]MultipartPart, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT part_number, etag_md5, size, checksum, blob_digests, span_lengths, state, created_at
+		`SELECT part_number, etag_md5, size, checksum, blob_digests, span_lengths, stripe_records, state, created_at
 		 FROM ingot.multipart_parts WHERE upload_id = $1 ORDER BY part_number ASC`,
 		uploadID)
 	if err != nil {
@@ -647,7 +647,7 @@ func scanParts(rows pgx.Rows, uploadID string) ([]MultipartPart, error) {
 	var out []MultipartPart
 	for rows.Next() {
 		p := MultipartPart{UploadID: uploadID}
-		if err := rows.Scan(&p.PartNumber, &p.ETagMD5, &p.Size, &p.Checksum, &p.BlobDigests, &p.SpanLengths, &p.State, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.PartNumber, &p.ETagMD5, &p.Size, &p.Checksum, &p.BlobDigests, &p.SpanLengths, &p.StripeRecords, &p.State, &p.CreatedAt); err != nil {
 			return nil, fmt.Errorf("registry: list parts scan: %w", err)
 		}
 		out = append(out, p)

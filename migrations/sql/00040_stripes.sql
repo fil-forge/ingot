@@ -35,5 +35,13 @@ CREATE TABLE ingot.stripe_pieces (
 -- A read finds a stripe's piece by the piece's own digest.
 CREATE INDEX stripe_pieces_digest_idx ON ingot.stripe_pieces (space, digest);
 
+-- The encoded record of each stripe of a part stored as erasure coding
+-- stripes, each once. The records are written as catalog blocks only by the
+-- Complete that commits the object, so the part carries them until then.
+-- A part with records names stripes in blob_digests, so its accepts and its
+-- releases are queue-space-stripe tasks. NULL for a part stored as blobs.
+ALTER TABLE ingot.multipart_parts ADD COLUMN stripe_records bytea[];
+
 -- +goose Down
+ALTER TABLE ingot.multipart_parts DROP COLUMN stripe_records;
 DROP TABLE ingot.stripe_pieces;

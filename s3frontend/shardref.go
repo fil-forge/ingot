@@ -42,3 +42,17 @@ func (b *Backend) addStripe(ctx context.Context, space did.DID, bucket string, d
 	}
 	return ref, err
 }
+
+// parkStripe is addStripe for a stripe of a multipart part: the add takes
+// the reference and leaves the pieces parked, for the stripe's accept to
+// conclude (spacestripequeue.Queue.Park). It concludes nothing, so the
+// one answer the client retries is an add that found a release of the stripe
+// still running.
+func (b *Backend) parkStripe(ctx context.Context, space did.DID, bucket string, digest multihash.Multihash, size int64, pieces []uploader.UploadedBlob, auth spacequeuelib.Authority) (taskrunner.TaskID, error) {
+	ref, err := b.stripes.Park(ctx, space, bucket, msbucket.StripeLink(digest), size, pieces, spacestripequeue.ReleaseFrom(auth))
+	if errors.Is(err, spacequeuelib.ErrBusy) {
+		b.logger.Warn("stripe not parked; the client is told to retry", zap.Stringer("space", space), zap.Error(err))
+		return ref, s3err.GetAPIError(s3err.ErrSlowDown)
+	}
+	return ref, err
+}
