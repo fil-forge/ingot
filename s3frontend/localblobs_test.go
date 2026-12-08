@@ -41,6 +41,7 @@ func newShardFixture(t *testing.T, ttl time.Duration) *shardFixture {
 			{Name: multipartqueue.Name},
 			{Name: bucketqueue.Name},
 			{Name: spaceshardqueue.Name},
+			{Name: spaceshardqueue.StripeName},
 			{Name: shardqueue.Name, Workers: 2},
 		},
 		Node:         "did:web:ingot.test",

@@ -56,7 +56,7 @@ func TestReleaseStalled(t *testing.T) {
 	// The daemon's runner, which runs the releases.
 	worker, err := taskrunner.New(pool, taskrunner.Options{
 		Schema:       ingotSchema,
-		Queues:       []taskrunner.QueueOptions{{Name: spaceshardqueue.Name, Workers: 2}},
+		Queues:       []taskrunner.QueueOptions{{Name: spaceshardqueue.Name, Workers: 2}, {Name: spaceshardqueue.StripeName}},
 		PollInterval: 10 * time.Millisecond,
 		Logger:       zaptest.NewLogger(t),
 	})
@@ -133,4 +133,68 @@ func TestReleaseStalled(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, pending[subjects[0]], "releases of the fresh upload")
 	assert.Len(t, pending[subjects[1]], 1, "releases of the upload with one pending")
+}
+
+func TestReleaseStalledReleasesAStripeOnTheStripeQueueWithItsWritesAuthority(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	space := testutil.RandomDID(t)
+	stripe, err := multihash.Sum([]byte("any stripe"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	piece, err := multihash.Sum([]byte("any piece"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	// What a stripe's add leaves when it fails after its checkpoint: the
+	// intent, still uploading, and the piece rows that mark it as a stripe's.
+	for _, st := range registry.StripeStarted(registry.UploadIntent{Space: space, Digest: stripe, Size: 7}, []multihash.Multihash{piece}) {
+		_, err := pool.Exec(ctx, st.SQL, st.Args...)
+		require.NoError(t, err)
+	}
+	_, err = pool.Exec(ctx, `UPDATE ingot.upload_intents SET updated_at = now() - interval '2 hours' WHERE digest = $1`, []byte(stripe))
+	require.NoError(t, err)
+
+	// The daemon's runner. Only its stripe queue runs a release, and records
+	// the authority the release was queued with.
+	worker, err := taskrunner.New(pool, taskrunner.Options{
+		Schema:       ingotSchema,
+		Queues:       []taskrunner.QueueOptions{{Name: spaceshardqueue.Name}, {Name: spaceshardqueue.StripeName, Workers: 1}},
+		PollInterval: 10 * time.Millisecond,
+		Logger:       zaptest.NewLogger(t),
+	})
+	require.NoError(t, err)
+	require.NoError(t, worker.Migrate(ctx))
+	ran := make(chan spaceshardqueue.ReleaseTask, 1)
+	err = worker.Handle(spaceshardqueue.StripeName, spaceshardqueue.ReleaseAction,
+		func(_ context.Context, _ *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
+			var args spaceshardqueue.ReleaseTask
+			if err := args.UnmarshalCBOR(bytes.NewReader(task.Args)); err != nil {
+				return nil, taskrunner.Permanent(err)
+			}
+			ran <- args
+			return []byte(spaceshardqueue.ReleasedResult), nil
+		})
+	require.NoError(t, err)
+	// The add that stranded the stripe failed with the write's authority in
+	// its arguments, as a failed add keeps.
+	err = worker.Handle(spaceshardqueue.StripeName, spaceshardqueue.AddAction,
+		func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) {
+			return nil, taskrunner.Permanent(errors.New("no pieces"))
+		})
+	require.NoError(t, err)
+	var addArgs bytes.Buffer
+	add := spaceshardqueue.AddTask{Size: 7, Release: spaceshardqueue.ReleaseTask{StripeProofs: []byte("the write's stripe chain")}}
+	require.NoError(t, add.MarshalCBOR(&addArgs))
+	require.NoError(t, worker.Start(ctx))
+	t.Cleanup(func() { _ = worker.Stop(context.Background()) })
+	failedAdd, err := worker.Submit(ctx, taskrunner.Spec{Queue: spaceshardqueue.StripeName, Subject: spaceshardqueue.Subject(space, stripe), Action: spaceshardqueue.AddAction, Args: addArgs.Bytes()})
+	require.NoError(t, err)
+	_, err = worker.Wait(ctx, spaceshardqueue.StripeName, failedAdd)
+	var failed *taskrunner.HandlerError
+	require.ErrorAs(t, err, &failed, "the add fails")
+
+	var out bytes.Buffer
+	sum, err := releaseStalled(ctx, pool, time.Now().Add(-time.Hour), 100, 2*time.Second, &out)
+
+	require.NoError(t, err)
+	require.Equal(t, stalledSummary{Queued: 1, WithAuthority: 1, Released: 1}, sum)
+	require.Equal(t, spaceshardqueue.ReleaseTask{StripeProofs: []byte("the write's stripe chain")}, <-ran)
 }

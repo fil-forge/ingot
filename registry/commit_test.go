@@ -9,12 +9,16 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/ipfs/go-cid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fil-forge/ingot/internal/pgtest"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
 	"github.com/fil-forge/ingot/registry"
+	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/libforge/taskrunner/taskrunnertest"
 	"github.com/fil-forge/libforge/testutil"
 	"github.com/fil-forge/ucantone/did"
@@ -96,4 +100,57 @@ func releaseRecorded(t *testing.T, pool *pgxpool.Pool, space did.DID, digest []b
 		}
 	}
 	return false
+}
+
+func TestRootCommitWritesOweAReleaseOfTheKindItsDropNames(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stripe bool
+	}{
+		{"a stripe's for the last claim of a striped body", true},
+		{"a blob's for the last claim of a body of blobs", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := registry.NewPostgres(pgtest.New(t))
+			space := testutil.RandomDID(t)
+			digest := multihash.Multihash([]byte{0x12, 0x02, 0xab, 0xcd})
+			drop := registry.ClaimDrop{Digest: digest, Bucket: "any-bucket", ObjectKey: "any-key", VersionID: "any-version", Space: space, Stripe: tc.stripe}
+
+			w, err := r.RootCommitWrites(context.Background(), "any-bucket", cid.Undef, liveCid(t, "any-root"), registry.RootCommit{Drops: []registry.ClaimDrop{drop}}, nil)
+
+			require.NoError(t, err)
+			require.Len(t, w.Releases, 1)
+			require.Equal(t, registry.BlobRelease{Space: space, Digest: digest, At: w.Releases[0].At, Stripe: tc.stripe}, w.Releases[0])
+		})
+	}
+}
+
+func TestRootCommitWritesListEachExpiryAClaimTakesOverByTheKindOfItsClaim(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	r := registry.NewPostgres(pool)
+	space := testutil.RandomDID(t)
+	// pendingRef records a pending reference to digest, and returns its
+	// add's ID and its expiry's.
+	pendingRef := func(digest multihash.Multihash) (add, expire taskrunner.TaskID) {
+		add, expire = uuid.New(), uuid.New()
+		st := registry.PendingRef(add, expire, space, digest, time.Now().Add(time.Hour))
+		_, err := pool.Exec(ctx, st.SQL, st.Args...)
+		require.NoError(t, err)
+		return add, expire
+	}
+	blob := multihash.Multihash([]byte{0x12, 0x02, 0xb1, 0x0b})
+	stripe := multihash.Multihash([]byte{0x12, 0x02, 0x57, 0x21})
+	blobAdd, blobExpire := pendingRef(blob)
+	stripeAdd, stripeExpire := pendingRef(stripe)
+	claim := registry.BlobClaim{Bucket: "any-bucket", ObjectKey: "any-key", VersionID: "any-version", Space: space}
+	blobClaim, stripeClaim := claim, claim
+	blobClaim.Digest, blobClaim.Ref = blob, blobAdd
+	stripeClaim.Digest, stripeClaim.Ref, stripeClaim.Stripe = stripe, stripeAdd, true
+
+	w, err := r.RootCommitWrites(ctx, "any-bucket", cid.Undef, liveCid(t, "any-root"), registry.RootCommit{Claims: []registry.BlobClaim{blobClaim, stripeClaim}}, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, []taskrunner.TaskID{blobExpire}, w.Expiries, "expiries to cancel on the blob queue")
+	require.Equal(t, []taskrunner.TaskID{stripeExpire}, w.StripeExpiries, "expiries to cancel on the stripe queue")
 }

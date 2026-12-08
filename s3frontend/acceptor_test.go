@@ -71,7 +71,7 @@ func runAccepts(t *testing.T, b *Backend, uploadID string) error {
 	if err != nil {
 		return err
 	}
-	due, err := b.blobs.ExpediteAccepts(ctx, sess.Space)
+	due, err := b.blobs.ExpediteAccepts(ctx, spaceshardqueue.Name, sess.Space)
 	if err != nil {
 		return err
 	}
@@ -1025,7 +1025,7 @@ func TestAcceptRetriesUntilTheConcludeSucceeds(t *testing.T) {
 	// task's attempts count its failures.
 	bringForward := func() {
 		t.Helper()
-		_, err := b.blobs.ExpediteAccepts(ctx, mem.bk())
+		_, err := b.blobs.ExpediteAccepts(ctx, spaceshardqueue.Name, mem.bk())
 		require.NoError(t, err, "bring the accept forward")
 	}
 	for failed := 2; failed <= failures; failed++ {

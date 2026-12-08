@@ -97,7 +97,7 @@ func (q *Queue) blobAccepts(ctx context.Context, space did.DID, parts []registry
 			}
 		}
 	}
-	specs, err := q.blobs.AcceptSpecs(ctx, space, digests)
+	specs, err := q.blobs.AcceptSpecs(ctx, spaceshardqueue.Name, space, digests)
 	if err != nil {
 		return nil, fmt.Errorf("blobs with no accept pending: %w", err)
 	}
@@ -195,7 +195,7 @@ func (q *Queue) acceptAndWait(ctx context.Context, space did.DID, requested []re
 // with two accepts, queued by two submitters that each found none pending,
 // is waited for until either succeeds.
 func (q *Queue) awaitBlobAccepts(ctx context.Context, space did.DID, parts []registry.MultipartPart, expires time.Time) error {
-	due, err := q.blobs.ExpediteAccepts(ctx, space)
+	due, err := q.blobs.ExpediteAccepts(ctx, spaceshardqueue.Name, space)
 	if err != nil {
 		return fmt.Errorf("bring the blobs' accepts forward: %w", err)
 	}
@@ -224,7 +224,7 @@ func (q *Queue) awaitBlobAccepts(ctx context.Context, space did.DID, parts []reg
 		wg.Add(1)
 		go func() {
 			defer func() { <-slots; wg.Done() }()
-			err := q.blobs.AwaitAccepts(ctx, ids)
+			err := q.blobs.AwaitAccepts(ctx, spaceshardqueue.Name, ids)
 			if errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(expires) {
 				err = errAcceptWaitExpired
 			}

@@ -234,7 +234,7 @@ func (t *ReleaseTask) MarshalCBOR(w io.Writer) error {
 
 	cw := cbg.NewCborWriter(w)
 
-	if _, err := cw.Write([]byte{162}); err != nil {
+	if _, err := cw.Write([]byte{163}); err != nil {
 		return err
 	}
 
@@ -283,6 +283,30 @@ func (t *ReleaseTask) MarshalCBOR(w io.Writer) error {
 	}
 
 	if _, err := cw.Write(t.RemoveProofs); err != nil {
+		return err
+	}
+
+	// t.StripeProofs ([]uint8) (slice)
+	if len("StripeProofs") > 1000000 {
+		return xerrors.Errorf("Value in field \"StripeProofs\" was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("StripeProofs"))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string("StripeProofs")); err != nil {
+		return err
+	}
+
+	if len(t.StripeProofs) > 2097152 {
+		return xerrors.Errorf("Byte array in field t.StripeProofs was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajByteString, uint64(len(t.StripeProofs))); err != nil {
+		return err
+	}
+
+	if _, err := cw.Write(t.StripeProofs); err != nil {
 		return err
 	}
 
@@ -373,6 +397,29 @@ func (t *ReleaseTask) UnmarshalCBOR(r io.Reader) (err error) {
 			}
 
 			if _, err := io.ReadFull(cr, t.RemoveProofs); err != nil {
+				return err
+			}
+
+			// t.StripeProofs ([]uint8) (slice)
+		case "StripeProofs":
+
+			maj, extra, err = cr.ReadHeader()
+			if err != nil {
+				return err
+			}
+
+			if extra > 2097152 {
+				return fmt.Errorf("t.StripeProofs: byte array too large (%d)", extra)
+			}
+			if maj != cbg.MajByteString {
+				return fmt.Errorf("expected byte array")
+			}
+
+			if extra > 0 {
+				t.StripeProofs = make([]uint8, extra)
+			}
+
+			if _, err := io.ReadFull(cr, t.StripeProofs); err != nil {
 				return err
 			}
 

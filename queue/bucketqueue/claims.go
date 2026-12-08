@@ -30,9 +30,10 @@ import (
 //     behind and drops none, and a crash can neither leave a version
 //     unclaimed nor a discarded one claimed;
 //   - a drop of the space's last claim on a digest queues the blob's
-//     release in the same transaction (queue-space-shard.release); the
-//     release re-checks the claim count when it runs, so every remaining
-//     interleave converges.
+//     release in the same transaction (queue-space-shard.release), or the
+//     stripe's (queue-space-stripe.release) when the discarded body is
+//     striped; the release re-checks the claim count when it runs, so every
+//     remaining interleave converges.
 
 // claimVersionID names a generation's blob_refs rows: the version's ULID
 // token for versioned buckets, or "null#<seq>" for a null version — unique
@@ -61,14 +62,16 @@ func (q *Queue) addClaims(tx *bucketop.Tx, st *registry.State, key, claimID stri
 // dropClaims records a superseded/deleted generation's claims for the commit
 // to drop with the root's advance; the drop of a space's last claim
 // on a digest queues the blob's release, due the release grace after the
-// commit.
-func (q *Queue) dropClaims(sc *commitScope, st *registry.State, key, claimID string, digests []multihash.Multihash) {
+// commit. striped says the generation's body is stored as stripes
+// (bucket.Body.Striped), so its digests are stripes' and their releases are
+// stripes' releases.
+func (q *Queue) dropClaims(sc *commitScope, st *registry.State, key, claimID string, digests []multihash.Multihash, striped bool) {
 	if len(digests) == 0 {
 		return
 	}
 	var drops []registry.ClaimDrop
 	for _, d := range digestSet(digests) {
-		drops = append(drops, registry.ClaimDrop{Digest: d, Bucket: st.Name, ObjectKey: key, VersionID: claimID, Space: st.Space})
+		drops = append(drops, registry.ClaimDrop{Digest: d, Bucket: st.Name, ObjectKey: key, VersionID: claimID, Space: st.Space, Stripe: striped})
 	}
 	sc.tx.DropClaims(drops, q.releaseGrace)
 }
@@ -164,7 +167,7 @@ func (q *Queue) applyDeleteKey(ctx context.Context, sc *commitScope, key string,
 		if oldVersionID == "" {
 			oldVersionID = registry.NullVersionID
 		}
-		q.dropClaims(sc, tx.State(), key, claimVersionID(oldVersionID, oldMf.Seq), oldDigests)
+		q.dropClaims(sc, tx.State(), key, claimVersionID(oldVersionID, oldMf.Seq), oldDigests, oldMf.Body.Striped())
 		// The key is gone, so the bucket stops counting it.
 		tx.CountObjectRemoved()
 		return t2.GetPointer(ctx, tx)

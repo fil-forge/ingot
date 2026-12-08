@@ -158,7 +158,9 @@ Internal:
   (`ObjectCountWrites`, which a bucket commit writes with its root: the
   objects it adds and takes away go onto the bucket's two totals, gained and
   lost, and the totals into the hour's row; and `ObjectUsageStore`, the
-  hourly rows and what of them hilt has acknowledged),
+  hourly rows and what of them hilt has acknowledged), `stripe.go`
+  (`StripeStore`: a stripe's pieces in `stripe_pieces`, and the put state
+  of a parked stripe's),
   `locallocator.go` (the read tier's `Locator`). One `*Postgres` satisfies
   all of them.
 - **`queue/`** — one package per task queue, each built over the runner
@@ -169,9 +171,11 @@ Internal:
   bucket queue hands the catalog log its ship callback.
   The packages:
   `shardqueue` (`queue-shard`, the cache's copies), `spaceshardqueue`
-  (`queue-space-shard`, the tasks on one blob in one space; the releases
+  (`queue-space-shard`, the tasks on one blob in one space, and
+  `queue-space-stripe`, the tasks on one stripe in one space; the releases
   bucket commits and part writes owe come back from `registry` as data,
-  and the queue that applies those writes queues them through it),
+  each marked a blob's or a stripe's, and the queue that applies those
+  writes queues them through it),
   `bucketqueue` (`queue-bucket`,
   every change to a bucket: `.commit` applies an ordered list of key
   changes to one Tx under the version tree's write rule, failing a change
@@ -205,7 +209,7 @@ Internal:
   runner (`provideTaskRunner` in `module.go`) over the `ingot` schema; its
   tables are migrated in the migration hook, and `Server` starts and stops
   it. Queues in order: `queue-multipart-upload`, `queue-bucket`,
-  `queue-space-shard`, `queue-shard`.
+  `queue-space-shard`, `queue-space-stripe`, `queue-shard`.
   `queue-multipart-upload` (`queue/multipartqueue`), subject the
   upload ID: an upload's create, add-part, accept, complete, abort and reap,
   one at a time, the accept queuing a
@@ -219,12 +223,23 @@ Internal:
   `queue-space-shard` (`queue/spaceshardqueue`), subject space/hex digest: a blob's release,
   a parked blob's `queue-space-shard.accept` (its conclude), a write's sync
   `queue-space-shard.add` (its pending reference, in `blob_pending_refs`)
-  and the reference's `queue-space-shard.expire` at 24 h. Its own tests each use a schema of their own
+  and the reference's `queue-space-shard.expire` at 24 h;
+  `queue-space-stripe` (`queue/spaceshardqueue` too, `stripe.go`), subject
+  space/hex multihash of S: a stripe's sync `queue-space-stripe.add`
+  (`AddStripe`: its pending reference, its `stripe_pieces` rows and its
+  conclude; `ParkStripe`: the same add in part mode, which concludes
+  nothing and stores each piece's put state on its row), a parked stripe's
+  `queue-space-stripe.accept` (its conclude, from the stored put state),
+  the reference's `queue-space-stripe.expire` and the stripe's
+  release (`/stripe/remove`). The manifest says which digests are stripes'
+  (`Body.Striped`), and the commit that drops or claims them carries it
+  (`ClaimDrop.Stripe`, `BlobClaim.Stripe`). Its own tests each use a schema of their own
   (`taskrunnertest`), so the runner tests need no Ingot tables.
 - **`uploader/`** — `forge.go`/`blob.go`/`stream.go`/`upload.go`: `Forge`
   behind `Uploader` (`SubmitShard`), `DeferredBodyUploader` (`ConcludeBlobs`,
   `AbortBlob`), `StreamingBodyUploader` (`StartBlob`, `PutBlob`: allocate by
-  digest code, send as the body arrives), `BlobRemover`, and
+  digest code, send as the body arrives), `BlobRemover`, `StripeUploader`
+  (`stripe.go`: `StartStripe`, `ConcludeStripe`, `RemoveStripe`), and
   `AuthorityCapturer` (`CaptureAuthority`/`PrepareAuthority`, the authority
   a task a request queues runs with later); captures the per-space
   ship authority (1h TTL) from in-request writes: `shipProofs` from body

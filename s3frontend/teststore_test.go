@@ -88,6 +88,7 @@ func newTestStoreWithLease(t testing.TB, ttl time.Duration) *testStore {
 			// Commits run sync, in the request; the workers run ships.
 			{Name: bucketqueue.Name, Workers: 2},
 			{Name: spaceshardqueue.Name, Workers: 2},
+			{Name: spaceshardqueue.StripeName, Workers: 2},
 			{Name: shardqueue.Name, Workers: 2},
 		},
 		LeaseTTL:     ttl,

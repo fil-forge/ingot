@@ -862,10 +862,11 @@ CREATE INDEX blob_refs_claim_idx ON ingot.blob_refs (space, digest);
 -- A write's use of a blob before its commit or part row records it: taken by
 -- the write's queue-space-shard.add, taken over (deleted, its expiry cancelled)
 -- by the claim or part row, or dropped at the deadline by the
--- queue-space-shard.expire.
+-- queue-space-shard.expire. A stripe's is taken by a queue-space-stripe.add
+-- and dropped by a queue-space-stripe.expire.
 CREATE TABLE ingot.blob_pending_refs (
-    add_task    uuid        PRIMARY KEY,                 -- the queue-space-shard.add that took it
-    expire_task uuid        NOT NULL UNIQUE,             -- the queue-space-shard.expire due at deadline
+    add_task    uuid        PRIMARY KEY,                 -- the add that took it
+    expire_task uuid        NOT NULL UNIQUE,             -- the expire of the add's queue, due at deadline
     space       text        NOT NULL,
     digest      bytea       NOT NULL,
     deadline    timestamptz NOT NULL                     -- 24 h after the add
@@ -903,6 +904,30 @@ CREATE TABLE ingot.blob_locations (
     size       bigint NOT NULL,                          -- whole-blob byte length
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (space, digest)
+);
+
+-- The pieces of each erasure coding stripe a space holds or is adding, one row
+-- per slot, keyed by the multihash of S (the link of the stripe's record).
+-- Written by the stripe's queue-space-stripe.add with its intent, before the
+-- puts are concluded and with no location, and deleted by its
+-- queue-space-stripe.release. provider and url come from the /stripe/accept
+-- receipt. size, add_task, accept_task and put_invocation are a parked
+-- piece's put state, what concluding the stripe needs of it: written by an
+-- add in part mode, NULL otherwise, and cleared when the stripe's
+-- queue-space-stripe.accept has it accepted or fails for good. put_invocation
+-- carries derived signer keys and is as sensitive as a blob park's.
+CREATE TABLE ingot.stripe_pieces (
+    space          text   NOT NULL,
+    stripe         bytea  NOT NULL,                      -- multihash of S
+    slot           int    NOT NULL,
+    digest         bytea  NOT NULL,                      -- the piece's sha256 multihash
+    provider       text   NOT NULL DEFAULT '',           -- node DID that issued the location commitment
+    url            text   NOT NULL DEFAULT '',           -- retrieval URL for the piece
+    size           bigint,                               -- the piece's byte count
+    add_task       bytea,                                -- /stripe/add task CID
+    accept_task    bytea,                                -- /stripe/accept task CID
+    put_invocation bytea,                                -- sealed /http/put invocation (sensitive)
+    PRIMARY KEY (space, stripe, slot)
 );
 
 -- FEE encryption parameters of each encrypted body blob: exactly the inputs a
@@ -1098,14 +1123,17 @@ from `buckets` — the schema's only true foreign keys. `catalog_journal`
 references a `segments.seq` by value, deliberately. `blob_refs`, `segments`,
 `multipart_sessions` and `gc_candidates` reference a `buckets.name` by value,
 `shard_inclusions` joins `blob_locations` on `shard_digest`, and `blob_encryption_params` joins
-`blob_locations` on `(space, digest)` with deliberately no FK. `revocation_cursor` stands alone,
+`blob_locations` on `(space, digest)` with deliberately no FK. `stripe_pieces` keys a stripe's
+pieces by the same `(space, digest)` its intent and encryption parameters use. `revocation_cursor` stands alone,
 as do `egress_flushes`, `egress_usage` and `object_usage`, which outlive their bucket so its last hours can still be reported.
 A space's references to a blob are its `blob_refs` claims, its `blob_pending_refs` rows, and the
 parts of its open multipart sessions, counted in one statement
 (`registry.CountReferences`). The drop of the last claim queues `remove(digest)`
 ([§6](#6-the-forgechain-layer)) as a `queue-space-shard.release` task on the task runner, subject
 `<space>/<hex digest>`, in the same transaction and due after the release grace; the release does
-nothing while any reference remains. `upload_intents` and `blob_parks` are keyed by
+nothing while any reference remains. A stripe of a striped body is released the same way by a
+`queue-space-stripe.release`, on the subject of the space and the multihash of S.
+`upload_intents` and `blob_parks` are keyed by
 `(space, digest)`, like every other blob table — the disk-side and park-side indexes, shared across whatever objects of the
 space reference the same bytes. The cached file itself is one per digest, shared across spaces, and
 goes with the last intent for it.
@@ -1290,7 +1318,8 @@ harness (`make itest`); unit tests cover libraries and pure logic only:
 
 Reference-index mutations (`blob_refs`) and the catalog/root commit are one transaction: the new
 version's claims, the discarded versions' claim drops, and the `queue-space-shard.release` tasks
-those drops queue are written by the same Postgres transaction as the guarded root advance, the
+those drops queue (`queue-space-stripe.release` for the stripes of a striped body) are written
+by the same Postgres transaction as the guarded root advance, the
 `queue-bucket.commit` task's own (`registry.Postgres.RootCommitWrites`). A
 commit that fails writes none of them, and no crash can leave a published version unclaimed or a
 discarded one claimed. Each claim of a PutObject or CopyObject takes over the write's pending

@@ -563,6 +563,60 @@ is never concluded), both in its own commit. An add waits at most 30 s
 (`addWaitLimit`) for a release ahead of it; past that the request fails with
 SlowDown for the client to retry.
 
+A stripe has a queue of its own, `queue-space-stripe`, which the same
+package runs. Its subject is the space and the multihash of S, the link of
+the stripe's record, and its tasks are the stripe's add
+(`Queue.AddStripe`), a parked stripe's accept, the expiry of the add's
+reference and the stripe's release. The pending reference, its expiry and
+the checks a release makes before it acts are the ones a blob has, in the
+same code. The add writes the intent and a `stripe_pieces` row for each
+slot, and commits them with the reference before it concludes the pieces'
+puts (`ConcludeStripe`). It succeeds only when the
+`/stripe/accept` receipt is a success that names S, and then records each
+piece where the receipt locates it. A stripe the space holds already is
+concluded all the same: the upload service accepts none of the new pieces,
+and the receipt locates the ones it holds. The release sends
+`/stripe/remove`, which the upload service answers with success for a stripe
+it does not hold, and deletes the piece rows with the intent and the
+encryption parameters kept under S. A stripe has no location or cached
+copy, and its park is on its piece rows, so its release looks none up and
+queues no eviction. Pieces are keyed by slot because they can share a
+digest: every piece of a stripe of copies has the same one.
+
+The queue also parks a stripe, as it parks a part's blob. An add in part
+mode (`Queue.ParkStripe`) takes the reference and concludes nothing: it
+writes the intent as `parked` and stores each piece's put state (its size,
+the add and accept tasks, the put invocation) on the piece's
+`stripe_pieces` row, with no network call, so everything commits with the
+add. The put state is on the piece rows because `blob_parks` is keyed by
+digest and two pieces of a stripe can share one. The put invocation is as
+sensitive as a blob park's. A stripe the space holds, or has parked
+already, keeps what it has, and the pieces the new write sent expire on
+their nodes: a stripe has no abort. `queue-space-stripe.accept`
+(`StripeAcceptSpec`) concludes the stored pieces in slot order under the
+conclude timeout, makes the checks the add makes on the receipt, records
+each piece's location, clears the put state and marks accepted the parts
+the stripe completes (`registry.AcceptedStripeParts`), in its commit. It
+does nothing for a stripe with no park or with no reference left, and for a
+stripe already located it only marks the parts. A stripe the upload service
+does not accept (`ErrStripeNotAccepted`) never will be: the accept clears
+the put state at a checkpoint and fails for good, leaving the rows and the
+intent for the release, and its parts parked. Any other failure retries as
+a blob's accept does. `AcceptSpecs`, `ExpediteAccepts` and `AwaitAccepts`
+take the queue they act on.
+
+The manifest says whether a body's digests are blobs' or stripes'
+(`Body.Striped`), and each task that acts on one is told. A commit that
+discards a striped body marks its claim drops (`ClaimDrop.Stripe`), the
+releases those drops owe are marked the same (`BlobRelease.Stripe`), and
+`ReleaseTask.SpecFor` queues each on its kind's queue with the chains that
+kind's release reads: `/blob/remove` and `/blob/abort` for a blob,
+`/stripe/remove` for a stripe. A claim of a stripe (`BlobClaim.Stripe`)
+cancels the expiry it takes over on the stripe queue
+(`CommitWrites.StripeExpiries`). `ReleaseNow`, `DrainSpace` and
+`DropRefsNow` are given digests or a space and no kind, and act on both
+queues: the queue that holds no task of a subject has nothing to run.
+
 The row the write records takes its references over. A PutObject's or
 CopyObject's commit claims each blob with the add's task ID
 (`BlobClaim.Ref`): in the root advance's transaction the pending reference is
