@@ -77,10 +77,13 @@ so the client sends the body again. One refused because the space's routing
 policy cannot place it (`NoRoutingPolicy`, `InsufficientFailureDomains`) is
 a setup error: the write fails as an internal error and the log says so.
 The commit writes each stripe's record as a catalog block, whose CID is S,
-beside the manifest, whose body lists the stripes (`Body.Stripes`). A body
-of stripes is written and not yet read: GetObject, CopyObject and
-UploadPartCopy answer NotImplemented for one. The one read of a stripe is a
-Complete's, of a part it has to hash again.
+beside the manifest, whose body lists the stripes (`Body.Stripes`).
+GetObject, UploadPartCopy and a CopyObject that reads its source read a
+body of stripes with each stripe's record read from the catalog under S
+(`storedBodyOpener`); a Complete reads a part it has to hash again with the
+records the part carries. A CopyObject that pins a source of stripes lists
+the same stripes, with their records, and its reference to each counts
+while a piece of the stripe is located.
 
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
@@ -648,8 +651,9 @@ range is open-ended and the read names its own range. The read tier
 (`blockstore.Forge`) tries a digest's locations in turn, and has the locator
 invalidate a piece's location when its node answers `NotAllocated`. Given the stripe's record,
 `s3frontend` reads a range of the stripe's stored bytes from its data pieces
-in the order the layout deals them, or from one copy
-(`stripeBodyOpener`), and decrypts it with the parameters under S. A piece
+in the order the layout deals them, opened in parallel, or from one copy
+(`recordsByStripe.open`), and decrypts it with the parameters under S. A
+record read from the catalog must link to S. A piece
 that cannot be opened fails the read: nothing is rebuilt from parity.
 
 The row the write records takes its references over. A PutObject's or

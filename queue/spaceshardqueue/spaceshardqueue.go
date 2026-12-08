@@ -681,6 +681,24 @@ func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Ta
 	return addResult{ref: t.ID, reused: reused}.encode(), nil
 }
 
+// holdsStripe reports whether space holds the stripe whose digest is
+// digest: whether its acceptance located a piece of it.
+func (q *Queue) holdsStripe(ctx context.Context, space did.DID, digest multihash.Multihash) (bool, error) {
+	if q.pieces == nil {
+		return false, nil
+	}
+	pieces, err := q.pieces.StripePieces(ctx, space, digest)
+	if err != nil {
+		return false, fmt.Errorf("lookup stripe pieces: %w", err)
+	}
+	for _, p := range pieces {
+		if p.URL != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // write lists statements for ex to commit.
 func (q *Queue) write(ctx context.Context, ex *taskrunner.Exec, statements ...registry.Statement) error {
 	for _, st := range statements {
@@ -720,6 +738,11 @@ func (q *Queue) addUse(ctx context.Context, ex *taskrunner.Exec, space did.DID, 
 	}
 	switch args.Mode {
 	case Copy:
+		// A copy's source stored as stripes is held while a piece of its
+		// stripe is located.
+		if held, err := q.holdsStripe(ctx, space, digest); err != nil || held {
+			return held, err
+		}
 		return false, ErrBlobGone
 	case Part:
 		return q.addPark(ctx, ex, space, digest, args, *sb)

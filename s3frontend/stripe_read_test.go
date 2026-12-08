@@ -3,8 +3,13 @@ package s3frontend
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/fil-forge/versitygw/s3response"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/multiformats/go-multihash"
@@ -98,4 +103,57 @@ func TestStripeBodyOpenerRefusesAStripeItHasNoRecordOf(t *testing.T) {
 	_, err := b.stripeBodyOpener(context.Background(), bucketSpace(t, b), refs, nil, false, 0, int64(len(body))-1)
 
 	require.ErrorContains(t, err, "has no record; refusing to read it")
+}
+
+func TestGetObjectReadsABodyStoredAsStripes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		size      int
+		plaintext bool
+		mods      []func(*Deps)
+	}{
+		"coded":                     {size: 5<<20 + 12345},
+		"stored as copies":          {size: 70_000},
+		"coded, stored as received": {size: 5<<20 + 12345, plaintext: true},
+		// Blobs of at most 4 MiB make stripe chunks of 9 MiB: one coded
+		// stripe and one of copies.
+		"in two stripes": {size: 10 << 20, mods: []func(*Deps){func(d *Deps) { d.MaxBlobSize = 4 << 20 }}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, _, _ := newStripeBackend(t, tc.mods...)
+			if tc.plaintext {
+				setNone(t, b)
+			}
+			body := testBody(tc.size)
+			putObjV(t, b, "any-key", body)
+
+			_, got, err := getObjV(t, b, "any-key", "")
+			require.NoError(t, err, "GetObject")
+			require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored (%d bytes read, %d wanted)", len(got), len(body))
+
+			start, end := tc.size/3, tc.size-3
+			got = getRange(t, b, "any-key", fmt.Sprintf("bytes=%d-%d", start, end))
+			require.True(t, bytes.Equal(body[start:end+1], got), "the range read back differs from the bytes stored (%d bytes read, %d wanted)", len(got), end-start+1)
+		})
+	}
+}
+
+func TestCopyObjectCopiesASourceStoredAsStripes(t *testing.T) {
+	for name, directive := range map[string]types.MetadataDirective{
+		"pinning its body": types.MetadataDirectiveCopy,
+		"reading its body": types.MetadataDirectiveReplace,
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, _, _ := newStripeBackend(t)
+			body := codedBody()
+			putObjV(t, b, "any-source", body)
+			bucket, source := "bk", "bk/any-source"
+
+			_, err := b.CopyObject(context.Background(), s3response.CopyObjectInput{Bucket: &bucket, Key: aws.String("any-copy"), CopySource: &source, MetadataDirective: directive})
+			require.NoError(t, err, "CopyObject")
+
+			_, got, err := getObjV(t, b, "any-copy", "")
+			require.NoError(t, err, "GetObject")
+			require.True(t, bytes.Equal(body, got), "the copy differs from its source")
+		})
+	}
 }

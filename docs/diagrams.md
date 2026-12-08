@@ -428,7 +428,7 @@ sequenceDiagram
         Note over B,LY: Current for the head, otherwise seek the prev tree at<br/>RevSeqKey(seq) and confirm the stored VersionID (see version-tree)
     end
     Note over B: delete marker: 404 NoSuchKey (current) or 405 (versioned),<br/>then preconditions and selectBytes (Range, or partNumber via Body.PartSizes)
-    Note over B: readableBody: a body stored as stripes answers 501 NotImplemented
+    Note over B: a body stored as stripes reads each stripe's record<br/>from the catalog under S (storedBodyOpener)
     B->>R: bodyOpener: unless the manifest marks the body plaintext,<br/>blob_encryption_params + blob_locations for the blobs the range covers,<br/>one query each (a missing row fails the read)
     loop each covering blob or catalog block
         opt encrypted blob (FEE)
@@ -470,9 +470,10 @@ sequenceDiagram
   the `Cached` LRU.
 - The indexer-backed locator (`blockstore/locator`) compiles but is never
   injected; `module.go` always wires `LocalLocator`.
-- A body stored as stripes stops at `readableBody`. The locator's
-  `stripe_pieces` branch serves the read of a stripe's data pieces that
-  CompleteMultipartUpload's re-hash makes.
+- A body stored as stripes is read stripe by stripe: the record, read from
+  the catalog under S, gives the stored size and the pieces, and the
+  stripe's data pieces (or one copy) are located through `stripe_pieces`
+  and fetched in parallel.
 - Manifest coordinates are plaintext: blob offsets, `Body.Size`, ETag and
   Content-Length never change with encryption. A blob's digest names the
   stored — for an encrypted blob, ciphertext — bytes; only the per-blob open
@@ -487,7 +488,7 @@ Cross-references: [`architecture.md` §7.4](./architecture.md#74-read-getobject)
 [§8](./architecture.md#8-retrieval-addressing-when-bodies-need-a-sharded-dag-index).
 
 Sources: `s3frontend/object.go` (GetObject, HeadObject, selectBytes),
-`s3frontend/stripe.go` (readableBody), `s3frontend/version.go` (resolveVersion), `s3frontend/decrypt.go`
+`s3frontend/stripe.go` (recordsByStripe), `s3frontend/version.go` (resolveVersion), `s3frontend/decrypt.go`
 (bodyOpener, decryptingOpener), `bucket/chunker.go` (BlobRangeOpener),
 `blockstore/layered.go`, `blockstore/blobcache.go`,
 `blockstore/forge.go` (doRetrieve), `blockstore/cache.go`,
