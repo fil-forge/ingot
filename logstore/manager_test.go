@@ -20,22 +20,22 @@ import (
 
 // recordingFlush counts flushes per bucket so tests can assert each
 // bucket's segments ship through that bucket's own closure. Every flush
-// reports fakeIndexDigest as the shipped index blob, as a real ship would.
+// reports fakeIndex as the shipped index blob, as a real ship would.
 type recordingFlush struct {
 	mu    sync.Mutex
 	byBkt map[string]int
 }
 
-var fakeIndexDigest = multihash.Multihash("fake-index-digest-multihash")
+var fakeIndex = blockstore.SegmentBlob{Digest: multihash.Multihash("fake-index-digest-multihash"), Size: 321}
 
 func newRecordingFlush() *recordingFlush { return &recordingFlush{byBkt: map[string]int{}} }
 
 func (r *recordingFlush) forBucket(bucket string) FlushFunc {
-	return func(context.Context, *Segment) (multihash.Multihash, error) {
+	return func(context.Context, *Segment) (blockstore.SegmentBlob, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.byBkt[bucket]++
-		return fakeIndexDigest, nil
+		return fakeIndex, nil
 	}
 }
 
@@ -218,13 +218,13 @@ func TestManager_RemoveBucketLog(t *testing.T) {
 	require.NoError(t, err, "beta block must survive alpha's removal")
 }
 
-// TestManager_QuiesceAndShippedSegmentDigests: quiescing joins the flush
+// TestManager_QuiesceAndShippedSegmentBlobs: quiescing joins the flush
 // pipeline so the enumeration afterwards is final — every shipped segment
-// contributes its CAR multihash and index-blob digest, sealed-but-unshipped
+// contributes its CAR and its index blob, each with its size, sealed-but-unshipped
 // segments contribute their CAR only (a flush aborted after the CAR's
 // blob/add may have registered it), and a bucket with no sealed segments
 // contributes nothing.
-func TestManager_QuiesceAndShippedSegmentDigests(t *testing.T) {
+func TestManager_QuiesceAndShippedSegmentBlobs(t *testing.T) {
 	dir := t.TempDir()
 	meta := newFakeMeta()
 	flush := newRecordingFlush()
@@ -239,37 +239,31 @@ func TestManager_QuiesceAndShippedSegmentDigests(t *testing.T) {
 
 	rows, err := meta.ListSegments(context.Background(), blockstore.PlaneCatalog, "alpha")
 	require.NoError(t, err, "ListSegments")
-	shipped := map[uint64]bool{}
-	sealed := 0
+	// Every sealed segment contributes its sha2-256 CAR multihash with the
+	// CAR's size; shipped ones additionally the flush's index blob.
+	var want []blockstore.SegmentBlob
 	for _, r := range rows {
-		if r.State == StateSealed {
-			sealed++
-			shipped[r.Seq] = r.ShippedAt != 0
+		if r.State != StateSealed {
+			continue
+		}
+		car, err := multihash.Encode(r.SHA256, multihash.SHA2_256)
+		require.NoError(t, err, "encode")
+		want = append(want, blockstore.SegmentBlob{Digest: car, Size: r.Size})
+		if r.ShippedAt != 0 {
+			want = append(want, fakeIndex)
 		}
 	}
-	require.NotZero(t, sealed, "expected the quiesce to force-seal the open segment")
+	require.NotEmpty(t, want, "expected the quiesce to force-seal the open segment")
 
-	digests, err := m.ShippedSegmentDigests(context.Background(), "alpha")
-	require.NoError(t, err, "ShippedSegmentDigests")
-	// Every sealed segment contributes a 34-byte sha2-256 CAR multihash;
-	// shipped ones additionally the flush's index digest.
-	wantLen := 0
-	for _, s := range shipped {
-		wantLen++
-		if s {
-			wantLen++
-		}
-	}
-	require.Len(t, digests, wantLen, "got %d digests, want %d (sealed=%d shipped=%v)", len(digests), wantLen, sealed, shipped)
-	for _, d := range digests {
-		require.True(t, len(d) == 34 || string(d) == string(fakeIndexDigest), "unexpected digest %q (len %d)", d, len(d))
-	}
+	blobs, err := m.ShippedSegmentBlobs(context.Background(), "alpha")
+	require.NoError(t, err, "ShippedSegmentBlobs")
+	require.ElementsMatch(t, want, blobs)
 
 	// A bucket with no sealed segments reports none, and the quiesced
 	// bucket reopens lazily for new appends.
-	got, err := m.ShippedSegmentDigests(context.Background(), "gamma")
+	got, err := m.ShippedSegmentBlobs(context.Background(), "gamma")
 	require.NoError(t, err, "gamma")
-	require.Empty(t, got, "gamma digests")
+	require.Empty(t, got, "gamma blobs")
 	appendFor(t, m, "alpha", "post-quiesce-write")
 }
 
@@ -299,31 +293,37 @@ func TestManager_ReleaseRetiredSegments(t *testing.T) {
 	require.NoError(t, m.QuiesceBucketLog(ctx, "alpha"), "QuiesceBucketLog")
 	retired, err := meta.ListRetiredSegments(ctx, blockstore.PlaneCatalog, "alpha")
 	require.NoError(t, err, "ListRetiredSegments")
-	cars := map[string]uint64{}
+	// A released blob is keyed by its digest and size.
+	type blobKey struct {
+		digest string
+		size   int64
+	}
+	keyOf := func(b blockstore.SegmentBlob) blobKey { return blobKey{string(b.Digest), b.Size} }
+	cars := map[blobKey]uint64{}
 	for _, r := range retired {
 		car, err := multihash.Encode(r.SHA256, multihash.SHA2_256)
 		require.NoError(t, err, "encode")
-		cars[string(car)] = r.Seq
+		cars[blobKey{string(car), r.Size}] = r.Seq
 	}
 
 	// The unretired listing leaves retired segments to ReleaseRetiredSegments.
-	digests, err := m.ShippedSegmentDigests(ctx, "alpha")
-	require.NoError(t, err, "ShippedSegmentDigests")
-	for _, d := range digests {
-		seq, ok := cars[string(d)]
-		require.False(t, ok, "ShippedSegmentDigests lists retired segment %d", seq)
+	blobs, err := m.ShippedSegmentBlobs(ctx, "alpha")
+	require.NoError(t, err, "ShippedSegmentBlobs")
+	for _, b := range blobs {
+		seq, ok := cars[keyOf(b)]
+		require.False(t, ok, "ShippedSegmentBlobs lists retired segment %d", seq)
 	}
 
-	released := map[string]int{}
+	released := map[blobKey]int{}
 	refused := errors.New("release refused")
 	carCalls := 0
-	err = m.ReleaseRetiredSegments(ctx, "alpha", func(d multihash.Multihash) error {
-		if _, ok := cars[string(d)]; ok {
+	err = m.ReleaseRetiredSegments(ctx, "alpha", func(b blockstore.SegmentBlob) error {
+		if _, ok := cars[keyOf(b)]; ok {
 			if carCalls++; carCalls == 2 {
 				return refused
 			}
 		}
-		released[string(d)]++
+		released[keyOf(b)]++
 		return nil
 	})
 	require.ErrorIs(t, err, refused, "ReleaseRetiredSegments with a refusing release")
@@ -331,14 +331,14 @@ func TestManager_ReleaseRetiredSegments(t *testing.T) {
 	require.NoError(t, err, "ListRetiredSegments")
 	require.Len(t, left, len(retired)-1, "retired rows left after one segment's release")
 
-	require.NoError(t, m.ReleaseRetiredSegments(ctx, "alpha", func(d multihash.Multihash) error {
-		released[string(d)]++
+	require.NoError(t, m.ReleaseRetiredSegments(ctx, "alpha", func(b blockstore.SegmentBlob) error {
+		released[keyOf(b)]++
 		return nil
 	}), "retried ReleaseRetiredSegments")
 	for car, seq := range cars {
 		require.Equal(t, 1, released[car], "retired segment %d's CAR releases", seq)
 	}
-	got := released[string(fakeIndexDigest)]
+	got := released[keyOf(fakeIndex)]
 	require.Equal(t, len(retired), got, "released index blobs, want one per retired segment")
 	left, err = meta.ListRetiredSegments(ctx, blockstore.PlaneCatalog, "alpha")
 	require.NoError(t, err, "ListRetiredSegments")

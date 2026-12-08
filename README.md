@@ -87,7 +87,8 @@ A write splits into two paths:
 - **The catalog** (the dag-cbor MST nodes and manifests) journals to a local
   per-bucket log, seals into CAR segments by size, block count or age, and
   ships to the bucket's Forge space as a `queue-bucket.ship` task queued when
-  a segment seals;
+  a segment seals; in a region that codes each segment and its index blob
+  are stored as three full copies through `/stripe/add`;
   shipping advances the bucket's `forge_root_cid` under a guard. See
   [`logstore/README.md`](./logstore/README.md).
 

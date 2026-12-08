@@ -203,6 +203,26 @@ at PUT time or a sealed catalog CAR from a `queue-bucket.ship`:
    range are recorded locally (`blob_locations` and `shard_inclusions`)
    before the segment is marked shipped.
 
+In a region that codes, a catalog CAR and its index blob are each stored as
+one stripe of three copies (`uploader.CatalogCopies`, whatever their size)
+in place of steps 1 to 4: one `/stripe/add` with the copies scheme, the
+whole blob PUT to each slot, one `/ucan/conclude` of all three puts, and a
+`/stripe/accept` receipt whose S must be the link of the copies record of
+the blob's digest and size (`forgeclient.StoreCopies`). The ship's authority
+is then a `/stripe/add` chain, not a `/blob/add` one. Each copy holds the
+whole blob under its own digest, so the lookup from a catalog block to a
+byte range inside a segment works unchanged and reading a segment needs no
+stripe record. The first copy's location is recorded for the CAR, as in
+step 5; the other copies' locations are not recorded yet. `/index/add`
+follows as before. The segment's row keeps the CAR's size (`size_bytes`)
+and, written with `index_digest` when the segment is marked shipped, the
+index blob's (`index_size`). At DeleteBucket each segment's CAR and index
+blob is removed twice: `/stripe/remove` for the S its digest and the size
+on the segment's row name (`uploader.CatalogStripe`), and `/blob/remove`, which releases a segment
+shipped before the region began coding. An index with no recorded size was
+stored as a plain blob and gets only `/blob/remove`. Both succeed when the
+space holds nothing.
+
 Multipart parts stop after step 2 (**parked**: durable, unaccepted) and
 each blob's `queue-space-shard.accept`, queued by the upload's
 `queue-multipart-upload.accept`, runs steps 3 and 4 in the background

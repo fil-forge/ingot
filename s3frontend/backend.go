@@ -417,6 +417,9 @@ func New(d Deps) (*Backend, error) {
 			ReleaseGrace: d.ReleaseGrace,
 			Logger:       logger,
 		}
+		if d.StripeK > 0 {
+			bd.CatalogStripes = d.Stripes
+		}
 		if d.tuneBuckets != nil {
 			d.tuneBuckets(&bd)
 		}

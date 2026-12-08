@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	nethttp "net/http"
 	"os"
 	"time"
 
 	"github.com/fil-forge/libforge/blobindex"
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
+	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	ucanlib "github.com/fil-forge/libforge/ucan"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/ucan"
@@ -39,17 +41,44 @@ import (
 // test fakes' no-op uploader).
 type Uploader interface {
 	// SubmitShard ships one sealed CAR to Forge. Alongside the CAR's
-	// location it returns the digest of the shard's sharded-dag-index blob:
-	// the ship registers TWO blobs in the space (the CAR and its index), and
-	// deleting the bucket later must release both. Nil when nothing shipped.
-	SubmitShard(ctx context.Context, plane blockstore.Plane, space did.DID, shard CARShard) (BlobLocation, multihash.Multihash, error)
+	// location it returns the shard's sharded-dag-index blob: the ship
+	// stores TWO blobs in the space (the CAR and its index), and deleting
+	// the bucket later must release both. Its digest is nil when nothing
+	// shipped.
+	SubmitShard(ctx context.Context, plane blockstore.Plane, space did.DID, shard CARShard) (BlobLocation, ShardIndex, error)
 	// CaptureShipAuthority records the request's proof store on ctx, if it
-	// carries one that background work may borrow and that holds a /blob/add
-	// chain for space, as the authority SubmitShard ships space's segments
+	// carries one that background work may borrow and that holds a chain for
+	// the ship's command (/blob/add, or /stripe/add when segments are stored
+	// as copies) on space, as the authority SubmitShard ships space's segments
 	// with. SubmitShard runs outside any request, so every write that appends
 	// catalog blocks hands it its request, not only a write that uploads a
 	// body.
 	CaptureShipAuthority(ctx context.Context, space did.DID)
+}
+
+// ShardIndex is a shipped shard's sharded-dag-index blob: its digest and
+// byte length.
+type ShardIndex struct {
+	Digest multihash.Multihash
+	Size   int64
+}
+
+// CatalogCopies is how many copies of each catalog segment and of its index
+// blob a region that codes stores.
+const CatalogCopies = 3
+
+// CatalogStripe is S, the link of the stripe record, for a catalog blob of
+// digest and size stored as CatalogCopies copies.
+func CatalogStripe(digest multihash.Multihash, size int64) (cid.Cid, error) {
+	digests := make([]multihash.Multihash, CatalogCopies)
+	for i := range digests {
+		digests[i] = digest
+	}
+	rec, err := stripecmds.RecordFor(stripecmds.Copies(CatalogCopies), uint64(size), digests)
+	if err != nil {
+		return cid.Undef, fmt.Errorf("the stripe record of %s: %w", digest, err)
+	}
+	return rec.Link()
 }
 
 // CARShard describes one plane's sealed CAR file ready to ship. All
@@ -74,11 +103,13 @@ type CARShard struct {
 // (sprue), PUTs the CAR locally, concludes the put receipt, awaits
 // accept, then publishes the shard's sharded-dag-index via /index/add.
 // Sprue routes the allocate to the home provider's piri and witnesses
-// the control plane.
+// the control plane. With catalogStripes set, the CAR and the index blob
+// each go out as one /stripe/add of CatalogCopies copies instead of /blob/add.
 type Forge struct {
-	client    *forgeclient.Client
-	putClient *nethttp.Client
-	logger    *zap.Logger
+	client         *forgeclient.Client
+	putClient      *nethttp.Client
+	logger         *zap.Logger
+	catalogStripes bool
 
 	// shipProofs caches, per space, the most recent borrowable proof store
 	// seen on an in-request body upload to that space (UploadBlob,
@@ -91,7 +122,7 @@ type Forge struct {
 
 	// commitProofs caches, per space, the proof store of the most recent
 	// write that committed catalog blocks to it (CaptureShipAuthority), if
-	// that store was borrowable and held a /blob/add chain for the space. Hilt
+	// that store was borrowable and held a chain for the ship's command for the space. Hilt
 	// grants each catalog-changing operation the ship's commands, but not
 	// necessarily the release, abort and registration commands shipProofs
 	// serves (a tagging-only key's grant has none of them), so SubmitShard
@@ -116,6 +147,9 @@ type ForgeConfig struct {
 	Client    *forgeclient.Client
 	PutClient *nethttp.Client // optional; defaults to blobhttp.NewClient(0)
 	Logger    *zap.Logger
+	// CatalogStripes stores each catalog segment and its index blob as a
+	// stripe of CatalogCopies copies. Unset ships them through /blob/add.
+	CatalogStripes bool
 }
 
 // NewForge validates the config and returns a Forge uploader.
@@ -132,11 +166,12 @@ func NewForge(cfg ForgeConfig) (*Forge, error) {
 		logger = zap.NewNop()
 	}
 	return &Forge{
-		client:       cfg.Client,
-		putClient:    pc,
-		logger:       logger,
-		shipProofs:   gocache.New(shipProofsTTL, shipProofsTTL),
-		commitProofs: gocache.New(shipProofsTTL, shipProofsTTL),
+		client:         cfg.Client,
+		putClient:      pc,
+		logger:         logger,
+		catalogStripes: cfg.CatalogStripes,
+		shipProofs:     gocache.New(shipProofsTTL, shipProofsTTL),
+		commitProofs:   gocache.New(shipProofsTTL, shipProofsTTL),
 	}, nil
 }
 
@@ -159,7 +194,7 @@ func (u *Forge) captureShipProofs(ctx context.Context, space did.DID) {
 // authority (Uploader), in commitProofs, if background work may borrow it
 // (reqscope.BorrowableProofStore), as captureShipProofs does. A ctx without
 // one, such as a background commit's, leaves the capture as it was, and so
-// does a store that can't ship, so a key with no /blob/add chain never
+// does a store that can't ship, so a key with no chain for the ship's command never
 // displaces one that has it.
 func (u *Forge) CaptureShipAuthority(ctx context.Context, space did.DID) {
 	if store, ok := reqscope.BorrowableProofStore(ctx); ok && u.canShip(ctx, store, space) {
@@ -168,21 +203,31 @@ func (u *Forge) CaptureShipAuthority(ctx context.Context, space did.DID) {
 }
 
 // canShip reports whether store holds a chain authorizing the agent to
-// /blob/add to space: the question the ship's own invocation asks.
+// invoke the ship's command (shipCommand) on space: the question the ship's
+// own invocation asks.
 func (u *Forge) canShip(ctx context.Context, store ucanlib.ProofStore, space did.DID) bool {
-	proofs, _, err := store.ProofChain(ctx, u.client.Issuer().DID(), blobcmds.Add.Command, space)
+	proofs, _, err := store.ProofChain(ctx, u.client.Issuer().DID(), u.shipCommand(), space)
 	return err == nil && len(proofs) > 0
 }
 
+// shipCommand is the command a catalog ship invokes: /stripe/add when
+// segments are stored as copies, /blob/add otherwise.
+func (u *Forge) shipCommand() ucan.Command {
+	if u.catalogStripes {
+		return stripecmds.Add.Command
+	}
+	return blobcmds.Add.Command
+}
+
 // ErrNoShipAuthority refuses a catalog ship that has no authority to send
-// with: no captured proof store holds an unexpired, unrevoked /blob/add chain
+// with: no captured proof store holds an unexpired, unrevoked chain for the ship's command
 // for the space. Retrying cannot help. The space's next write captures fresh
 // authority, and its seal queues a ship of every segment left unshipped.
 var ErrNoShipAuthority = errors.New("uploader: no ship authority for the space")
 
 // catalogShipStore resolves the proof store a catalog ship to space signs
 // with: the request-scoped store if this runs in-request, else the store of
-// the space's most recent commit if it still holds a /blob/add chain for the
+// the space's most recent commit if it still holds a chain for the ship's command for the
 // space, else shipProofStore's. A captured chain can lapse before the ship
 // (an expired or revoked delegation) while the upload's still ships.
 func (u *Forge) catalogShipStore(ctx context.Context, space did.DID) (ucanlib.ProofStore, bool) {
@@ -245,9 +290,9 @@ func (u *Forge) chainFor(ctx context.Context, store ucanlib.ProofStore, space di
 	return proofs, nil
 }
 
-func (u *Forge) SubmitShard(ctx context.Context, plane blockstore.Plane, space did.DID, shard CARShard) (BlobLocation, multihash.Multihash, error) {
+func (u *Forge) SubmitShard(ctx context.Context, plane blockstore.Plane, space did.DID, shard CARShard) (BlobLocation, ShardIndex, error) {
 	if shard.Size <= 0 || len(shard.Positions) == 0 {
-		return BlobLocation{}, nil, nil
+		return BlobLocation{}, ShardIndex{}, nil
 	}
 
 	// The ship runs async (no request), so its authority is a store captured
@@ -255,17 +300,17 @@ func (u *Forge) SubmitShard(ctx context.Context, plane blockstore.Plane, space d
 	// ErrNoShipAuthority.
 	store, ok := u.catalogShipStore(ctx, space)
 	if !ok {
-		return BlobLocation{}, nil, fmt.Errorf("%w %s (no captured proof store holds a /blob/add chain)", ErrNoShipAuthority, space)
+		return BlobLocation{}, ShardIndex{}, fmt.Errorf("%w %s (no captured proof store holds a %s chain)", ErrNoShipAuthority, space, u.shipCommand())
 	}
 	// The request's own store and shipProofStore's capture aren't probed
 	// above, and a captured store can outlive its chains (see authorityFor):
 	// whichever was chosen, fail here, naming the space, rather than ship
 	// proofless.
-	if _, err := u.chainFor(ctx, store, space, blobcmds.Add.Command); err != nil {
+	if _, err := u.chainFor(ctx, store, space, u.shipCommand()); err != nil {
 		if errors.Is(err, errNoChain) {
-			return BlobLocation{}, nil, fmt.Errorf("%w %s: %w", ErrNoShipAuthority, space, err)
+			return BlobLocation{}, ShardIndex{}, fmt.Errorf("%w %s: %w", ErrNoShipAuthority, space, err)
 		}
-		return BlobLocation{}, nil, err
+		return BlobLocation{}, ShardIndex{}, err
 	}
 
 	// The index blob's bytes and digest are deterministic from the shard, so
@@ -274,26 +319,32 @@ func (u *Forge) SubmitShard(ctx context.Context, plane blockstore.Plane, space d
 	// failure), keeping the caller's record of space registrations complete.
 	indexBytes, indexDigest, err := shardIndexBlob(shard)
 	if err != nil {
-		return BlobLocation{}, nil, fmt.Errorf("uploader: build %s shard index: %w", plane, err)
+		return BlobLocation{}, ShardIndex{}, fmt.Errorf("uploader: build %s shard index: %w", plane, err)
 	}
+	index := ShardIndex{Digest: indexDigest, Size: int64(len(indexBytes))}
 
-	// 1. blob/add the shard CAR via sprue, streaming from disk.
+	// 1. Store the shard CAR via sprue, streaming from disk.
 	f, err := os.Open(shard.Path)
 	if err != nil {
-		return BlobLocation{}, nil, fmt.Errorf("uploader: open %s car %s: %w", plane, shard.Path, err)
+		return BlobLocation{}, index, fmt.Errorf("uploader: open %s car %s: %w", plane, shard.Path, err)
 	}
 	defer f.Close()
-	added, err := u.client.BlobAdd(ctx, space, f,
-		forgeclient.WithPrecomputedDigest(shard.SHA256, uint64(shard.Size)),
-		forgeclient.WithPutClient(u.putClient),
-		forgeclient.WithProofStore(store),
-	)
-	if err != nil {
-		return BlobLocation{}, nil, fmt.Errorf("uploader: ship %s car: %w", plane, err)
+	var carLoc BlobLocation
+	if u.catalogStripes {
+		carLoc, err = u.storeCopies(ctx, space, f, shard.SHA256, shard.Size, store)
+	} else {
+		var added forgeclient.AddedBlob
+		added, err = u.client.BlobAdd(ctx, space, f,
+			forgeclient.WithPrecomputedDigest(shard.SHA256, uint64(shard.Size)),
+			forgeclient.WithPutClient(u.putClient),
+			forgeclient.WithProofStore(store),
+		)
+		if err == nil {
+			carLoc, err = locationFromAdded(added)
+		}
 	}
-	carLoc, err := locationFromAdded(added)
 	if err != nil {
-		return BlobLocation{}, nil, err
+		return BlobLocation{}, index, fmt.Errorf("uploader: ship %s car: %w", plane, err)
 	}
 
 	// 2-4. Publish the shard's sharded-dag-index to the indexing service.
@@ -310,7 +361,22 @@ func (u *Forge) SubmitShard(ctx context.Context, plane blockstore.Plane, space d
 			zap.Error(err),
 		)
 	}
-	return carLoc, indexDigest, nil
+	return carLoc, index, nil
+}
+
+// storeCopies stores size bytes of content, whose digest is digest, as a
+// stripe of CatalogCopies copies, and returns where the first copy is.
+// shortcut: the other copies' locations are not recorded; the read story
+// (sc-1587) needs them to fail over to another copy.
+func (u *Forge) storeCopies(ctx context.Context, space did.DID, content io.ReaderAt, digest multihash.Multihash, size int64, store ucanlib.ProofStore) (BlobLocation, error) {
+	accepted, err := u.client.StoreCopies(ctx, space, content, digest, uint64(size), CatalogCopies,
+		forgeclient.WithPutClient(u.putClient),
+		forgeclient.WithProofStore(store),
+	)
+	if err != nil {
+		return BlobLocation{}, err
+	}
+	return locationFromAdded(forgeclient.AddedBlob{Digest: digest, Size: uint64(size), Location: accepted.Locations[0]})
 }
 
 // shardIndexBlob builds the 1-shard sharded-dag-index blob for shard (inner
@@ -336,16 +402,23 @@ func shardIndexBlob(shard CARShard) ([]byte, multihash.Multihash, error) {
 	return indexBytes, indexDigest, nil
 }
 
-// publishShardIndex blob/adds the shard's sharded-dag-index blob and
-// /index/adds its CID via sprue (which re-publishes to the indexing
-// service). All invocations carry the ship authority — without it they are
-// issued proofless and sprue rejects them.
+// publishShardIndex stores the shard's sharded-dag-index blob, through
+// /blob/add or as copies as the CAR was, and /index/adds its CID via sprue
+// (which re-publishes to the indexing service). All invocations carry the
+// ship authority — without it they are issued proofless and sprue rejects
+// them.
 func (u *Forge) publishShardIndex(ctx context.Context, space did.DID, indexBytes []byte, indexDigest multihash.Multihash, store ucanlib.ProofStore) error {
-	if _, err := u.client.BlobAdd(ctx, space, bytes.NewReader(indexBytes),
-		forgeclient.WithPrecomputedDigest(indexDigest, uint64(len(indexBytes))),
-		forgeclient.WithPutClient(u.putClient),
-		forgeclient.WithProofStore(store),
-	); err != nil {
+	var err error
+	if u.catalogStripes {
+		_, err = u.storeCopies(ctx, space, bytes.NewReader(indexBytes), indexDigest, int64(len(indexBytes)), store)
+	} else {
+		_, err = u.client.BlobAdd(ctx, space, bytes.NewReader(indexBytes),
+			forgeclient.WithPrecomputedDigest(indexDigest, uint64(len(indexBytes))),
+			forgeclient.WithPutClient(u.putClient),
+			forgeclient.WithProofStore(store),
+		)
+	}
+	if err != nil {
 		return fmt.Errorf("ship index blob: %w", err)
 	}
 

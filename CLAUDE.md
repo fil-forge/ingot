@@ -142,7 +142,8 @@ Internal:
   one fsynced batch to the log). It takes no lock: the bucket's
   `queue-bucket` subject serializes its commits.
 - **`blockstore/`** — block I/O contracts + impls: `log.go` (`Log`, `Plane`
-  [catalog-only], `OpRoot`), `staging.go` (`OpStaging`), `blobcache.go`
+  [catalog-only], `OpRoot`, `SegmentBlob`: a blob a segment's ship stores,
+  with its size), `staging.go` (`OpStaging`), `blobcache.go`
   (`BlobCache`: copies the provider holds, and writes in progress as
   `TempBlob`s it adopts), `blobdir.go`,
   `layered.go`, `forge.go` (the network read tier), `cache.go` (`Cached` LRU),
@@ -233,7 +234,10 @@ Internal:
   behind `Uploader` (`SubmitShard`), `DeferredBodyUploader` (`ConcludeBlobs`,
   `AbortBlob`), `StreamingBodyUploader` (`StartBlob`, `PutBlob`: allocate by
   digest code, send as the body arrives), `BlobRemover`, `StripeUploader`
-  (`stripe.go`: `StartStripe`, `ConcludeStripe`, `RemoveStripe`), and
+  (`stripe.go`: `StartStripe`, `ConcludeStripe`, `RemoveStripe`;
+  `ForgeConfig.CatalogStripes`, set in a region that codes, makes
+  `SubmitShard` store each CAR and index blob as a stripe of
+  `CatalogCopies` copies, the one `CatalogStripe` names), and
   `AuthorityCapturer` (`CaptureAuthority`/`PrepareAuthority`, the authority
   a task a request queues runs with later); captures the per-space
   ship authority (1h TTL) from in-request writes: `shipProofs` from body

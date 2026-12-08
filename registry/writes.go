@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/multiformats/go-multihash"
 
 	"github.com/fil-forge/ingot/blockstore"
 )
@@ -53,9 +52,9 @@ func (d *DirectWrites) Checkpoint(ctx context.Context) error {
 
 // MarkSegmentShippedNow runs MarkSegmentShipped's writes in one transaction,
 // for a caller outside a task.
-func (r *Postgres) MarkSegmentShippedNow(ctx context.Context, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
+func (r *Postgres) MarkSegmentShippedNow(ctx context.Context, plane blockstore.Plane, seq uint64, shippedAt int64, index blockstore.SegmentBlob, deadBytes int64, opRoots []blockstore.OpRoot) error {
 	w := NewDirectWrites(r.pool)
-	if err := r.MarkSegmentShipped(ctx, w, plane, seq, shippedAt, indexDigest, deadBytes, opRoots); err != nil {
+	if err := r.MarkSegmentShipped(ctx, w, plane, seq, shippedAt, index, deadBytes, opRoots); err != nil {
 		return err
 	}
 	return w.Checkpoint(ctx)

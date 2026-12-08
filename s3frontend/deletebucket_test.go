@@ -11,6 +11,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	cmds3 "github.com/fil-forge/libforge/commands/s3"
+	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/versitygw/s3err"
 	block "github.com/ipfs/go-block-format"
@@ -24,6 +25,7 @@ import (
 	"github.com/fil-forge/ingot/internal/testfakes"
 	"github.com/fil-forge/ingot/queue/bucketqueue"
 	"github.com/fil-forge/ingot/registry"
+	"github.com/fil-forge/ingot/uploader"
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
@@ -31,12 +33,15 @@ import (
 // it: it lists one shipped segment digest, and once that digest is released
 // every catalog block it served is gone, as it is when the network copy is
 // removed and the quiesced store no longer serves local reads. A retired
-// segment's digest, if set, goes through ReleaseRetiredSegments.
+// segment's digest, if set, goes through ReleaseRetiredSegments. Each is
+// listed with its size, 0 unless set.
 type releasableLog struct {
 	blockstore.Log
-	segment  multihash.Multihash
-	retired  multihash.Multihash
-	released atomic.Bool
+	segment     multihash.Multihash
+	segmentSize int64
+	retired     multihash.Multihash
+	retiredSize int64
+	released    atomic.Bool
 }
 
 func (l *releasableLog) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
@@ -48,15 +53,15 @@ func (l *releasableLog) Get(ctx context.Context, c cid.Cid) (block.Block, error)
 
 func (l *releasableLog) QuiesceBucketLog(context.Context, string) error { return nil }
 
-func (l *releasableLog) ReleaseRetiredSegments(_ context.Context, _ string, release func(multihash.Multihash) error) error {
+func (l *releasableLog) ReleaseRetiredSegments(_ context.Context, _ string, release func(blockstore.SegmentBlob) error) error {
 	if l.retired == nil {
 		return nil
 	}
-	return release(l.retired)
+	return release(blockstore.SegmentBlob{Digest: l.retired, Size: l.retiredSize})
 }
 
-func (l *releasableLog) ShippedSegmentDigests(context.Context, string) ([]multihash.Multihash, error) {
-	return []multihash.Multihash{l.segment}, nil
+func (l *releasableLog) ShippedSegmentBlobs(context.Context, string) ([]blockstore.SegmentBlob, error) {
+	return []blockstore.SegmentBlob{{Digest: l.segment, Size: l.segmentSize}}, nil
 }
 
 // catalogRemover releases the log's segments when asked to, and records which
@@ -361,4 +366,49 @@ func TestDeleteBucketRemovesItsLogWhileHoldingTheName(t *testing.T) {
 	log.mu.Unlock()
 	require.True(t, removed, "the delete never removed the bucket's log")
 	require.True(t, held, "the delete removed the bucket's log after giving its name up")
+}
+
+// copiesStripe is S for a catalog blob of size bytes stored as copies.
+func copiesStripe(t *testing.T, digest multihash.Multihash, size uint64) cid.Cid {
+	t.Helper()
+	digests := make([]multihash.Multihash, uploader.CatalogCopies)
+	for i := range digests {
+		digests[i] = digest
+	}
+	rec, err := stripecmds.RecordFor(stripecmds.Copies(uploader.CatalogCopies), size, digests)
+	require.NoError(t, err)
+	s, err := rec.Link()
+	require.NoError(t, err)
+	return s
+}
+
+// TestDeleteBucketInARegionThatCodesRemovesTheStripeOfEachCatalogBlob: a
+// shipped and a retired segment's blobs are each released twice, as the
+// stripe of copies the size their segment's row lists names and as a blob,
+// which covers one shipped before the region began coding. No blob has a
+// location row: the stripe is named without one.
+func TestDeleteBucketInARegionThatCodesRemovesTheStripeOfEachCatalogBlob(t *testing.T) {
+	var (
+		log *releasableLog
+		rm  *catalogRemover
+	)
+	b, _, nodes := newStripeBackend(t, func(d *Deps) {
+		log = &releasableLog{
+			Log:         d.Log,
+			segment:     digestOf(t, []byte("any segment")),
+			segmentSize: 1000,
+			retired:     digestOf(t, []byte("any retired segment")),
+			retiredSize: 2000,
+		}
+		d.Log = log
+		rm = &catalogRemover{log: log, reg: d.Registry}
+		d.Remover = rm
+	})
+	ctx := context.WithValue(context.Background(), reqscope.RequestKey(), cmds3.Request{})
+
+	require.NoError(t, b.DeleteBucket(ctx, "bk"))
+
+	require.ElementsMatch(t, []cid.Cid{copiesStripe(t, log.retired, 2000), copiesStripe(t, log.segment, 1000)}, nodes.removedStripes())
+	require.True(t, log.released.Load(), "the shipped segment was not removed as a blob")
+	require.True(t, rm.releasedRetired, "the retired segment was not removed as a blob")
 }

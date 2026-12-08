@@ -72,8 +72,8 @@ func (NopBaseReader) OpenBlob(_ context.Context, _ did.DID, _ multihash.Multihas
 // copy serves reads.
 type NopUploader struct{}
 
-func (NopUploader) SubmitShard(_ context.Context, _ blockstore.Plane, _ did.DID, _ uploader.CARShard) (uploader.BlobLocation, multihash.Multihash, error) {
-	return uploader.BlobLocation{}, nil, nil
+func (NopUploader) SubmitShard(_ context.Context, _ blockstore.Plane, _ did.DID, _ uploader.CARShard) (uploader.BlobLocation, uploader.ShardIndex, error) {
+	return uploader.BlobLocation{}, uploader.ShardIndex{}, nil
 }
 
 // CaptureShipAuthority is a no-op: SubmitShard needs no authority.

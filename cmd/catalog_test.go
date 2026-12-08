@@ -62,7 +62,9 @@ func TestCatalogUsage(t *testing.T) {
 		Bucket: "bk",
 		Meta:   mem,
 		Catalog: logstore.PlaneConfig{SealBytes: 64 << 20, SealAge: 50 * time.Millisecond, Ship: true, Retain: 100,
-			Flush: func(context.Context, *logstore.Segment) (multihash.Multihash, error) { return index, nil }},
+			Flush: func(context.Context, *logstore.Segment) (blockstore.SegmentBlob, error) {
+				return blockstore.SegmentBlob{Digest: index, Size: 5}, nil
+			}},
 		Logger: zaptest.NewLogger(t),
 	})
 	require.NoError(t, err, "Open")

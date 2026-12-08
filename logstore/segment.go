@@ -17,7 +17,6 @@ import (
 
 	block "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
-	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/blockstore"
@@ -77,12 +76,12 @@ type Segment struct {
 	shippedAt int64 // unix seconds when shipped; 0 = not shipped
 	retired   bool  // CAR + idx unlinked off local disk
 
-	// flushed is set once a ship's Flush succeeded, with the index digest
+	// flushed is set once a ship's Flush succeeded, with the index blob
 	// it returned and when, so a ship whose stamp in Meta then failed
 	// stamps it again without shipping it twice. Guarded by the plane log's
 	// shipMu.
 	flushed      bool
-	flushedIndex multihash.Multihash
+	flushedIndex blockstore.SegmentBlob
 	flushedAt    int64
 
 	// opRoots is the ordered per-batch (bucket, root) record; non-nil

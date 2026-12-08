@@ -425,11 +425,11 @@ func (pl *PlaneLog) shipOne(ctx context.Context, w blockstore.Writes, seg *Segme
 		if err := seg.seal(ctx, pl.meta); err != nil {
 			return fmt.Errorf("logstore: record %s segment %d seal: %w", pl.plane, seg.Seq(), err)
 		}
-		indexDigest, err := pl.pc.Flush(ctx, seg)
+		index, err := pl.pc.Flush(ctx, seg)
 		if err != nil {
 			return fmt.Errorf("logstore: ship %s segment %d: %w", pl.plane, seg.Seq(), err)
 		}
-		seg.flushed, seg.flushedIndex, seg.flushedAt = true, indexDigest, time.Now().Unix()
+		seg.flushed, seg.flushedIndex, seg.flushedAt = true, index, time.Now().Unix()
 	}
 	shippedAt := seg.flushedAt
 	if err := pl.meta.MarkSegmentShipped(ctx, w, pl.plane, seg.Seq(), shippedAt, seg.flushedIndex, deadBytes, seg.OpRoots()); err != nil {

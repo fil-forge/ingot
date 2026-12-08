@@ -6,9 +6,10 @@ import (
 	"time"
 
 	"github.com/fil-forge/libforge/blobindex/datamodel"
-	"github.com/multiformats/go-multihash"
 
 	"go.uber.org/zap"
+
+	"github.com/fil-forge/ingot/blockstore"
 )
 
 // Config wires a Store (the catalog log) to its dependencies. Defaults are
@@ -79,11 +80,11 @@ type PlaneConfig struct {
 
 // FlushFunc is the contract for shipping one sealed segment's CAR to
 // Forge. The segment is single-plane, so no plane argument is needed. On
-// success it returns the digest of the shipped sharded-dag-index blob (the
-// ship registers the CAR and its index in the bucket's space; DeleteBucket
-// releases both), or nil when nothing registered (header-only segment, or a
-// non-publishing uploader).
-type FlushFunc func(ctx context.Context, seg *Segment) (multihash.Multihash, error)
+// success it returns the digest and size of the shipped sharded-dag-index
+// blob (the ship registers the CAR and its index in the bucket's space;
+// DeleteBucket releases both), or a zero blob when nothing registered
+// (header-only segment, or a non-publishing uploader).
+type FlushFunc func(ctx context.Context, seg *Segment) (blockstore.SegmentBlob, error)
 
 func (c *Config) validate() error {
 	if c.Dir == "" {

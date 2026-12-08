@@ -11,7 +11,6 @@ import (
 
 	"github.com/fil-forge/ucantone/did"
 	"github.com/ipfs/go-cid"
-	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 
@@ -41,12 +40,12 @@ func newJournalingBackend(t *testing.T, opts ...func(*Deps)) (*Backend, *testSto
 		Meta:   mem,
 		Catalog: logstore.PlaneConfig{
 			Ship: true, SealBytes: 1 << 30, SealAge: 200 * time.Millisecond, Retain: 6,
-			Flush: func(ctx context.Context, _ *logstore.Segment) (multihash.Multihash, error) {
+			Flush: func(ctx context.Context, _ *logstore.Segment) (blockstore.SegmentBlob, error) {
 				select {
 				case <-gate:
-					return nil, nil
+					return blockstore.SegmentBlob{}, nil
 				case <-ctx.Done():
-					return nil, ctx.Err()
+					return blockstore.SegmentBlob{}, ctx.Err()
 				}
 			},
 			OnSealed: func() {

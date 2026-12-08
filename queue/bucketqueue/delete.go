@@ -6,14 +6,16 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/fil-forge/ucantone/did"
 	"github.com/ipfs/go-cid"
-	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 
+	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/bucketauthority"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/mst"
 	"github.com/fil-forge/ingot/registry"
+	"github.com/fil-forge/ingot/uploader"
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
@@ -125,17 +127,17 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 			if err := log.QuiesceBucketLog(ctx, name); err != nil {
 				return fmt.Errorf("delete bucket: %w", err)
 			}
-			if err := log.ReleaseRetiredSegments(ctx, name, func(d multihash.Multihash) error {
-				return q.remover.RemoveBlob(ctx, st.Space, d)
+			if err := log.ReleaseRetiredSegments(ctx, name, func(b blockstore.SegmentBlob) error {
+				return q.releaseCatalogBlob(ctx, st.Space, b)
 			}); err != nil {
 				return fmt.Errorf("delete bucket: %w", err)
 			}
-			digests, err := log.ShippedSegmentDigests(ctx, name)
+			blobs, err := log.ShippedSegmentBlobs(ctx, name)
 			if err != nil {
 				return fmt.Errorf("delete bucket: %w", err)
 			}
-			for _, d := range digests {
-				if err := q.remover.RemoveBlob(ctx, st.Space, d); err != nil {
+			for _, b := range blobs {
+				if err := q.releaseCatalogBlob(ctx, st.Space, b); err != nil {
 					return fmt.Errorf("delete bucket: release shipped segment: %w", err)
 				}
 			}
@@ -201,6 +203,25 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 	}()
 }
 
+// releaseCatalogBlob releases one blob a catalog segment's ship stored in
+// space, a segment's CAR or its index. In a region that codes it first removes
+// the stripe of uploader.CatalogCopies copies the blob was stored as, named
+// by the blob's size; a blob of no recorded size was stored as a plain blob.
+// It then sends /blob/remove, which releases a blob shipped before the region
+// began coding. Both succeed when the space holds nothing.
+func (q *Queue) releaseCatalogBlob(ctx context.Context, space did.DID, b blockstore.SegmentBlob) error {
+	if q.stripes != nil && b.Size > 0 {
+		s, err := uploader.CatalogStripe(b.Digest, b.Size)
+		if err != nil {
+			return err
+		}
+		if err := q.stripes.RemoveStripe(ctx, space, s); err != nil {
+			return err
+		}
+	}
+	return q.remover.RemoveBlob(ctx, space, b.Digest)
+}
+
 // SegmentDigestLister is the slice of the catalog log DeleteBucket needs to
 // release shipped-segment blob registrations: quiesce the bucket's log, then
 // release every blob its retired segments registered and enumerate the ones
@@ -210,6 +231,6 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 // shape so a drift is a build error instead.
 type SegmentDigestLister interface {
 	QuiesceBucketLog(ctx context.Context, bucket string) error
-	ReleaseRetiredSegments(ctx context.Context, bucket string, release func(multihash.Multihash) error) error
-	ShippedSegmentDigests(ctx context.Context, bucket string) ([]multihash.Multihash, error)
+	ReleaseRetiredSegments(ctx context.Context, bucket string, release func(blockstore.SegmentBlob) error) error
+	ShippedSegmentBlobs(ctx context.Context, bucket string) ([]blockstore.SegmentBlob, error)
 }

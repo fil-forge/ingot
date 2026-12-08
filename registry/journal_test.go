@@ -94,7 +94,7 @@ func TestCatalogJournal(t *testing.T) {
 		require.ErrorIs(t, err, registry.ErrConflict, "conflicting commit")
 		require.Len(t, journaled(t, seg), 2, "journal after a refused commit")
 
-		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seg, time.Now().Unix(), nil, -1, nil), "MarkSegmentShipped")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seg, time.Now().Unix(), blockstore.SegmentBlob{}, -1, nil), "MarkSegmentShipped")
 		require.Empty(t, journaled(t, seg), "journal after ship")
 		_, err = commit(t, seg, block.NewBlock([]byte("late")))
 		require.NoError(t, err, "late commit")
@@ -193,7 +193,7 @@ func TestCatalogJournal(t *testing.T) {
 
 		shipDone := make(chan error, 1)
 		go func() {
-			shipDone <- r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seg, time.Now().Unix(), nil, -1,
+			shipDone <- r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seg, time.Now().Unix(), blockstore.SegmentBlob{}, -1,
 				[]blockstore.OpRoot{{Bucket: "jb-del", Root: root}})
 		}()
 		waitForLockWaiters(t, pool, 1)
@@ -231,7 +231,7 @@ func TestCatalogJournal(t *testing.T) {
 
 		shipDone := make(chan error, 1)
 		go func() {
-			shipDone <- r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seg, time.Now().Unix(), nil, -1,
+			shipDone <- r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seg, time.Now().Unix(), blockstore.SegmentBlob{}, -1,
 				[]blockstore.OpRoot{{Bucket: "jb-stale", Root: old}})
 		}()
 		waitForLockWaiters(t, pool, 1)
@@ -277,7 +277,7 @@ func TestCatalogJournal(t *testing.T) {
 
 		shipDone := make(chan error, 1)
 		go func() {
-			shipDone <- r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seg, time.Now().Unix(), nil, -1,
+			shipDone <- r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seg, time.Now().Unix(), blockstore.SegmentBlob{}, -1,
 				[]blockstore.OpRoot{{Bucket: "jb-emptying", Root: old}})
 		}()
 		q := waitForLockedQuery(t, pool, "%FOR KEY SHARE%", "DELETE FROM ingot.catalog_journal WHERE seq%")
@@ -403,7 +403,7 @@ func TestCatalogJournal(t *testing.T) {
 		require.True(t, after.Equal(before), "moved row's created_at = %v, want %v", after, before)
 
 		// A target that has shipped since takes nothing; the source still goes.
-		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, to, time.Now().Unix(), nil, -1, nil), "MarkSegmentShipped")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, to, time.Now().Unix(), blockstore.SegmentBlob{}, -1, nil), "MarkSegmentShipped")
 		require.NoError(t, r.MoveJournal(ctx, "jb-move", from, to, blocks[3].Cid(), blocks[4].Cid()), "MoveJournal to a shipped segment")
 		n := len(journaledFor(t, from)) + len(journaledFor(t, to))
 		require.Zero(t, n, "%d rows left after a move onto a shipped segment", n)

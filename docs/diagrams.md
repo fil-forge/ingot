@@ -206,7 +206,7 @@ flowchart TB
     subgraph catr["the catalog route (dag-cbor blocks, asynchronous ship)"]
         commit["queue-bucket.commit: manifest + MST splice into OpStaging,<br/>one fsynced AppendBatch into the bucket's log,<br/>guarded root advance journaling the new blocks<br/>in Postgres (catalog_journal), 200 to the client"]
         seal["open segment seals at SealBytes / SealBlocks / SealAge<br/>(CAR + .idx + .ops)"]
-        ship["queue-bucket.ship: /blob/add the sealed CAR,<br/>PUT, conclude, accept"]
+        ship["queue-bucket.ship: /blob/add the sealed CAR<br/>(in a region that codes, /stripe/add of three copies),<br/>PUT, conclude, accept"]
         incl["blob_locations (the CAR) + shard_inclusions<br/>(inner byte ranges), then the guarded<br/>forge_root_cid advance, the segment's journal<br/>rows deleted, and retention"]
         commit --> seal --> ship --> incl
     end
@@ -325,7 +325,7 @@ sequenceDiagram
     Q->>TX: Begin (snapshot root)
     TX->>R: AllocVersionSeq (a multipart Complete in an Enabled bucket<br/>reserved its seq before the commit: see the multipart diagram)
     TX->>TX: applyPut: mint versionId ("null" unless versioning Enabled),<br/>manifest into OpStaging, re-check If-Match against the current version,<br/>MST splice (new nodes into staging), advance the working root
-    Note over TX: uploader.CaptureShipAuthority: every append captures the request<br/>proof store, if borrowable and it holds a /blob/add chain, as the<br/>space's ship authority, so a write with no body<br/>(a delete, a tag change) leaves one for its segment's ship
+    Note over TX: uploader.CaptureShipAuthority: every append captures the request<br/>proof store, if borrowable and it holds a /blob/add chain<br/>(/stripe/add in a region that codes), as the<br/>space's ship authority, so a write with no body<br/>(a delete, a tag change) leaves one for its segment's ship
     TX->>L: Tx.Append: AppendBatch(catalog blocks, OpRoot) with fsync
     Q->>R: RootCommitWrites, written with the task's own commit:<br/>the batch's catalog blocks journaled under its segment (catalog_journal,<br/>skipped once the segment has shipped), the root's advance (guarded: it must<br/>find the root it started from), blob_refs gains this version, each claim<br/>taking over the write's pending reference (row deleted, expiry cancelled#59;<br/>an expired one fails the change: SlowDown), superseded version rows removed,<br/>a queue-space-shard.release task, due after the grace, per digest whose<br/>claims reached 0#59;<br/>the bucket's object totals gain this version and lose each discarded one,<br/>and the hour's object_usage row takes the totals
     Q-->>B: the change's result (version id, seq)
@@ -1012,7 +1012,8 @@ flowchart TB
   operation the ship's commands, but a narrower key's grant (tagging,
   retention) lacks the release, abort and registration commands the
   upload's capture also serves. The ship uses the commit's capture only when
-  it holds a `/blob/add` chain for the space (an older key's grant, or an
+  it holds a `/blob/add` chain for the space, a `/stripe/add` chain in a
+  region that codes (an older key's grant, or an
   expired or revoked delegation, may not), and the upload's otherwise. Both
   last an hour and live in memory: a segment whose ship keeps failing past
   that, or across a restart, has no authority until the bucket's next
@@ -1156,6 +1157,7 @@ erDiagram
         bytea sha256
         bigint shipped_at
         bytea index_digest
+        bigint index_size "NULL = not recorded"
         bigint dead_bytes "dead on arrival; NULL = unmeasured"
         bigint retired_at
     }
@@ -1366,12 +1368,12 @@ sequenceDiagram
     Note over Q,R: nothing the bucket reads is released below
     Q->>L: QuiesceBucketLog (seal the open segment, close the store)#59;<br/>no ship is in flight, since ships share the subject
     loop ReleaseRetiredSegments: each retired segment
-        L->>U: /blob/remove its CAR + index blob
+        L->>U: /blob/remove its CAR + index blob#59;<br/>in a region that codes, /stripe/remove each one's stripe of copies first
         L->>R: DeleteSegment (its row, once both are released)
     end
-    Q->>L: ShippedSegmentDigests (each unretired CAR + its index blob,<br/>sealed-but-unshipped over-listed, release is idempotent)
-    loop each digest
-        Q->>U: /blob/remove (release the space's registration)
+    Q->>L: ShippedSegmentBlobs (each unretired CAR + its index blob, with the sizes<br/>on the segment's row, sealed-but-unshipped over-listed, release is idempotent)
+    loop each blob
+        Q->>U: in a region that codes, for a blob of recorded size: /stripe/remove the stripe of copies<br/>its digest and size name#59; then /blob/remove (release the space's registration)
     end
     Q->>R: DrainSpace: lend the request's authority for the space, Expedite its pending<br/>queue-space-shard.release tasks (subject space/*) and wait for the workers to run them (/blob/remove each)#59;<br/>a release still waiting fails the delete for the client to retry
     Q->>H: /s3/bucket/delete with the signed S3 request (hilt refuses while registrations remain)#59;<br/>a refusal checkpoints the closing mark cleared, not found finishes the delete,<br/>a failed call leaves the bucket closing for a retry
@@ -1382,7 +1384,7 @@ sequenceDiagram
 ```
 
 - The log seams (`QuiesceBucketLog`, `ReleaseRetiredSegments`,
-  `ShippedSegmentDigests`, `RemoveBucketLog`) are type-asserted on `blockstore.Log`: a plain `Store`
+  `ShippedSegmentBlobs`, `RemoveBucketLog`) are type-asserted on `blockstore.Log`: a plain `Store`
   without them silently no-ops, which is the trap this diagram documents.
 - A failure after the root is checkpointed empty (hilt refusing, a release
   erroring) leaves the bucket functional: it lists empty, the closed store

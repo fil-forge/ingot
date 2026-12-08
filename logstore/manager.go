@@ -292,7 +292,7 @@ func (m *Manager) Close(ctx context.Context) error {
 }
 
 // QuiesceBucketLog seals bucket's open segment and closes its store, so no
-// segment seals while ShippedSegmentDigests reads the rows afterwards. A
+// segment seals while ShippedSegmentBlobs reads the rows afterwards. A
 // ship runs only when its owner calls ShipBucket, and DeleteBucket's owner
 // runs none meanwhile, so the rows are final. The closed store reopens
 // lazily on the bucket's next use, so a delete that fails downstream leaves
@@ -314,7 +314,7 @@ func (m *Manager) QuiesceBucketLog(ctx context.Context, bucket string) error {
 	return nil
 }
 
-// ShippedSegmentDigests returns the multihash of every blob the bucket's
+// ShippedSegmentBlobs returns, with its size, every blob the bucket's
 // unretired catalog segments may have registered in its space: each shipped
 // segment's CAR and its sharded-dag-index blob, plus the CAR of any
 // sealed-but-unshipped segment (a flush aborted between the CAR's blob/add and
@@ -324,43 +324,43 @@ func (m *Manager) QuiesceBucketLog(ctx context.Context, bucket string) error {
 // service refuses to delete a space that still holds registrations. Retired
 // segments registered blobs too; ReleaseRetiredSegments releases those. Call
 // QuiesceBucketLog first so no ship is in flight while this reads.
-func (m *Manager) ShippedSegmentDigests(ctx context.Context, bucket string) ([]multihash.Multihash, error) {
+func (m *Manager) ShippedSegmentBlobs(ctx context.Context, bucket string) ([]blockstore.SegmentBlob, error) {
 	rows, err := m.meta.ListSegments(ctx, blockstore.PlaneCatalog, bucket)
 	if err != nil {
 		return nil, fmt.Errorf("logstore: manager: list segments for %q: %w", bucket, err)
 	}
-	var out []multihash.Multihash
+	var out []blockstore.SegmentBlob
 	for _, r := range rows {
-		digests, err := registeredDigests(r)
+		blobs, err := registeredBlobs(r)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, digests...)
+		out = append(out, blobs...)
 	}
 	return out, nil
 }
 
-// ReleaseRetiredSegments hands release the multihash of every blob each of
+// ReleaseRetiredSegments hands release every blob, with its size, each of
 // bucket's retired catalog segments may have registered in its space, by the
-// rule ShippedSegmentDigests follows, and deletes the segment's row once
+// rule ShippedSegmentBlobs follows, and deletes the segment's row once
 // release has returned for all of them. Retired rows accumulate for as long as
 // the bucket lives, so DeleteBucket releases them here, where its progress is
 // kept: a delete that fails partway resumes at the first segment it had not
 // finished, rather than releasing every earlier one again. The rows are
 // nothing the bucket reads once its root is empty (a retired segment's blocks
 // resolve through shard_inclusions, not its row). Call QuiesceBucketLog first.
-func (m *Manager) ReleaseRetiredSegments(ctx context.Context, bucket string, release func(multihash.Multihash) error) error {
+func (m *Manager) ReleaseRetiredSegments(ctx context.Context, bucket string, release func(blockstore.SegmentBlob) error) error {
 	rows, err := m.meta.ListRetiredSegments(ctx, blockstore.PlaneCatalog, bucket)
 	if err != nil {
 		return fmt.Errorf("logstore: manager: list retired segments for %q: %w", bucket, err)
 	}
 	for _, r := range rows {
-		digests, err := registeredDigests(r)
+		blobs, err := registeredBlobs(r)
 		if err != nil {
 			return err
 		}
-		for _, d := range digests {
-			if err := release(d); err != nil {
+		for _, b := range blobs {
+			if err := release(b); err != nil {
 				return fmt.Errorf("logstore: manager: release retired segment %d for %q: %w", r.Seq, bucket, err)
 			}
 		}
@@ -371,9 +371,10 @@ func (m *Manager) ReleaseRetiredSegments(ctx context.Context, bucket string, rel
 	return nil
 }
 
-// registeredDigests returns the blobs segment r may have registered in its
-// bucket's space: a sealed segment's CAR, and its index blob once shipped.
-func registeredDigests(r SegmentMeta) ([]multihash.Multihash, error) {
+// registeredBlobs returns the blobs segment r may have registered in its
+// bucket's space, with their sizes: a sealed segment's CAR, and its index
+// blob once shipped.
+func registeredBlobs(r SegmentMeta) ([]blockstore.SegmentBlob, error) {
 	if r.State != StateSealed || len(r.SHA256) == 0 {
 		return nil, nil
 	}
@@ -381,9 +382,9 @@ func registeredDigests(r SegmentMeta) ([]multihash.Multihash, error) {
 	if err != nil {
 		return nil, fmt.Errorf("logstore: manager: encode segment %d sha: %w", r.Seq, err)
 	}
-	out := []multihash.Multihash{carDigest}
+	out := []blockstore.SegmentBlob{{Digest: carDigest, Size: r.Size}}
 	if r.ShippedAt != 0 && len(r.IndexDigest) > 0 {
-		out = append(out, r.IndexDigest)
+		out = append(out, blockstore.SegmentBlob{Digest: r.IndexDigest, Size: r.IndexSize})
 	}
 	return out, nil
 }

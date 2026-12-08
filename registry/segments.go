@@ -70,7 +70,7 @@ func (r *Postgres) MarkSegmentSealed(ctx context.Context, plane blockstore.Plane
 	return nil
 }
 
-func (r *Postgres) MarkSegmentShipped(ctx context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
+func (r *Postgres) MarkSegmentShipped(ctx context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, index blockstore.SegmentBlob, deadBytes int64, opRoots []blockstore.OpRoot) error {
 	// Only the catalog plane ships: stamp shipped_at AND advance forge_root_cid
 	// for every op-root in this segment, in the caller's checkpoint.
 
@@ -80,9 +80,9 @@ func (r *Postgres) MarkSegmentShipped(ctx context.Context, w blockstore.Writes, 
 		dead = &deadBytes
 	}
 	if err := w.Write(ctx,
-		`UPDATE ingot.segments SET shipped_at = $2, index_digest = $3, dead_bytes = $4
+		`UPDATE ingot.segments SET shipped_at = $2, index_digest = $3, dead_bytes = $4, index_size = NULLIF($5::bigint, 0)
 		 WHERE seq = $1 AND plane = 'catalog' AND shipped_at IS NULL`,
-		int64(seq), shippedAt, indexDigest, dead); err != nil {
+		int64(seq), shippedAt, index.Digest, dead, index.Size); err != nil {
 		return fmt.Errorf("registry: mark catalog shipped %d: %w", seq, err)
 	}
 	// Apply forge_root advances in slice order: within a segment the slice
@@ -214,7 +214,7 @@ func (r *Postgres) listSegments(ctx context.Context, plane blockstore.Plane, buc
 	}
 	rows, err := r.pool.Query(ctx,
 		`SELECT seq, state, COALESCE(sealed_at, 0), size_bytes, sha256, COALESCE(shipped_at, 0), index_digest,
-		        COALESCE(retired_at, 0), COALESCE(dead_bytes, -1)
+		        COALESCE(index_size, 0), COALESCE(retired_at, 0), COALESCE(dead_bytes, -1)
 		   FROM ingot.segments
 		  WHERE plane = $1 AND bucket = $2 AND `+which+`
 		  ORDER BY seq ASC`,
@@ -234,10 +234,11 @@ func (r *Postgres) listSegments(ctx context.Context, plane blockstore.Plane, buc
 			sha         []byte
 			shippedAt   int64
 			indexDigest multihash.Multihash
+			indexSize   int64
 			retiredAt   int64
 			deadBytes   int64
 		)
-		if err := rows.Scan(&seqInt, &stateS, &sealed, &size, &sha, &shippedAt, &indexDigest, &retiredAt, &deadBytes); err != nil {
+		if err := rows.Scan(&seqInt, &stateS, &sealed, &size, &sha, &shippedAt, &indexDigest, &indexSize, &retiredAt, &deadBytes); err != nil {
 			return nil, fmt.Errorf("registry: scan segment: %w", err)
 		}
 		state, ok := logstore.ParseState(stateS)
@@ -254,6 +255,7 @@ func (r *Postgres) listSegments(ctx context.Context, plane blockstore.Plane, buc
 			SHA256:      sha,
 			ShippedAt:   shippedAt,
 			IndexDigest: indexDigest,
+			IndexSize:   indexSize,
 			DeadBytes:   deadBytes,
 			RetiredAt:   retiredAt,
 		})

@@ -60,11 +60,11 @@ type shipEvent struct {
 
 // shipStamp is what a ship records of one segment.
 type shipStamp struct {
-	seq         uint64
-	plane       blockstore.Plane
-	shippedAt   int64
-	indexDigest multihash.Multihash
-	deadBytes   int64
+	seq       uint64
+	plane     blockstore.Plane
+	shippedAt int64
+	index     blockstore.SegmentBlob
+	deadBytes int64
 }
 
 // nopWrites is the write list of a ship that checkpoints nothing: a stamp
@@ -183,7 +183,7 @@ func (f *fakeMeta) MarkSegmentSealed(_ context.Context, plane blockstore.Plane, 
 	return nil
 }
 
-func (f *fakeMeta) MarkSegmentShipped(_ context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
+func (f *fakeMeta) MarkSegmentShipped(_ context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, index blockstore.SegmentBlob, deadBytes int64, opRoots []blockstore.OpRoot) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failShips > 0 {
@@ -196,7 +196,7 @@ func (f *fakeMeta) MarkSegmentShipped(_ context.Context, w blockstore.Writes, pl
 	if _, ok := f.segments[seq]; !ok {
 		return fmt.Errorf("fake: ship missing seq %d", seq)
 	}
-	st := shipStamp{seq: seq, plane: plane, shippedAt: shippedAt, indexDigest: slices.Clone(indexDigest), deadBytes: deadBytes}
+	st := shipStamp{seq: seq, plane: plane, shippedAt: shippedAt, index: blockstore.SegmentBlob{Digest: slices.Clone(index.Digest), Size: index.Size}, deadBytes: deadBytes}
 	if mw, ok := w.(*metaWrites); ok {
 		mw.pending = append(mw.pending, st)
 		return nil
@@ -212,7 +212,7 @@ func (f *fakeMeta) stamp(st shipStamp) {
 		return
 	}
 	m.ShippedAt = st.shippedAt
-	m.IndexDigest = st.indexDigest
+	m.IndexDigest, m.IndexSize = st.index.Digest, st.index.Size
 	m.DeadBytes = st.deadBytes
 	f.shipped = append(f.shipped, shipEvent{seq: st.seq, plane: st.plane, rowSealed: m.State == StateSealed && len(m.SHA256) > 0})
 }
@@ -312,9 +312,9 @@ func newTestStore(t *testing.T, sealBytes int64, sealAge time.Duration, retain i
 	meta := newFakeMeta()
 	flushCalls := &atomicCounter{}
 	logger := zaptest.NewLogger(t)
-	flush := func(_ context.Context, _ *Segment) (multihash.Multihash, error) {
+	flush := func(_ context.Context, _ *Segment) (blockstore.SegmentBlob, error) {
 		flushCalls.add(1)
-		return nil, nil
+		return blockstore.SegmentBlob{}, nil
 	}
 	sh := &shipper{writes: func() blockstore.Writes { return &metaWrites{m: meta} }}
 	cfg := Config{
@@ -587,7 +587,7 @@ func TestForceSealRecoveredOpenOnRestart(t *testing.T) {
 		cfg := Config{
 			Dir:     dir,
 			Meta:    meta,
-			Catalog: PlaneConfig{SealBytes: 1 << 30, SealAge: time.Hour, Ship: true, Flush: func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil }, Retain: 6},
+			Catalog: PlaneConfig{SealBytes: 1 << 30, SealAge: time.Hour, Ship: true, Flush: func(context.Context, *Segment) (blockstore.SegmentBlob, error) { return blockstore.SegmentBlob{}, nil }, Retain: 6},
 			Logger:  logger,
 		}
 		s, err := Open(context.Background(), cfg)
@@ -965,7 +965,10 @@ func TestCatalogNeverShips(t *testing.T) {
 			SealBytes: 1,
 			SealAge:   20 * time.Millisecond,
 			Ship:      false,
-			Flush:     func(context.Context, *Segment) (multihash.Multihash, error) { ships.add(1); return nil, nil },
+			Flush: func(context.Context, *Segment) (blockstore.SegmentBlob, error) {
+				ships.add(1)
+				return blockstore.SegmentBlob{}, nil
+			},
 		},
 		Logger: logger,
 	}
@@ -1039,14 +1042,14 @@ func TestShipStopsAtTheFirstFailure(t *testing.T) {
 		Dir:  t.TempDir(),
 		Meta: meta,
 		Catalog: PlaneConfig{SealBytes: 64, SealAge: time.Hour, Ship: true,
-			Flush: func(_ context.Context, seg *Segment) (multihash.Multihash, error) {
+			Flush: func(_ context.Context, seg *Segment) (blockstore.SegmentBlob, error) {
 				mu.Lock()
 				tried = append(tried, seg.Seq())
 				mu.Unlock()
 				if down.Load() {
-					return nil, errors.New("upload service down")
+					return blockstore.SegmentBlob{}, errors.New("upload service down")
 				}
-				return nil, nil
+				return blockstore.SegmentBlob{}, nil
 			}},
 		Logger: zaptest.NewLogger(t),
 	})
@@ -1121,7 +1124,7 @@ func TestSealAtBlockLimit(t *testing.T) {
 		Dir:  t.TempDir(),
 		Meta: meta,
 		Catalog: PlaneConfig{SealBytes: 1 << 30, SealBlocks: 4, SealAge: time.Hour, Ship: true,
-			Flush:    func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil },
+			Flush:    func(context.Context, *Segment) (blockstore.SegmentBlob, error) { return blockstore.SegmentBlob{}, nil },
 			OnSealed: func() { reported.add(1) }},
 		Logger: zaptest.NewLogger(t),
 	})
@@ -1225,7 +1228,7 @@ func openStoreSealingAt(t *testing.T, limit int) (*Store, *fakeMeta) {
 		Dir:  t.TempDir(),
 		Meta: meta,
 		Catalog: PlaneConfig{SealBytes: 1 << 30, SealBlocks: limit, SealAge: time.Hour, Ship: true,
-			Flush: func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil }},
+			Flush: func(context.Context, *Segment) (blockstore.SegmentBlob, error) { return blockstore.SegmentBlob{}, nil }},
 		Logger: zaptest.NewLogger(t),
 	})
 	require.NoError(t, err, "Open")

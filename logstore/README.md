@@ -81,11 +81,11 @@ sequenceDiagram
 
     S->>FS: measure dead bytes once: walk from the last op-root through<br/>this segment's own blocks (a failure leaves it unmeasured)
     S->>F: Flush(segment)
-    F->>F: SubmitShard: /blob/add the CAR to sprue, PUT, conclude, receipt<br/>(index publish is best-effort, space resolved via reg.Get at ship time)
+    F->>F: SubmitShard: /blob/add the CAR to sprue (/stripe/add of three copies<br/>in a region that codes), PUT, conclude, receipt<br/>(index publish is best-effort, space resolved via reg.Get at ship time)
     F->>DB: PutLocation(shard) + PutInclusions(every inner block)
     Note over F,DB: recorded before the shipped stamp, so retention<br/>can never retire blocks reads cannot resolve
-    F-->>S: index digest
-    S->>DB: MarkSegmentShipped: shipped_at + index_digest + dead_bytes and, same tx,<br/>forge_root_cid per op-root (guarded: only while buckets.root_cid<br/>still equals the op-root), then the segment's journal rows deleted
+    F-->>S: index digest + size
+    S->>DB: MarkSegmentShipped: shipped_at + index_digest + index_size + dead_bytes and, same tx,<br/>forge_root_cid per op-root (guarded: only while buckets.root_cid<br/>still equals the op-root), then the segment's journal rows deleted
     Note over S: marked shipped in memory only once the stamp lands
     Note over S: runRetention keeps the newest Retain shipped CARs,<br/>older ones retire (files unlinked, row stamped retired_at)
 ```
@@ -139,9 +139,10 @@ stateDiagram-v2
 ```
 
 - The DB `state` column holds only `open` and `sealed`. Shipped is the
-  `shipped_at` stamp (plus `index_digest` and `dead_bytes`); retired is the
-  `retired_at` stamp, set once the files are unlinked. A retired row keeps
-  its CAR `sha256` and `index_digest`, because those blobs stay registered
+  `shipped_at` stamp (plus `index_digest`, `index_size` and `dead_bytes`);
+  retired is the `retired_at` stamp, set once the files are unlinked. A
+  retired row keeps its CAR `sha256` and size and its `index_digest` and
+  `index_size`, because those blobs stay registered
   in the bucket's space until `DeleteBucket` releases them; its op-root rows
   are dropped. Recovery and the startup sweep read only unretired rows.
 - With `Ship=false` a segment stays sealed on disk forever: the sole source
@@ -284,7 +285,7 @@ builds a `uploader.CARShard` from the `Segment` accessors, calls
 
 | Where | Symbols |
 |---|---|
-| `manager.go` | `Manager` (per-bucket log, the production `blockstore.Log`): `ManagerConfig`, `OpenManager`, `AppendBatch`, `Get`, `ShipBucket`, `Close`; `QuiesceBucketLog`, `ReleaseRetiredSegments`, `ShippedSegmentDigests`, `RemoveBucketLog` (DeleteBucket's seams) |
+| `manager.go` | `Manager` (per-bucket log, the production `blockstore.Log`): `ManagerConfig`, `OpenManager`, `AppendBatch`, `Get`, `ShipBucket`, `Close`; `QuiesceBucketLog`, `ReleaseRetiredSegments`, `ShippedSegmentBlobs`, `RemoveBucketLog` (DeleteBucket's seams) |
 | `store.go` | `Store` (one bucket's catalog log): `Open`, `AppendBatch`, `Get`, `Ship`, `Close` |
 | `planelog.go` | `PlaneLog` (the pipeline): `openPlaneLog`, `Append`, `Get`, `Ship`, `Close`; `sealOpenIfDue`, `notifySealed`, `shipOne`, `runRetention`, `sealTickerLoop` |
 | `segment.go` | `Segment`: `createOpenSegment`, `append`, `seal`, `markShipped`, `retire`, `get`; `.idx`/`.ops` codecs |

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 
 	assertcmds "github.com/fil-forge/libforge/commands/assert"
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
@@ -172,6 +173,47 @@ func (c *Client) StripeConclude(ctx context.Context, pieces []AddedBlob) (Accept
 		locations[slot] = inv
 	}
 	return AcceptedStripe{Stripe: accOK.Stripe, Locations: locations}, nil
+}
+
+// StoreCopies stores size bytes of content, whose SHA2-256 digest is digest,
+// as a stripe of copies: one /stripe/add, the whole content sent to each
+// slot, and one conclude. It fails unless the upload service accepts the
+// stripe the record of copies of digest names, and returns what the
+// /stripe/accept receipt reports. Each copy is stored under digest, so a
+// copy is read as the blob it would be had it gone through /blob/add.
+func (c *Client) StoreCopies(ctx context.Context, space did.DID, content io.ReaderAt, digest multihash.Multihash, size, copies uint64, options ...BlobAddOption) (AcceptedStripe, error) {
+	scheme := stripecmds.Copies(copies)
+	digests := make([]multihash.Multihash, copies)
+	for i := range digests {
+		digests[i] = digest
+	}
+	rec, err := stripecmds.RecordFor(scheme, size, digests)
+	if err != nil {
+		return AcceptedStripe{}, fmt.Errorf("building the stripe record: %w", err)
+	}
+	want, err := rec.Link()
+	if err != nil {
+		return AcceptedStripe{}, fmt.Errorf("linking the stripe record: %w", err)
+	}
+	adds, err := c.StripeAdd(ctx, space, scheme, size, options...)
+	if err != nil {
+		return AcceptedStripe{}, err
+	}
+	pieces := make([]AddedBlob, len(adds))
+	for slot, add := range adds {
+		if err := c.PutStream(ctx, add, io.NewSectionReader(content, 0, int64(size)), options...); err != nil {
+			return AcceptedStripe{}, fmt.Errorf("slot %d: %w", slot, err)
+		}
+		pieces[slot] = add.Parked(digest)
+	}
+	accepted, err := c.StripeConclude(ctx, pieces)
+	if err != nil {
+		return AcceptedStripe{}, err
+	}
+	if accepted.Stripe != want {
+		return AcceptedStripe{}, fmt.Errorf("the upload service accepted stripe %s, want %s", accepted.Stripe, want)
+	}
+	return accepted, nil
 }
 
 // IsStripeUnplaceable reports whether err is a /stripe/add the upload service

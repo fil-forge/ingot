@@ -38,9 +38,9 @@ type shipRecorder struct {
 }
 
 func (r *shipRecorder) forBucket(string) logstore.FlushFunc {
-	return func(_ context.Context, seg *logstore.Segment) (multihash.Multihash, error) {
+	return func(_ context.Context, seg *logstore.Segment) (blockstore.SegmentBlob, error) {
 		if r.refuse {
-			return nil, errors.New("flush refused")
+			return blockstore.SegmentBlob{}, errors.New("flush refused")
 		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -48,7 +48,7 @@ func (r *shipRecorder) forBucket(string) logstore.FlushFunc {
 			r.seqs = map[uint64]bool{}
 		}
 		r.seqs[seg.Seq()] = true
-		return multihash.Multihash("rebuild-test-index"), nil
+		return blockstore.SegmentBlob{Digest: multihash.Multihash("rebuild-test-index"), Size: 1}, nil
 	}
 }
 
@@ -541,7 +541,7 @@ func TestRecover_RetiredFilesReappear(t *testing.T) {
 	mem := newPGMeta(t)
 	sealedSegments(t, dir, mem, 1)
 	seq := sortedSeqs(onDiskSeqs(t, dir, "bk"))[0]
-	index := multihash.Multihash("retired-index")
+	index := blockstore.SegmentBlob{Digest: multihash.Multihash("retired-index"), Size: 321}
 	require.NoError(t, mem.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix(), index, -1, nil), "MarkSegmentShipped")
 	require.NoError(t, mem.RetireSegment(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix()), "RetireSegment")
 
@@ -551,9 +551,9 @@ func TestRecover_RetiredFilesReappear(t *testing.T) {
 	require.False(t, left[seq], "the retired segment's CAR is still on disk")
 	retired, err := mem.ListRetiredSegments(ctx, blockstore.PlaneCatalog, "bk")
 	require.NoError(t, err, "ListRetiredSegments")
-	require.Len(t, retired, 1, "retired rows = %+v, want segment %d with its index digest kept", retired, seq)
-	require.Equal(t, seq, retired[0].Seq, "retired rows = %+v, want segment %d with its index digest kept", retired, seq)
-	require.Equal(t, string(index), string(retired[0].IndexDigest), "retired rows = %+v, want segment %d with its index digest kept", retired, seq)
+	require.Len(t, retired, 1, "retired rows = %+v, want segment %d with its index blob kept", retired, seq)
+	require.Equal(t, seq, retired[0].Seq, "retired rows = %+v, want segment %d with its index blob kept", retired, seq)
+	require.Equal(t, index, blockstore.SegmentBlob{Digest: retired[0].IndexDigest, Size: retired[0].IndexSize}, "retired rows = %+v, want segment %d with its index blob kept", retired, seq)
 	live, _ := mem.ListSegments(ctx, blockstore.PlaneCatalog, "bk")
 	require.Empty(t, live, "live rows")
 }

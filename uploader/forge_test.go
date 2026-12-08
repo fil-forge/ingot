@@ -350,3 +350,51 @@ func TestSubmitShardShipsUnderCommitCapture(t *testing.T) {
 	_, _, err = fg.SubmitShard(ctx, blockstore.PlaneCatalog, chainless, shard)
 	require.ErrorIs(t, err, ErrNoShipAuthority)
 }
+
+// TestACodingForgeShipsUnderAStripeAddChainAndNotABlobAddOne checks the probe
+// of a Forge that stores catalog shards as copies: the ship's invocation is
+// /stripe/add, so a store is captured for it only when it holds that chain.
+func TestACodingForgeShipsUnderAStripeAddChainAndNotABlobAddOne(t *testing.T) {
+	fg := newTestForge(t)
+	fg.catalogStripes = true
+	ctx := context.Background()
+	agent := fg.client.Issuer().DID()
+	captured := func(cmd string) bool {
+		space, err := ed25519.GenerateIssuer()
+		require.NoError(t, err)
+		d, err := delegation.Delegate(space, agent, space.DID(), command.MustParse(cmd), delegation.WithNoExpiration())
+		require.NoError(t, err)
+		store := tokenstore.NewMemStore()
+		require.NoError(t, store.AddDelegations(ctx, d))
+		fg.CaptureShipAuthority(borrowable(store), space.DID())
+		_, ok := fg.catalogShipStore(ctx, space.DID())
+		return ok
+	}
+
+	require.Equal(t, map[string]bool{"/stripe/add": true, "/blob/add": false},
+		map[string]bool{"/stripe/add": captured("/stripe/add"), "/blob/add": captured("/blob/add")})
+}
+
+// TestSubmitShardReturnsTheIndexBlobWhenTheShipFails: the index blob's digest
+// and size are known before anything is sent, so a ship that fails after its
+// authority check still returns them.
+func TestSubmitShardReturnsTheIndexBlobWhenTheShipFails(t *testing.T) {
+	fg := newTestForge(t)
+	mh, err := multihash.Sum([]byte("any car"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	shard := CARShard{
+		Path:      filepath.Join(t.TempDir(), "missing.car"), // the ship fails opening it
+		Size:      1,
+		SHA256:    mh,
+		Positions: map[cid.Cid]blockstore.BlockLoc{cid.NewCidV1(cid.Raw, mh): {Offset: 0, Length: 1}},
+	}
+	indexBytes, indexDigest, err := shardIndexBlob(shard)
+	require.NoError(t, err)
+	space := mustSpace(t)
+	fg.CaptureShipAuthority(borrowable(shippingStore(t)), space)
+
+	_, index, err := fg.SubmitShard(context.Background(), blockstore.PlaneCatalog, space, shard)
+
+	require.ErrorContains(t, err, "missing.car")
+	require.Equal(t, ShardIndex{Digest: indexDigest, Size: int64(len(indexBytes))}, index)
+}
