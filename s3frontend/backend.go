@@ -148,7 +148,11 @@ type Backend struct {
 	recipientWrites metric.Int64Counter
 	logger          *zap.Logger
 
-	maxBlobSize         int64
+	maxBlobSize int64
+	// stripeUploader stores bodies as erasure coding stripes of stripeK data
+	// pieces and stripeM parity pieces; the region codes when stripeK is set.
+	stripeUploader      uploader.StripeUploader
+	stripeK, stripeM    int
 	allowNoneEncryption bool
 	// cors is Deps.CORS marshalled once at construction — GetBucketCors
 	// is on the per-request path, so the document is built here rather
@@ -267,6 +271,14 @@ type Deps struct {
 
 	// MaxBlobSize is the coarse-split blob ceiling (0 → bucket default).
 	MaxBlobSize int64
+	// StripeK and StripeM are the region's scheme setting: the data and
+	// parity piece counts its bodies are coded with. Both zero, the region
+	// does not code and bodies are stored as blobs. Set, Stripes and Pieces
+	// are required: Stripes adds, concludes and removes stripes, and Pieces
+	// reads a stripe's pieces, for the accept of a stripe that was parked.
+	StripeK, StripeM int
+	Stripes          uploader.StripeUploader
+	Pieces           registry.StripeStore
 
 	// AllowNoneEncryption lets PutBucketEncryption set a bucket's default
 	// encryption to the non-standard "none", under which objects are stored
@@ -305,6 +317,9 @@ var _ backend.Backend = (*Backend)(nil)
 func New(d Deps) (*Backend, error) {
 	if d.Tasks == nil {
 		return nil, errors.New("s3frontend: no task runner")
+	}
+	if (d.StripeK > 0 || d.StripeM > 0) && (d.StripeK < 1 || d.StripeM < 1 || d.Stripes == nil || d.Pieces == nil) {
+		return nil, errors.New("s3frontend: a region that codes needs both piece counts, Stripes and Pieces")
 	}
 	logger := d.Logger
 	if logger == nil {
@@ -348,6 +363,9 @@ func New(d Deps) (*Backend, error) {
 
 		logger:              logger,
 		maxBlobSize:         d.MaxBlobSize,
+		stripeUploader:      d.Stripes,
+		stripeK:             d.StripeK,
+		stripeM:             d.StripeM,
 		allowNoneEncryption: d.AllowNoneEncryption,
 		cors:                corsDoc,
 		catalogUsage:        d.CatalogUsage,
@@ -367,11 +385,11 @@ func New(d Deps) (*Backend, error) {
 	var err error
 	b.shards, err = shardqueue.New(d.Tasks, shardqueue.Deps{Cache: d.Cache, Intents: d.Intents, TTL: d.CacheTTL, Removed: b.cacheRemoved, Logger: logger})
 	if err == nil {
-		// Deps holds no stripe uploader or piece store, so the queue runs
-		// with neither: a stripe's add, accept or release fails for good.
 		b.stripes, err = spacestripequeue.New(d.Tasks, spacestripequeue.Deps{
 			Intents:   d.Intents,
 			Claims:    d.Claims,
+			Stripes:   d.Stripes,
+			Pieces:    d.Pieces,
 			Authority: b.proofs,
 			Concluded: b.multipartMetrics.pass,
 			Logger:    logger,

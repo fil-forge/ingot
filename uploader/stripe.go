@@ -23,7 +23,8 @@ type StripeUploader interface {
 	// StartStripe invokes /stripe/add for a stripe that stores size bytes
 	// with scheme, and returns each slot's allocation, in slot order. The
 	// error wraps [ErrStripeUnplaceable] when the space's routing policy
-	// cannot place the stripe.
+	// cannot place the stripe, and [ErrStripeNoCandidate] when its nodes
+	// cannot take the pieces now.
 	StartStripe(ctx context.Context, space did.DID, scheme stripecmds.Scheme, size uint64) ([]StreamedBlob, error)
 	// ConcludeStripe concludes the puts of a stripe's pieces, given in slot
 	// order, and returns what the /stripe/accept receipt reports: S, and
@@ -41,6 +42,10 @@ type StripeUploader interface {
 // routing policy cannot place the stripe's pieces. It is a configuration
 // error: adding again gets the same answer until the policy changes.
 var ErrStripeUnplaceable = errors.New("uploader: the space's routing policy cannot place the stripe")
+
+// ErrStripeNoCandidate reports a /stripe/add refused because too few of the
+// policy's nodes can take a piece now. Adding again later may succeed.
+var ErrStripeNoCandidate = errors.New("uploader: no storage node can take a piece of the stripe now")
 
 // ErrStripeNotAccepted reports a stripe whose /stripe/accept task failed:
 // the space does not hold it, and its bytes are sent again as a new stripe.
@@ -61,6 +66,9 @@ func (u *Forge) StartStripe(ctx context.Context, space did.DID, scheme stripecmd
 	if err != nil {
 		if forgeclient.IsStripeUnplaceable(err) {
 			return nil, fmt.Errorf("uploader: start stripe: %w: %w", ErrStripeUnplaceable, err)
+		}
+		if forgeclient.IsStripeCandidateUnavailable(err) {
+			return nil, fmt.Errorf("uploader: start stripe: %w: %w", ErrStripeNoCandidate, err)
 		}
 		return nil, fmt.Errorf("uploader: start stripe: %w", err)
 	}

@@ -191,6 +191,15 @@ func IsStripeUnplaceable(err error) bool {
 	return false
 }
 
+// IsStripeCandidateUnavailable reports whether err is a /stripe/add the
+// upload service refused because too few of the policy's nodes can take a
+// piece now. Adding again later may succeed.
+func IsStripeCandidateUnavailable(err error) bool {
+	var named ucanerrors.Named
+	// libforge names this error only in the upload service's own packages.
+	return ucanerrors.As(err, &named) && named.Name() == "CandidateUnavailable"
+}
+
 // StripeRemove invokes /stripe/remove, which ends the space's hold on the
 // stripe s: the upload service drops the stripe's record and has each node
 // release its piece. The space is the invocation subject. Removing a stripe

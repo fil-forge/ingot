@@ -74,7 +74,12 @@ type bodyWriter struct {
 
 	// stream sends each blob to its provider as it is written.
 	stream uploader.StreamingBodyUploader
-	logger *zap.Logger
+	// stripes, when set, stores each piece as a stripe instead of a blob
+	// (writeStripe), coded with stripeK data pieces and stripeM parity
+	// pieces when it is long enough.
+	stripes          uploader.StripeUploader
+	stripeK, stripeM int
+	logger           *zap.Logger
 	// cache, when set, takes a copy of each blob as it streams, which the
 	// write adopts once the provider holds the blob; nil keeps none.
 	cache *blockstore.BlobCache
@@ -92,6 +97,9 @@ type encWrite struct {
 	// local is the blob's copy in the cache, not yet adopted; nil when the
 	// write keeps none.
 	local *blockstore.TempBlob
+	// stripe is set for a piece stored as a stripe, which is keyed by the
+	// multihash of S; streamed and local are then unused.
+	stripe *writtenStripe
 }
 
 func newEncryptingBlobWriter(stream uploader.StreamingBodyUploader, keys regionkey.Provider, space did.DID, recipients []fee.Recipient) *bodyWriter {
@@ -156,9 +164,12 @@ func (w *bodyWriter) record(ctx context.Context, digest multihash.Multihash, cek
 		// The same bytes twice in one body, which a body stored as received
 		// can hold: the first record stands, and the provider needs the
 		// bytes once. The second allocation is given up now rather than
-		// left for the provider to expire.
-		w.abandon(ctx, res.streamed)
-		res.local.Discard()
+		// left for the provider to expire. A stripe's allocations have no
+		// abort: the upload service drops a stripe that is never concluded.
+		if res.stripe == nil {
+			w.abandon(ctx, res.streamed)
+			res.local.Discard()
+		}
 		return nil
 	}
 	if !w.plaintext {
@@ -203,7 +214,21 @@ func (w *bodyWriter) storedSize(digest multihash.Multihash) (int64, error) {
 func (w *bodyWriter) streamed() map[string]uploader.StreamedBlob {
 	out := make(map[string]uploader.StreamedBlob, len(w.results))
 	for digest, res := range w.results {
-		out[digest] = res.streamed
+		if res.stripe == nil {
+			out[digest] = res.streamed
+		}
+	}
+	return out
+}
+
+// writtenStripes returns the stripes the body was written as, keyed by the string
+// of each S's multihash.
+func (w *bodyWriter) writtenStripes() map[string]*writtenStripe {
+	out := map[string]*writtenStripe{}
+	for digest, res := range w.results {
+		if res.stripe != nil {
+			out[digest] = res.stripe
+		}
 	}
 	return out
 }

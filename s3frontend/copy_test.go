@@ -367,10 +367,10 @@ func TestCopyObject_SourceWithoutChecksumGetsDefault(t *testing.T) {
 	st, err := mem.Get(ctx, "bk")
 	require.NoError(t, err)
 	data := []byte("legacy object")
-	body, blobs, refs, err := b.ingestBody(ctx, st, bytes.NewReader(data), int64(len(data)), nil, false)
+	body, refs, err := b.ingestBody(ctx, st, bytes.NewReader(data), int64(len(data)), nil, false)
 	require.NoError(t, err)
-	legacy := &msbucket.ObjectManifest{Key: "legacy", Created: time.Now().Unix(), Body: body, ETag: hex.EncodeToString(body.MD5), ContentType: "application/octet-stream"}
-	require.NoError(t, commitPut(ctx, b, st, "legacy", legacy, blobs, refs))
+	legacy := &msbucket.ObjectManifest{Key: "legacy", Created: time.Now().Unix(), Body: body.Body, ETag: hex.EncodeToString(body.MD5), ContentType: "application/octet-stream"}
+	require.NoError(t, commitPut(ctx, b, st, "legacy", legacy, body.Blobs, refs))
 
 	bucket, key, source := "bk", "copied", "bk/legacy"
 	out, err := b.CopyObject(ctx, s3response.CopyObjectInput{Bucket: &bucket, Key: &key, CopySource: &source})
