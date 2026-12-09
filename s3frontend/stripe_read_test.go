@@ -251,6 +251,13 @@ func TestGetObjectReadsAroundAPieceThatFails(t *testing.T) {
 			}
 			n.failAfter(p[2], 300_000, 1)
 		},
+		// With every parity piece lost, only opening the piece again reads past it.
+		"a data piece refusing an open with no parity left": func(n *stripeNodes, p [][]byte) {
+			for _, parity := range p[anyK:] {
+				n.lose(parity)
+			}
+			n.refuse(p[2], 1)
+		},
 		"a data piece that stalls":       func(n *stripeNodes, p [][]byte) { n.stall(p[2]) },
 		"two data pieces lost":           func(n *stripeNodes, p [][]byte) { n.lose(p[0]); n.lose(p[2]) },
 		"a data and a parity piece lost": func(n *stripeNodes, p [][]byte) { n.lose(p[1]); n.lose(p[anyK]) },

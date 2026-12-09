@@ -60,9 +60,9 @@ type codedStripeReader struct {
 	logger *zap.Logger
 
 	off, end uint64
-	// retried are the pieces asked for again after a read of them failed,
-	// and failed those that failed again, or failed to open, which the read
-	// does without.
+	// retried are the pieces asked for again after an open or read of them
+	// failed, and failed those that failed again, which the read does
+	// without.
 	retried, failed map[int]bool
 
 	cur  io.Reader
@@ -94,8 +94,7 @@ func (r *codedStripeReader) Read(p []byte) (int, error) {
 }
 
 // fail closes the reads behind a read that failed with err, and marks the
-// piece it names: asked for again the first time, done without the next.
-// It returns the error that ends the read when nothing can be read past it.
+// piece it names (retry). It returns the error that ends the read when nothing can be read past it.
 func (r *codedStripeReader) fail(err error) error {
 	_ = r.closeCur()
 	if r.ctx.Err() != nil {
@@ -105,13 +104,19 @@ func (r *codedStripeReader) fail(err error) error {
 	if !errors.As(err, &se) {
 		return fmt.Errorf("s3frontend: stripe %s: %w", r.s, err)
 	}
-	if r.retried[se.Slot] {
-		r.markFailed(se.Slot, err)
-	} else {
-		r.retried[se.Slot] = true
-		r.logger.Warn("stripe piece read failed; asking for it again", zap.Stringer("stripe", r.s), zap.Int("slot", se.Slot), zap.Error(err))
-	}
+	r.retry(se.Slot, err)
 	return nil
+}
+
+// retry marks a piece whose open or read failed with err: asked for again
+// the first time, done without the next.
+func (r *codedStripeReader) retry(slot int, err error) {
+	if r.retried[slot] {
+		r.markFailed(slot, err)
+		return
+	}
+	r.retried[slot] = true
+	r.logger.Warn("stripe piece read failed; asking for it again", zap.Stringer("stripe", r.s), zap.Int("slot", slot), zap.Error(err))
 }
 
 func (r *codedStripeReader) markFailed(slot int, err error) {
@@ -163,7 +168,7 @@ func (r *codedStripeReader) reopen() error {
 				return r.ctx.Err()
 			}
 			for slot, err := range errs {
-				r.markFailed(slot, err)
+				r.retry(slot, err)
 			}
 			continue
 		}

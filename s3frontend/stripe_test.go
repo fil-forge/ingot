@@ -52,6 +52,8 @@ type stripeNodes struct {
 	// failing are the pieces whose reads fail part way, and stalled those
 	// whose reads never answer, by digest.
 	failing map[string]*pieceFailure
+	// refused counts the opens of a piece still to be refused.
+	refused map[string]int
 	stalled map[string]bool
 	// open counts the piece reads opened and not yet closed.
 	open int
@@ -73,7 +75,7 @@ type sentSlot struct {
 }
 
 func newStripeNodes() *stripeNodes {
-	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, stalled: map[string]bool{}}
+	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, stalled: map[string]bool{}, refused: map[string]int{}}
 }
 
 func (n *stripeNodes) StartBlob(ctx context.Context, space did.DID, size int64) (uploader.StreamedBlob, error) {
@@ -199,6 +201,10 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 	if n.lost[string(digest)] {
 		return nil, blockstore.ErrNotFound
 	}
+	if n.refused[string(digest)] > 0 {
+		n.refused[string(digest)]--
+		return nil, errors.New("the node is busy")
+	}
 	// A stalled piece is the first copy's: a read that starts at another
 	// location reaches a node that answers.
 	if n.stalled[string(digest)] && blockstore.LocationOffset(ctx) == 0 {
@@ -252,6 +258,13 @@ func (n *stripeNodes) failAfter(digest []byte, after, times int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.failing[string(digest)] = &pieceFailure{after: after, times: times}
+}
+
+// refuse makes the next times opens of the piece with the given digest fail.
+func (n *stripeNodes) refuse(digest []byte, times int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.refused[string(digest)] = times
 }
 
 // stall makes the reads of the piece with the given digest never answer.
