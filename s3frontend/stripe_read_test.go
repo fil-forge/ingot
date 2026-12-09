@@ -147,6 +147,19 @@ func TestGetObjectReadsARangeInsideOneDataPiece(t *testing.T) {
 	}
 }
 
+func TestGetObjectLeavesNoPieceOpenWhenItsHeadersCannotBeRead(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	lockBucket(t, b)
+	putObjV(t, b, "any-key", codedBody())
+	// A stored retention that does not parse fails the object-lock headers.
+	require.NoError(t, b.PutObjectRetention(context.Background(), "bk", "any-key", "", []byte("not json")), "PutObjectRetention")
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.ErrorContains(t, err, "parse stored retention")
+	require.Zero(t, nodes.openReads(), "piece reads left open")
+}
+
 func TestCopyObjectCopiesASourceStoredAsStripes(t *testing.T) {
 	for name, algo := range map[string]types.ChecksumAlgorithm{
 		"pinning its body": "",

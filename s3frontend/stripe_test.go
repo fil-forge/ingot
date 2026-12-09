@@ -53,6 +53,8 @@ type stripeNodes struct {
 	// whose reads never answer, by digest.
 	failing map[string]*pieceFailure
 	stalled map[string]bool
+	// open counts the piece reads opened and not yet closed.
+	open int
 	// startErr and concludeErr, when set, are the answers to a /stripe/add
 	// and to a conclude.
 	startErr, concludeErr error
@@ -210,10 +212,34 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 				f.times--
 				r = io.MultiReader(io.LimitReader(r, int64(f.after)), iotest.ErrReader(errors.New("the node went away")))
 			}
-			return io.NopCloser(r), nil
+			n.open++
+			return &countedRead{Reader: r, nodes: n}, nil
 		}
 	}
 	return nil, blockstore.ErrNotFound
+}
+
+// countedRead is a piece read the nodes count as open until it is closed.
+type countedRead struct {
+	io.Reader
+	nodes  *stripeNodes
+	closed bool
+}
+
+func (c *countedRead) Close() error {
+	c.nodes.mu.Lock()
+	defer c.nodes.mu.Unlock()
+	if !c.closed {
+		c.closed = true
+		c.nodes.open--
+	}
+	return nil
+}
+
+func (n *stripeNodes) openReads() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.open
 }
 
 // pieceFailure is a piece whose next times reads fail after after bytes;
