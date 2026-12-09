@@ -206,11 +206,57 @@ func catalogRecords(catalog blockstore.Reader, space did.DID) *recordsByStripe {
 	return &recordsByStripe{known: map[string]stripecmds.Record{}, catalog: catalog, space: space}
 }
 
+// recordLoads is how many stripe records load reads from the catalog at
+// once.
+const recordLoads = 16
+
+// load reads the records of the given stripes that it does not know yet,
+// recordLoads at a time: read from the network, one after another they
+// would cost a round trip each before the first byte is served.
+func (recs *recordsByStripe) load(ctx context.Context, digests []multihash.Multihash) error {
+	var missing []multihash.Multihash
+	for _, d := range digests {
+		if _, ok := recs.known[string(d)]; !ok {
+			missing = append(missing, d)
+		}
+	}
+	got := make([]stripecmds.Record, len(missing))
+	errs := make([]error, len(missing))
+	slots := make(chan struct{}, recordLoads)
+	var wg sync.WaitGroup
+	for i, d := range missing {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			got[i], errs[i] = recs.fetch(ctx, d)
+		})
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	for i, d := range missing {
+		recs.known[string(d)] = got[i]
+	}
+	return nil
+}
+
 // get returns the record of the stripe with the given digest.
 func (recs *recordsByStripe) get(ctx context.Context, digest multihash.Multihash) (stripecmds.Record, error) {
 	if rec, ok := recs.known[string(digest)]; ok {
 		return rec, nil
 	}
+	rec, err := recs.fetch(ctx, digest)
+	if err != nil {
+		return stripecmds.Record{}, err
+	}
+	recs.known[string(digest)] = rec
+	return rec, nil
+}
+
+// fetch reads the record of the stripe with the given digest from the
+// catalog.
+func (recs *recordsByStripe) fetch(ctx context.Context, digest multihash.Multihash) (stripecmds.Record, error) {
 	s := msbucket.StripeLink(digest)
 	if recs.catalog == nil {
 		return stripecmds.Record{}, fmt.Errorf("s3frontend: stripe %s has no record; refusing to read it", s)
@@ -228,7 +274,6 @@ func (recs *recordsByStripe) get(ctx context.Context, digest multihash.Multihash
 	if !got.Equals(s) {
 		return stripecmds.Record{}, fmt.Errorf("s3frontend: stripe %s: the catalog holds a record of %s", s, got)
 	}
-	recs.known[string(digest)] = rec
 	return rec, nil
 }
 
