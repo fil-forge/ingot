@@ -714,7 +714,7 @@ the piece rows with that digest (`registry.Postgres.PieceLocations`), every
 copy when pieces share a digest. A row holds no size, so the location's
 range is open-ended and the read names its own range. The read tier
 (`blockstore.Forge`) tries a digest's locations in turn, and has the locator
-forget a piece's location when its node answers `NotAllocated`. Given the stripe's record,
+invalidate a piece's location when its node answers `NotAllocated`. Given the stripe's record,
 `s3frontend` reads a range of the stripe's stored bytes from its data pieces
 in the order the layout deals them, or from one copy
 (`stripeBodyOpener`), and decrypts it with the parameters under S. A piece

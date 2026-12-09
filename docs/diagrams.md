@@ -454,7 +454,7 @@ sequenceDiagram
                 LY->>P: content/retrieve (UCAN, audience = the commitment's provider,<br/>proofs from reqscope.ProofStore#59;<br/>narrowed to the ciphertext span for an encrypted blob)
                 P-->>LY: ranged bytes, length-checked
                 opt NotAllocated
-                    LY->>LC: Forget(space, digest, node): clears the piece row's location
+                    LY->>LC: InvalidateLocation(space, digest, node): clears the piece row's location
                 end
             end
         end

@@ -89,10 +89,10 @@ func TestForgeRetrieveWithoutAuthority(t *testing.T) {
 }
 
 // copiesLocator locates a digest at one node for each URL, and records the
-// nodes Forget is told of.
+// nodes InvalidateLocation is told of.
 type copiesLocator struct {
-	locs      []locator.Location
-	forgotten []did.DID
+	locs        []locator.Location
+	invalidated []did.DID
 }
 
 func (c *copiesLocator) Locate(context.Context, []did.DID, mh.Multihash) ([]locator.Location, error) {
@@ -103,8 +103,8 @@ func (c *copiesLocator) LocateMany(context.Context, []did.DID, []mh.Multihash) (
 	return nil, nil
 }
 
-func (c *copiesLocator) Forget(_ context.Context, _ did.DID, _ mh.Multihash, node did.DID) error {
-	c.forgotten = append(c.forgotten, node)
+func (c *copiesLocator) InvalidateLocation(_ context.Context, _ did.DID, _ mh.Multihash, node did.DID) error {
+	c.invalidated = append(c.invalidated, node)
 	return nil
 }
 
@@ -170,7 +170,7 @@ func TestForgeStartsAtTheLocationTheOffsetNames(t *testing.T) {
 	}
 }
 
-func TestForgeForgetsANodeThatNoLongerHoldsTheBlob(t *testing.T) {
+func TestForgeInvalidatesANodeThatNoLongerHoldsTheBlob(t *testing.T) {
 	notAllocated := fmt.Errorf("forge: retrieve: %w", edm.ErrorModel{ErrorName: "NotAllocated", Message: "no allocation"})
 	f, loc, nodes := newCopiesForge(t, map[string]any{
 		"http://node-a/blob": notAllocated,
@@ -180,7 +180,7 @@ func TestForgeForgetsANodeThatNoLongerHoldsTheBlob(t *testing.T) {
 
 	_, err := f.OpenBlob(t.Context(), testutil.RandomDID(t), mh.Multihash("any"))
 	require.NoError(t, err)
-	require.Equal(t, []did.DID{nodes[0]}, loc.forgotten)
+	require.Equal(t, []did.DID{nodes[0]}, loc.invalidated)
 }
 
 func TestForgeFailsWithEveryNodesErrorWhenNoCopyAnswers(t *testing.T) {

@@ -212,12 +212,12 @@ func TestLocalLocatorListsEveryCopyOfAStripePiece(t *testing.T) {
 	require.Equal(t, "http://piri-2/blob", locs[2].Commitment.Location[0].URL().String())
 }
 
-func TestLocalLocatorLeavesOutAForgottenFirstCopyOfAWholeBlob(t *testing.T) {
+func TestLocalLocatorLeavesOutAnInvalidatedFirstCopyOfAWholeBlob(t *testing.T) {
 	digest := mustDigest(t, "a segment whose first copy is gone")
 	space, _ := did.Parse(testProviderDID)
 	store := fakeLocStore{
 		locs: map[string]*BlobLocation{string(digest): {Space: space, Digest: digest, Provider: testProviderDID, URL: "http://piri-0/blob", Size: 100}},
-		// piri-0's piece row was forgotten, so PieceLocations no longer lists it.
+		// piri-0's piece row was invalidated, so PieceLocations no longer lists it.
 		pieces: map[string][]BlobLocation{string(digest): copyRows(space, digest)[1:]},
 	}
 

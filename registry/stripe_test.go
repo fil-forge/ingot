@@ -257,7 +257,7 @@ func TestPieceLocationsListEveryCopyInSlotOrder(t *testing.T) {
 	require.Equal(t, []string{"https://node-a.test/blob", "https://node-b.test/blob", "https://node-c.test/blob"}, urlsOf(locs))
 }
 
-func TestForgetPieceLocationDropsOnlyThatNodesCopy(t *testing.T) {
+func TestInvalidatePieceLocationDropsOnlyThatNodesCopy(t *testing.T) {
 	pool := pgtest.New(t)
 	pg := registry.NewPostgres(pool)
 	ctx := t.Context()
@@ -268,7 +268,7 @@ func TestForgetPieceLocationDropsOnlyThatNodesCopy(t *testing.T) {
 		{Slot: 1, Digest: copy, Provider: "did:web:node-b", URL: "https://node-b.test/blob"},
 	}))
 
-	require.NoError(t, pg.ForgetPieceLocation(ctx, space, copy, "did:web:node-a"))
+	require.NoError(t, pg.InvalidatePieceLocation(ctx, space, copy, "did:web:node-a"))
 
 	locs, err := pg.PieceLocations(ctx, space, copy)
 	require.NoError(t, err)
