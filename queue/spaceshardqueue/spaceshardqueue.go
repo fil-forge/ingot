@@ -681,8 +681,7 @@ func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Ta
 	return addResult{ref: t.ID, reused: reused}.encode(), nil
 }
 
-// holdsStripe reports whether space holds the stripe whose digest is
-// digest: whether its acceptance located a piece of it.
+// holdsStripe reports whether space holds the stripe for provided digest
 func (q *Queue) holdsStripe(ctx context.Context, space did.DID, digest multihash.Multihash) (bool, error) {
 	if q.pieces == nil {
 		return false, nil
