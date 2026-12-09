@@ -211,3 +211,17 @@ func TestLocalLocatorListsEveryCopyOfAStripePiece(t *testing.T) {
 	require.Len(t, locs, 3)
 	require.Equal(t, "http://piri-2/blob", locs[2].Commitment.Location[0].URL().String())
 }
+
+func TestLocalLocatorLeavesOutAForgottenFirstCopyOfAWholeBlob(t *testing.T) {
+	digest := mustDigest(t, "a segment whose first copy is gone")
+	space, _ := did.Parse(testProviderDID)
+	store := fakeLocStore{
+		locs: map[string]*BlobLocation{string(digest): {Space: space, Digest: digest, Provider: testProviderDID, URL: "http://piri-0/blob", Size: 100}},
+		// piri-0's piece row was forgotten, so PieceLocations no longer lists it.
+		pieces: map[string][]BlobLocation{string(digest): copyRows(space, digest)[1:]},
+	}
+
+	locs, err := NewLocalLocator(store, store, store).Locate(context.Background(), []did.DID{space}, digest)
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://piri-1/blob [0,99]", "http://piri-2/blob [0,99]"}, locationsOf(locs))
+}
