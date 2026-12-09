@@ -5,13 +5,18 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/fil-forge/versitygw/s3response"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
+	"github.com/fil-forge/libforge/testutil"
+	"github.com/fil-forge/ucantone/did"
+	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 
@@ -138,9 +143,11 @@ func TestGetObjectReadsABodyStoredAsStripes(t *testing.T) {
 }
 
 func TestCopyObjectCopiesASourceStoredAsStripes(t *testing.T) {
-	for name, directive := range map[string]types.MetadataDirective{
-		"pinning its body": types.MetadataDirectiveCopy,
-		"reading its body": types.MetadataDirectiveReplace,
+	for name, algo := range map[string]types.ChecksumAlgorithm{
+		"pinning its body": "",
+		// Another checksum algorithm than the source's makes CopyObject read
+		// the source to compute it.
+		"reading its body": types.ChecksumAlgorithmSha256,
 	} {
 		t.Run(name, func(t *testing.T) {
 			b, _, _ := newStripeBackend(t)
@@ -148,12 +155,59 @@ func TestCopyObjectCopiesASourceStoredAsStripes(t *testing.T) {
 			putObjV(t, b, "any-source", body)
 			bucket, source := "bk", "bk/any-source"
 
-			_, err := b.CopyObject(context.Background(), s3response.CopyObjectInput{Bucket: &bucket, Key: aws.String("any-copy"), CopySource: &source, MetadataDirective: directive})
+			_, err := b.CopyObject(context.Background(), s3response.CopyObjectInput{Bucket: &bucket, Key: aws.String("any-copy"), CopySource: &source, ChecksumAlgorithm: algo})
 			require.NoError(t, err, "CopyObject")
 
 			_, got, err := getObjV(t, b, "any-copy", "")
 			require.NoError(t, err, "GetObject")
 			require.True(t, bytes.Equal(body, got), "the copy differs from its source")
 		})
+	}
+}
+
+// slowCatalog serves stripe records, each after a pause, and records how
+// many it served at once.
+type slowCatalog struct {
+	recs          map[cid.Cid]stripecmds.Record
+	mu            sync.Mutex
+	inFlight, max int
+}
+
+func (c *slowCatalog) Get(_ context.Context, _ did.DID, k cid.Cid, out any) error {
+	c.mu.Lock()
+	c.inFlight++
+	c.max = max(c.max, c.inFlight)
+	c.mu.Unlock()
+	time.Sleep(20 * time.Millisecond)
+	c.mu.Lock()
+	c.inFlight--
+	c.mu.Unlock()
+	var buf bytes.Buffer
+	if err := c.recs[k].MarshalCBOR(&buf); err != nil {
+		return err
+	}
+	return out.(interface{ UnmarshalCBOR(io.Reader) error }).UnmarshalCBOR(&buf)
+}
+
+func TestStripeRecordsLoadSeveralAtOnce(t *testing.T) {
+	cat := &slowCatalog{recs: map[cid.Cid]stripecmds.Record{}}
+	var digests []multihash.Multihash
+	for i := range 4 {
+		d, err := multihash.Sum([]byte{byte(i)}, multihash.SHA2_256, -1)
+		require.NoError(t, err)
+		rec := stripecmds.Record{RecordUnion: stripecmds.RecordUnion{Copies: &stripecmds.CopiesStripe{Size: 1, Digest: d, Copies: 3}}}
+		s, err := rec.Link()
+		require.NoError(t, err)
+		cat.recs[s] = rec
+		digests = append(digests, s.Hash())
+	}
+
+	recs := catalogRecords(cat, testutil.RandomDID(t))
+	require.NoError(t, recs.load(context.Background(), digests))
+
+	require.Greater(t, cat.max, 1, "records loaded at once")
+	for _, d := range digests {
+		_, ok := recs.known[string(d)]
+		require.True(t, ok, "record of %s loaded", msbucket.StripeLink(d))
 	}
 }

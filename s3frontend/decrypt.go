@@ -167,6 +167,8 @@ func (o *decryptingOpener) prefetch(ctx context.Context, off int64) error {
 		if locs, err = o.b.locations.GetLocations(ctx, o.space, covered); err != nil {
 			return fmt.Errorf("s3frontend: encrypted blob locations: %w", err)
 		}
+	} else if err := o.stripes.load(ctx, covered); err != nil {
+		return err
 	}
 	for _, d := range covered {
 		p, ok := params[string(d)]
