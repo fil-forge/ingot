@@ -154,7 +154,7 @@ func TestForgeReadsTheNextCopyWhenANodeFails(t *testing.T) {
 }
 
 func TestForgeStartsAtTheLocationTheOffsetNames(t *testing.T) {
-	for offset, want := range map[int]string{0: "copy a", 1: "copy b", 2: "copy a", 3: "copy b"} {
+	for offset, want := range map[int]string{0: "copy a", 1: "copy b", 2: "copy a", 3: "copy b", -1: "copy b"} {
 		t.Run(fmt.Sprintf("offset %d", offset), func(t *testing.T) {
 			f, _, _ := newCopiesForge(t, map[string]any{
 				"http://node-a/blob": "copy a",

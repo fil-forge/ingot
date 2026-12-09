@@ -182,7 +182,7 @@ func (f *Forge) doRetrieve(ctx context.Context, space did.DID, digest mh.Multiha
 	// are its locations. A node that answers that it does not hold the blob
 	// is invalidated.
 	if n, _ := ctx.Value(locationOffsetKey{}).(int); n%len(locations) != 0 {
-		n %= len(locations)
+		n = (n%len(locations) + len(locations)) % len(locations)
 		locations = append(locations[n:len(locations):len(locations)], locations[:n]...)
 	}
 	var errs []error
