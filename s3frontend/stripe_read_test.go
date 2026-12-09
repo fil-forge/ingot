@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -371,6 +373,16 @@ func TestGetObjectReadsAStripeOfCopiesFromAnotherCopyWhenOneSendsWrongBytes(t *t
 	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
 }
 
+func TestGetObjectAnswersServiceUnavailableWhenEveryCopySendsWrongBytes(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	putObjV(t, b, "any-key", testBody(70_000))
+	nodes.sendWrongFrom(nodes.sent()[0].digests(t)[0], math.MaxInt)
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.Equal(t, errServiceUnavailable, err)
+}
+
 func TestGetObjectAnswersServiceUnavailableWhenMoreThanMPiecesSendWrongBytes(t *testing.T) {
 	b, _, nodes := newStripeBackend(t)
 	_, pieces := codedPieces(t, b, nodes)
@@ -389,4 +401,43 @@ func setPieceStallTimeout(t *testing.T, d time.Duration) {
 	old := pieceStallTimeout
 	pieceStallTimeout = d
 	t.Cleanup(func() { pieceStallTimeout = old })
+}
+
+// endlessPiece serves a piece that never ends, whatever range is asked for.
+type endlessPiece struct{}
+
+func (endlessPiece) OpenBlob(context.Context, did.DID, multihash.Multihash) (io.ReadCloser, error) {
+	return io.NopCloser(iotest.OneByteReader(endless{})), nil
+}
+
+func (p endlessPiece) OpenBlobRange(ctx context.Context, space did.DID, d multihash.Multihash, _, _ int64) (io.ReadCloser, error) {
+	return p.OpenBlob(ctx, space, d)
+}
+
+type endless struct{}
+
+func (endless) Read(p []byte) (int, error) { return len(p), nil }
+
+func TestPieceCheckStopsAtThePieceSizeWhenTheNodeSendsMore(t *testing.T) {
+	o := &decryptingOpener{read: endlessPiece{}}
+	piece, err := multihash.Sum([]byte("any-piece"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	done := make(chan bool)
+
+	go func() { done <- o.pieceMatches(context.Background(), testutil.RandomDID(t), piece, 9) }()
+
+	select {
+	case matched := <-done:
+		require.False(t, matched, "a piece longer than its size matches")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check is still reading a piece longer than its size")
+	}
+}
+
+func TestPieceCheckLeavesOutAPieceItCannotRead(t *testing.T) {
+	o := &decryptingOpener{read: newStripeNodes()}
+	piece, err := multihash.Sum([]byte("any-piece"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+
+	require.False(t, o.pieceMatches(context.Background(), testutil.RandomDID(t), piece, 9))
 }

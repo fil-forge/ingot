@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 
@@ -88,7 +89,7 @@ func (o *decryptingOpener) findWrongPieces(ctx context.Context, space did.DID, r
 			}
 			return true, nil
 		}
-		return false, nil
+		return false, fmt.Errorf("%w: every copy of stripe %s sent wrong bytes", errStripeUnreadable, msbucket.StripeLink(ref.Digest))
 	}
 	layout, err := erasure.NewLayout(rs.Size, rs.K, uint64(len(rs.Pieces))-rs.K, rs.CellSize)
 	if err != nil {
@@ -135,8 +136,8 @@ func (o *decryptingOpener) decrypts(ctx context.Context, space did.DID, ref msbu
 }
 
 // pieceMatches reports whether the whole piece, size bytes, hashes to its
-// digest. A piece that cannot be read, or stalls, matches: the stripe's
-// reader reads around it.
+// digest. A piece that cannot be read, or stalls, does not: it is left out
+// as a wrong one is.
 func (o *decryptingOpener) pieceMatches(ctx context.Context, space did.DID, piece multihash.Multihash, size int64) bool {
 	dec, err := multihash.Decode(piece)
 	if err != nil {
@@ -144,9 +145,11 @@ func (o *decryptingOpener) pieceMatches(ctx context.Context, space did.DID, piec
 	}
 	rc, err := openGuarded(ctx, o.read, space, piece, 0, size-1, 0)
 	if err != nil {
-		return true
+		return false
 	}
 	defer rc.Close()
-	sum, err := multihash.SumStream(rc, dec.Code, -1)
-	return err != nil || bytes.Equal(sum, piece)
+	// One byte past the size is enough to tell a node that sends more.
+	lr := &io.LimitedReader{R: rc, N: size + 1}
+	sum, err := multihash.SumStream(lr, dec.Code, -1)
+	return err == nil && lr.N == 1 && bytes.Equal(sum, piece)
 }

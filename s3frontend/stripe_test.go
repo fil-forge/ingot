@@ -55,8 +55,9 @@ type stripeNodes struct {
 	// refused counts the opens of a piece still to be refused.
 	refused map[string]int
 	stalled map[string]bool
-	// wrong are the pieces the nodes send with their bytes flipped.
-	wrong map[string]bool
+	// wrong counts, for each piece the nodes send with its bytes flipped,
+	// the locations that do, from the first.
+	wrong map[string]int
 	// open counts the piece reads opened and not yet closed.
 	open int
 	// startErr and concludeErr, when set, are the answers to a /stripe/add
@@ -77,7 +78,7 @@ type sentSlot struct {
 }
 
 func newStripeNodes() *stripeNodes {
-	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, stalled: map[string]bool{}, refused: map[string]int{}, wrong: map[string]bool{}}
+	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, stalled: map[string]bool{}, refused: map[string]int{}, wrong: map[string]int{}}
 }
 
 func (n *stripeNodes) StartBlob(ctx context.Context, space did.DID, size int64) (uploader.StreamedBlob, error) {
@@ -216,8 +217,7 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 		sum := sha256.Sum256(sl.data)
 		if d, _ := multihash.Encode(sum[:], multihash.SHA2_256); bytes.Equal(d, digest) {
 			var r io.Reader = bytes.NewReader(sl.data)
-			// A wrong piece is the first copy's, as a stalled one is.
-			if n.wrong[string(digest)] && blockstore.LocationOffset(ctx) == 0 {
+			if blockstore.LocationOffset(ctx) < n.wrong[string(digest)] {
 				flipped := bytes.Clone(sl.data)
 				// A pattern of the piece's own, so that wrong pieces do not
 				// cancel out when parity is decoded from them.
@@ -279,12 +279,16 @@ func (n *stripeNodes) refuse(digest []byte, times int) {
 	n.refused[string(digest)] = times
 }
 
-// sendWrong makes the nodes send the piece with the given digest with its
-// bytes flipped.
-func (n *stripeNodes) sendWrong(digest []byte) {
+// sendWrong makes the piece with the given digest's first location send its
+// bytes flipped, as a stalled piece's first location stalls.
+func (n *stripeNodes) sendWrong(digest []byte) { n.sendWrongFrom(digest, 1) }
+
+// sendWrongFrom makes the first locations of the piece with the given digest
+// send its bytes flipped.
+func (n *stripeNodes) sendWrongFrom(digest []byte, locations int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.wrong[string(digest)] = true
+	n.wrong[string(digest)] = locations
 }
 
 // stall makes the reads of the piece with the given digest never answer.

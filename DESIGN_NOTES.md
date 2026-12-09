@@ -99,9 +99,11 @@ again starts at the next location (`blockstore.WithLocationOffset`).
 A piece that sends wrong bytes is found by the chunk that fails
 authentication (`s3frontend/stripe_check.go`): the chunk is decrypted again
 with each piece left out in turn, and when none of those decrypts, every
-whole piece is hashed against its digest in the record. The pieces found
+whole piece is hashed against its digest in the record; a piece that
+cannot be read whole is left out with the ones that fail. The pieces found
 are read around for the rest of the body. A copy that sends wrong bytes is
-read past to the next copy. Ranges of pieces have no check of their own, so
+read past to the next copy, and when every copy does, the read fails as a
+stripe with fewer than k pieces does. Ranges of pieces have no check of their own, so
 a body stored as received that sends wrong bytes is served as sent.
 
 A commit's arguments are declarative: the bucket and an ordered list of key
