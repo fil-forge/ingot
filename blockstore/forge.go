@@ -180,7 +180,7 @@ func (f *Forge) doRetrieve(ctx context.Context, space did.DID, digest mh.Multiha
 	// Each location, and each of its URLs, is tried in turn, from the one
 	// the ctx's location offset names: the copies of a blob stored as copies
 	// are its locations. A node that answers that it does not hold the blob
-	// is forgotten.
+	// is invalidated.
 	if n, _ := ctx.Value(locationOffsetKey{}).(int); n%len(locations) != 0 {
 		n %= len(locations)
 		locations = append(locations[n:len(locations):len(locations)], locations[:n]...)
@@ -201,7 +201,7 @@ func (f *Forge) doRetrieve(ctx context.Context, space did.DID, digest mh.Multiha
 				return nil, 0, errors.Join(errs...)
 			}
 			if isNotAllocated(err) {
-				f.forget(ctx, space, loc)
+				f.invalidate(ctx, space, loc)
 			}
 		}
 	}
@@ -226,14 +226,14 @@ func isNotAllocated(err error) bool {
 	return errors.As(err, &named) && named.Name() == notAllocated
 }
 
-// forget has the locator forget loc's node, when it can.
-func (f *Forge) forget(ctx context.Context, space did.DID, loc locator.Location) {
-	fg, ok := f.locator.(locator.Forgetter)
+// invalidate has the locator invalidate loc's node, when it can.
+func (f *Forge) invalidate(ctx context.Context, space did.DID, loc locator.Location) {
+	fg, ok := f.locator.(locator.LocationInvalidator)
 	if !ok {
 		return
 	}
-	if err := fg.Forget(ctx, space, loc.Commitment.Content, loc.Commitment.Node); err != nil {
-		f.logger.Warn("forge: forget a location", zap.Stringer("node", loc.Commitment.Node), zap.Error(err))
+	if err := fg.InvalidateLocation(ctx, space, loc.Commitment.Content, loc.Commitment.Node); err != nil {
+		f.logger.Warn("forge: invalidate a location", zap.Stringer("node", loc.Commitment.Node), zap.Error(err))
 	}
 }
 

@@ -79,16 +79,16 @@ func (r *Postgres) PutStripePieces(ctx context.Context, space did.DID, stripe mu
 	return nil
 }
 
-// ForgetPieceLocation forgets that provider holds the pieces of space with
+// InvalidatePieceLocation records that provider no longer holds the pieces of space with
 // digest, after the node answered that it does not. A read then tries the
 // other locations first and finds none of them on that node.
-func (r *Postgres) ForgetPieceLocation(ctx context.Context, space did.DID, digest multihash.Multihash, provider string) error {
+func (r *Postgres) InvalidatePieceLocation(ctx context.Context, space did.DID, digest multihash.Multihash, provider string) error {
 	_, err := r.pool.Exec(ctx,
 		`UPDATE ingot.stripe_pieces SET provider = '', url = ''
 		  WHERE space = $1 AND digest = $2 AND provider = $3`,
 		space, []byte(digest), provider)
 	if err != nil {
-		return fmt.Errorf("registry: forget piece location: %w", err)
+		return fmt.Errorf("registry: invalidate piece location: %w", err)
 	}
 	return nil
 }
