@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 
 	"github.com/fil-forge/libforge/blobindex"
 	"github.com/fil-forge/libforge/commands"
@@ -164,17 +165,22 @@ func (l *LocalLocator) locateIn(ctx context.Context, space did.DID, digest mh.Mu
 
 // withCopies is a whole blob's location followed by those of its other
 // copies, which a blob stored as a stripe of copies has as pieces. The
-// copies take the blob's size, which their rows do not hold.
+// copies take the blob's size, which their rows do not hold. When the blob
+// has copies and none is at the blob's own location, that copy was
+// forgotten (Forget keeps the blob's row for its size), so it is left out.
 func (l *LocalLocator) withCopies(ctx context.Context, space did.DID, bl *BlobLocation) ([]locator.Location, error) {
-	first, err := blobLocationToLocation(space, bl.Digest, bl)
-	if err != nil {
-		return nil, err
-	}
 	copies, err := l.pieces.PieceLocations(ctx, space, bl.Digest)
 	if err != nil {
 		return nil, fmt.Errorf("local locator: get copy locations: %w", err)
 	}
-	out := []locator.Location{first}
+	var out []locator.Location
+	if len(copies) == 0 || slices.ContainsFunc(copies, func(c BlobLocation) bool { return c.URL == bl.URL }) {
+		first, err := blobLocationToLocation(space, bl.Digest, bl)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, first)
+	}
 	for _, c := range copies {
 		if c.URL == bl.URL {
 			continue
