@@ -207,9 +207,9 @@ type Config struct {
 	RegionKey RegionKeyConfig `mapstructure:"regionkey" yaml:"regionkey"`
 
 	// TenantKey configures resolution of the tenant wrap key (tenantkey): the
-	// X25519 key, published in each tenant's did:plc document, that every
-	// stored object is encrypted to as the FEE tenant recipient. Required:
-	// writes fail without a recipient.
+	// key (X25519, or hybrid MLKEM1024-P384), published in each tenant's
+	// did:plc document, that every stored object is encrypted to as the FEE
+	// tenant recipient. Required: writes fail without a recipient.
 	TenantKey TenantKeyConfig `mapstructure:"tenantkey" yaml:"tenantkey"`
 
 	// Encryption sets which bucket encryption modes a tenant may select
@@ -462,6 +462,12 @@ type TenantKeyConfig struct {
 	// directory traffic on the write path and how long a wrap-key rotation
 	// goes unseen. Empty means "10m".
 	CacheTTL string `mapstructure:"cache_ttl" yaml:"cache_ttl"`
+	// RequireHybrid refuses writes for a tenant whose wrap key is not the
+	// hybrid post-quantum MLKEM1024-P384 key: such a write fails closed
+	// (tenantkey.ErrNotHybrid) instead of encrypting to an X25519 key. The
+	// client sees a generic S3 InternalError; the audit log names the cause.
+	// Off by default, while tenants still hold X25519 keys.
+	RequireHybrid bool `mapstructure:"require_hybrid" yaml:"require_hybrid"`
 }
 
 // DefaultTenantKeyCacheTTL is the tenant document cache TTL when
@@ -633,9 +639,10 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxBlobSize > 0 {
 		// What ships to piri is the FEE envelope, not the plaintext: per-chunk
-		// GCM tags plus the COSE header (budgeted generously). Fail at startup
-		// rather than at the first PUT's BlobSizeLimitExceeded.
-		const envelopeHeaderBudget = 1024
+		// GCM tags plus the COSE header (budgeted generously: a hybrid HPKE
+		// recipient's header is ~1.9 KB). Fail at startup rather than at the
+		// first PUT's BlobSizeLimitExceeded.
+		const envelopeHeaderBudget = 8 << 10
 		if enc := aesstream.EncryptedSize(c.MaxBlobSize, aesstream.DefaultChunkSize) + envelopeHeaderBudget; enc > blobcmds.MaxBlobSize {
 			errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: its encrypted envelope (~%d bytes) exceeds the %d-byte network blob ceiling (the piece cap of a default-configured piri) — use at most the default %d, or raise every piri in the region above piri's default piece size", c.MaxBlobSize, enc, int64(blobcmds.MaxBlobSize), bucket.DefaultMaxBlobSize))
 		}

@@ -84,12 +84,19 @@ and the cache stores, under its **ciphertext** digest. The CEK is wrapped
 twice. The region wrap (`regionkey.Provider`, bound to (space, digest)) goes
 into the blob's `blob_encryption_params` row before any manifest can
 reference the digest; every read uses it. The tenant wrap is the envelope's
-single COSE recipient: ECDH-ES+A256KW to the tenant's X25519 wrap key,
-which Hilt publishes in the tenant's did:plc document at the `#wrap`
-verification method. The recipient kid is the key's fingerprint (its
-Multikey string), so the envelope names the exact key it was wrapped to and
-the tenant's private key alone recovers the plaintext, with no region and no
-database involved. The write path learns the tenant from Hilt's authorize
+single COSE recipient, to the wrap key Hilt publishes in the tenant's
+did:plc document at the `#wrap` verification method. The key's multicodec
+picks the recipient: an X25519 key (`x25519-pub`) gets ECDH-ES+A256KW, with
+the key's Multikey string as kid; the hybrid post-quantum key (HPKE
+MLKEM1024-P384, private-use multicodec 0x300000) gets go-fee's HPKE
+recipient, with kid the base58btc sha2-256 multihash of KEM ID 0x0051 and
+the key bytes. The envelope never carries both: an X25519 recipient beside
+the hybrid one would wrap the same CEK. With `tenantkey.require_hybrid` set,
+a tenant whose key is still X25519 has its writes refused. Either way the
+envelope names the exact key it was wrapped to and the tenant's private key
+alone recovers the plaintext, with no region and no database involved. Each
+write counts its key type in `ingot.encryption.tenant_recipients`.
+The write path learns the tenant from Hilt's authorize
 response (`AuthorizeOK.Tenant`, cached per access key for the local fast
 path) and resolves its wrap key through `tenantkey` (PLC resolver, cached
 for `tenantkey.cache_ttl`); a write that cannot obtain the recipient fails.

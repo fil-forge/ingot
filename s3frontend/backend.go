@@ -141,7 +141,9 @@ type Backend struct {
 	// tenantKeys yields the tenant wrap key each write encrypts to (the FEE
 	// tenant recipient). Writes fail without it.
 	tenantKeys tenantkey.Source
-	logger     *zap.Logger
+	// recipientWrites counts encrypted body writes by wrap key type.
+	recipientWrites metric.Int64Counter
+	logger          *zap.Logger
 
 	maxBlobSize         int64
 	allowNoneEncryption bool
@@ -208,9 +210,10 @@ type Deps struct {
 	// development) is configuration, but bucket encryption is not optional.
 	EncParams  registry.EncryptionParamsStore
 	RegionKeys regionkey.Provider
-	// TenantKeys resolves the requesting tenant's wrap key: the X25519
-	// public key every stored object is encrypted to as a COSE recipient (the
-	// encryption RFC's insurance copy, recoverable without the region).
+	// TenantKeys resolves the requesting tenant's wrap key: the public key
+	// (X25519, or hybrid MLKEM1024-P384) every stored object is encrypted to
+	// as a COSE recipient (the encryption RFC's insurance copy, recoverable
+	// without the region).
 	// Required: a write that cannot obtain it fails.
 	TenantKeys tenantkey.Source
 
@@ -357,6 +360,7 @@ func New(d Deps) (*Backend, error) {
 	b.bucketGauges = newBucketGauges(mp, b, logger)
 	b.catalogGauges = newCatalogUsageGauges(mp, b, logger)
 	b.transferMetrics = newTransferMetrics(mp, logger)
+	b.recipientWrites = newRecipientWrites(mp, logger)
 	var err error
 	b.shards, err = shardqueue.New(d.Tasks, shardqueue.Deps{Cache: d.Cache, Intents: d.Intents, TTL: d.CacheTTL, Removed: b.cacheRemoved, Logger: logger})
 	if err == nil {

@@ -17,8 +17,11 @@ import (
 // accepts in one piece) for encryption framing: what leaves the chunker is
 // plaintext, but what ships to piri is the FEE envelope — one 16-byte GCM
 // tag per 256 KiB aesstream chunk (~16 KiB at this blob size) plus a
-// ~211-byte single-recipient COSE header. 32 KiB is ~2× the actual
-// overhead; TestDefaultMaxBlobSizeFitsPiri pins that the sum really fits.
+// single-recipient COSE header: ~220 bytes for an X25519 (ECDH-ES)
+// recipient, ~1.9 KB for a hybrid MLKEM1024-P384 (HPKE) one, whose
+// encapsulated key alone is 1665 bytes. 32 KiB is ~1.8× the larger
+// overhead; TestDefaultMaxBlobSizeFitsPiri pins that the sum, with an 8 KiB
+// header budget, really fits.
 const envelopeAllowance int64 = 32 << 10
 
 // DefaultMaxBlobSize is the blob ceiling used when callers don't supply one:

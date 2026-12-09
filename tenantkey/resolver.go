@@ -2,7 +2,6 @@ package tenantkey
 
 import (
 	"context"
-	"crypto/ecdh"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -41,32 +40,32 @@ func NewPLCResolver(endpoint url.URL, ttl time.Duration, transport http.RoundTri
 
 // WrapKey resolves tenant's DID document and returns its current wrap key:
 // the "#wrap" verification method, which must be a valid (unexpired,
-// unrevoked) X25519 Multikey. The kid is the key's canonical fingerprint,
+// unrevoked) Multikey holding an X25519 or MLKEM1024-P384 key. The kid is
 // derived from the key bytes rather than copied from the document.
-func (r *Resolver) WrapKey(ctx context.Context, tenant did.DID) (string, *ecdh.PublicKey, error) {
+func (r *Resolver) WrapKey(ctx context.Context, tenant did.DID) (Key, error) {
 	doc, err := r.docs.Resolve(ctx, tenant)
 	if err != nil {
-		return "", nil, fmt.Errorf("tenantkey: resolve %s: %w", tenant, err)
+		return Key{}, fmt.Errorf("tenantkey: resolve %s: %w", tenant, err)
 	}
 	vm, ok := wrapMethod(doc)
 	if !ok {
-		return "", nil, fmt.Errorf("%w: %s has no #%s verification method", ErrNoWrapKey, tenant, WrapFragment)
+		return Key{}, fmt.Errorf("%w: %s has no #%s verification method", ErrNoWrapKey, tenant, WrapFragment)
 	}
 	if !vm.ValidAt(r.now()) {
-		return "", nil, fmt.Errorf("%w: %s is expired or revoked", ErrNoWrapKey, vm.ID)
+		return Key{}, fmt.Errorf("%w: %s is expired or revoked", ErrNoWrapKey, vm.ID)
 	}
 	if vm.Type != did.MultikeyVerificationMethodType {
-		return "", nil, fmt.Errorf("%w: %s has type %q", ErrNotX25519, vm.ID, vm.Type)
+		return Key{}, fmt.Errorf("%w: %s has type %q", ErrBadWrapKey, vm.ID, vm.Type)
 	}
 	mb, _ := vm.Material[did.MultikeyPublicKeyMultibaseProp].(string)
 	if mb == "" {
-		return "", nil, fmt.Errorf("%w: %s has no %s", ErrNotX25519, vm.ID, did.MultikeyPublicKeyMultibaseProp)
+		return Key{}, fmt.Errorf("%w: %s has no %s", ErrBadWrapKey, vm.ID, did.MultikeyPublicKeyMultibaseProp)
 	}
-	pub, err := DecodePublicKey(mb)
+	k, err := DecodeKey(mb)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s: %w", vm.ID, err)
+		return Key{}, fmt.Errorf("%s: %w", vm.ID, err)
 	}
-	return EncodePublicKey(pub), pub, nil
+	return k, nil
 }
 
 // wrapMethod finds the verification method at WrapFragment. Method ids are

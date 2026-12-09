@@ -23,13 +23,14 @@ import (
 
 // TestDefaultMaxBlobSizeFitsPiri pins DefaultMaxBlobSize's derivation: the
 // FEE envelope of a max-size plaintext blob (ciphertext with per-chunk GCM
-// tags, plus a generous COSE-header budget — a single-recipient header is a
-// few hundred bytes) must fit the network blob ceiling (libforge
-// blob.MaxBlobSize, the most raw bytes a default-configured piri accepts).
+// tags, plus a generous COSE-header budget — a single-recipient header is
+// ~220 bytes for X25519 and ~1.9 KB for the hybrid HPKE recipient) must fit
+// the network blob ceiling (libforge blob.MaxBlobSize, the most raw bytes a
+// default-configured piri accepts).
 // Guards against the formula drifting (e.g. a larger header, or a second
 // recipient).
 func TestDefaultMaxBlobSizeFitsPiri(t *testing.T) {
-	const headerBudget = 1024
+	const headerBudget = 8 << 10
 	enc := aesstream.EncryptedSize(DefaultMaxBlobSize, aesstream.DefaultChunkSize) + headerBudget
 	require.LessOrEqual(t, enc, int64(blobcmds.MaxBlobSize), "DefaultMaxBlobSize %d: envelope %d exceeds the network blob ceiling %d", DefaultMaxBlobSize, enc, int64(blobcmds.MaxBlobSize))
 	// And the allowance is not vacuous: a split at a round 256 MiB — over
