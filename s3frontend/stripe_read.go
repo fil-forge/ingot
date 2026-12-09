@@ -195,7 +195,9 @@ func (r *codedStripeReader) openPieces(ranges map[int]erasure.Range) (map[int]io
 	var wg sync.WaitGroup
 	for slot, rg := range ranges {
 		if rg.Length == 0 {
+			mu.Lock()
 			readers[slot] = nil
+			mu.Unlock()
 			continue
 		}
 		attempt := 0

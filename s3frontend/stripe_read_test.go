@@ -127,6 +127,26 @@ func TestGetObjectReadsABodyStoredAsStripes(t *testing.T) {
 	}
 }
 
+// A range inside one data piece opens that piece and reads the others as
+// empty, which the race detector checks while the opens run in parallel.
+func TestGetObjectReadsARangeInsideOneDataPiece(t *testing.T) {
+	for _, plaintext := range []bool{false, true} {
+		t.Run(fmt.Sprintf("plaintext %v", plaintext), func(t *testing.T) {
+			b, _, _ := newStripeBackend(t)
+			if plaintext {
+				setNone(t, b)
+			}
+			body := codedBody()
+			putObjV(t, b, "any-key", body)
+
+			for _, start := range []int{10, len(body) - 100} {
+				got := getRange(t, b, "any-key", fmt.Sprintf("bytes=%d-%d", start, start+20))
+				require.True(t, bytes.Equal(body[start:start+21], got), "bytes=%d-%d differs from the bytes stored", start, start+20)
+			}
+		})
+	}
+}
+
 func TestCopyObjectCopiesASourceStoredAsStripes(t *testing.T) {
 	for name, algo := range map[string]types.ChecksumAlgorithm{
 		"pinning its body": "",
