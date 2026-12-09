@@ -35,10 +35,10 @@ type PieceReader interface {
 	PieceLocations(ctx context.Context, space did.DID, digest mh.Multihash) ([]BlobLocation, error)
 }
 
-// PieceForgetter forgets a node's location of a piece once the node has
-// answered that it does not hold it. *Postgres satisfies it.
-type PieceForgetter interface {
-	ForgetPieceLocation(ctx context.Context, space did.DID, digest mh.Multihash, provider string) error
+// PieceLocationInvalidator invalidates a node's location of a piece once the
+// node has answered that it does not hold it. *Postgres satisfies it.
+type PieceLocationInvalidator interface {
+	InvalidatePieceLocation(ctx context.Context, space did.DID, digest mh.Multihash, provider string) error
 }
 
 // pieceSizeUnknown is the size of a piece's location: a piece's row holds
@@ -80,8 +80,8 @@ func NewLocalLocator(locations LocationReader, inclusions InclusionReader, piece
 }
 
 var (
-	_ locator.Locator   = (*LocalLocator)(nil)
-	_ locator.Forgetter = (*LocalLocator)(nil)
+	_ locator.Locator             = (*LocalLocator)(nil)
+	_ locator.LocationInvalidator = (*LocalLocator)(nil)
 )
 
 // Locate returns the recorded location(s) of digest across the given spaces,
@@ -167,7 +167,7 @@ func (l *LocalLocator) locateIn(ctx context.Context, space did.DID, digest mh.Mu
 // copies, which a blob stored as a stripe of copies has as pieces. The
 // copies take the blob's size, which their rows do not hold. When the blob
 // has copies and none is at the blob's own location, that copy was
-// forgotten (Forget keeps the blob's row for its size), so it is left out.
+// invalidated (InvalidateLocation keeps the blob's row for its size), so it is left out.
 func (l *LocalLocator) withCopies(ctx context.Context, space did.DID, bl *BlobLocation) ([]locator.Location, error) {
 	copies, err := l.pieces.PieceLocations(ctx, space, bl.Digest)
 	if err != nil {
@@ -195,15 +195,15 @@ func (l *LocalLocator) withCopies(ctx context.Context, space did.DID, bl *BlobLo
 	return out, nil
 }
 
-// Forget forgets that node holds digest in space, when the locator was built
-// with a PieceForgetter. Only a piece's location is forgotten: a whole
-// blob's row also holds its size, which later reads and DeleteBucket need.
-func (l *LocalLocator) Forget(ctx context.Context, space did.DID, digest mh.Multihash, node did.DID) error {
-	f, ok := l.pieces.(PieceForgetter)
+// InvalidateLocation invalidates node's location of digest in space, when the
+// locator was built with a PieceLocationInvalidator. Only a piece's location
+// is invalidated: a whole blob's row also holds its size, which later reads and DeleteBucket need.
+func (l *LocalLocator) InvalidateLocation(ctx context.Context, space did.DID, digest mh.Multihash, node did.DID) error {
+	f, ok := l.pieces.(PieceLocationInvalidator)
 	if !ok {
 		return nil
 	}
-	return f.ForgetPieceLocation(ctx, space, digest, node.String())
+	return f.InvalidatePieceLocation(ctx, space, digest, node.String())
 }
 
 // LocateMany resolves several digests; digests with no recorded location are
