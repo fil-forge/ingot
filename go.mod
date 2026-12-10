@@ -18,7 +18,7 @@ require (
 	github.com/fil-forge/swarf v0.0.1-0.20261201153232-4b46b3dc2949
 	github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66
 	github.com/fil-forge/versitygw v0.0.0-20261203095623-df122914f86c
-	github.com/filecoin-project/go-fee v0.3.1
+	github.com/filecoin-project/go-fee v0.3.2-0.20261210042836-9b403aee84c4
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7

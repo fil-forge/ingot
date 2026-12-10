@@ -291,7 +291,7 @@ sequenceDiagram
     B->>R: reg.Get(bucket), precondition pre-check
     B->>B: tenant recipient: resolve the tenant's #35;wrap key<br/>(tenant DID from the request, did:plc doc via the cached PLC resolver)#59;<br/>no recipient → the write fails
     loop SplitSizedBody: each plaintext piece of min(max_blob_size, remaining) bytes
-        B->>B: fresh CEK → FEE envelope (COSE_Encrypt, AES-256-GCM STREAM,<br/>one recipient: ECDH-ES+A256KW to the tenant wrap key)#59;<br/>its length is known from the header + plaintext length
+        B->>B: fresh CEK → FEE envelope (COSE_Encrypt, AES-256-GCM STREAM,<br/>one recipient: ECDH-ES+A256KW to an X25519 wrap key,<br/>or HPKE to a hybrid MLKEM1024-P384 one)#59;<br/>its length is known from the header + plaintext length
         B->>U: /blob/add (digestCode sha2-256, envelope size, random nonce)
         U-->>B: allocation address, put and accept tasks
         par
@@ -341,7 +341,8 @@ sequenceDiagram
   plaintext values; `upload_intents.Size` and `blob_locations.Size` are
   stored (envelope) sizes.
 - The envelope's one COSE recipient is the tenant wrap key (kid = the key's
-  fingerprint), the RFC's insurance copy: the tenant's private key alone
+  fingerprint for X25519, a sha2-256 multihash of the key for the hybrid
+  MLKEM1024-P384 key), the RFC's insurance copy: the tenant's private key alone
   recovers the plaintext. The IAM layer stashes the tenant DID from Hilt's
   authorize response on the request; `tenantkey` resolves the `#wrap` key
   from the tenant's did:plc document.

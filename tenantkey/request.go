@@ -2,7 +2,6 @@ package tenantkey
 
 import (
 	"context"
-	"crypto/ecdh"
 
 	"github.com/fil-forge/ingot/internal/reqscope"
 )
@@ -24,10 +23,10 @@ func NewRequestSource(res *Resolver) *RequestSource {
 }
 
 // WrapKey implements Source.
-func (s *RequestSource) WrapKey(ctx context.Context) (string, *ecdh.PublicKey, error) {
+func (s *RequestSource) WrapKey(ctx context.Context) (Key, error) {
 	tenant, ok := reqscope.Tenant(ctx)
 	if !ok {
-		return "", nil, ErrNoTenant
+		return Key{}, ErrNoTenant
 	}
 	return s.res.WrapKey(ctx, tenant)
 }

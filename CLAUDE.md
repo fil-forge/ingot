@@ -279,7 +279,9 @@ Internal:
   development), selected by `regionkey.provider`.
 - **`tenantkey/`** — resolves a tenant's wrap key, the FEE tenant recipient,
   from its did:plc document (`tenantkey.plc_directory_url`, cached for
-  `tenantkey.cache_ttl`).
+  `tenantkey.cache_ttl`): X25519 (ECDH-ES recipient) or hybrid
+  MLKEM1024-P384 (HPKE recipient), told apart by multicodec;
+  `tenantkey.require_hybrid` refuses writes for tenants still on X25519.
 - **`blake3tree/`** — the BLAKE3 Merkle-tree material of a body: the
   whole-object digest (the `x-cid` header), the block-aligned block chaining
   values the manifest records for verifying ranged reads, and the aligned
@@ -433,7 +435,8 @@ only: a loopback host:port for the `/debug/pprof/` listener, empty → off),
 the key is wrapped with), `RegionKey` (`provider`: `openbao` with
 `openbao.{address,token,mount,key}`, mount default `transit`, or
 `inprocess` with `inprocess.{kek,version}`, version default `v1`),
-`TenantKey` (`plc_directory_url`, required; `cache_ttl`, default 10m) and
+`TenantKey` (`plc_directory_url`, required; `cache_ttl`, default 10m;
+`require_hybrid`, default false) and
 `Encryption.AllowNone` (lets PutBucketEncryption choose `none`).
 `Config.ServerConfig()` is the single mapping site; `Config.Validate` checks
 the daemon's required fields. The listener always serves the agent's DID

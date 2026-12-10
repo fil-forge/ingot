@@ -8,11 +8,16 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/filecoin-project/go-fee"
 	"github.com/multiformats/go-multihash"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/regionkey"
 	"github.com/fil-forge/ingot/registry"
+	"github.com/fil-forge/ingot/tenantkey"
 	"github.com/fil-forge/ingot/uploader"
 )
 
@@ -24,15 +29,19 @@ import (
 // through FEE into a COSE envelope, the envelope stored under its
 // CIPHERTEXT digest, and the CEK wrapped twice — by the region key provider,
 // bound to (space, digest), into the blob's blob_encryption_params row (the
-// wrap every read uses), and to the tenant's X25519 wrap key as the
-// envelope's single COSE recipient (the insurance copy: recoverable from the
-// envelope alone with the tenant's private key, no region involved).
+// wrap every read uses), and to the tenant's wrap key as the envelope's
+// single COSE recipient (the insurance copy: recoverable from the envelope
+// alone with the tenant's private key, no region involved).
 //
 // The tenant recipient is resolved once per request (tenantkey.Source),
 // before any plaintext is stored, and a request that cannot obtain it
 // fails: a region-only wrap is the backstop-less design the RFC rejected.
-// Its kid is the key's fingerprint, so the envelope names the exact key it
-// was wrapped to whatever Hilt's DID document later says.
+// The wrap key's type picks the recipient: an X25519 key gets ECDH-ES+A256KW,
+// the hybrid post-quantum key HPKE MLKEM1024-P384. The envelope carries that
+// one recipient and never both: an X25519 recipient beside the hybrid one
+// would wrap the same CEK, so breaking X25519 would recover it. Its kid
+// names the exact key it was wrapped to, whatever Hilt's DID document later
+// says.
 //
 // A deliberate consequence (per the RFC): content dedup is gone for
 // encrypted bodies. A fresh CEK per encryption event makes every ciphertext
@@ -95,17 +104,49 @@ func newPlainBlobWriter(stream uploader.StreamingBodyUploader, space did.DID) *b
 }
 
 // tenantRecipient resolves the requesting tenant's wrap key and returns it
-// as the envelope recipient for this request's blobs. The error is the
-// write's error: nothing is stored without a recipient.
+// as the envelope recipient for this request's blobs: ECDH-ES for an X25519
+// key, HPKE for the hybrid one. The error is the write's error: nothing is
+// stored without a recipient. The key type is counted, set on the
+// body.write span and logged at debug level, so a stage can see which writes are not
+// yet post-quantum.
 func (b *Backend) tenantRecipient(ctx context.Context) (fee.Recipient, error) {
 	if b.tenantKeys == nil {
 		return nil, errors.New("s3frontend: tenant key source not configured (TenantKeys)")
 	}
-	kid, pub, err := b.tenantKeys.WrapKey(ctx)
+	k, err := b.tenantKeys.WrapKey(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("s3frontend: tenant recipient: %w", err)
 	}
-	return fee.NewECDHESRecipient([]byte(kid), pub), nil
+	var r fee.Recipient
+	switch k.KEM {
+	case tenantkey.KEMX25519:
+		r = fee.NewECDHESRecipient([]byte(k.KID), k.X25519)
+	case tenantkey.KEMMLKEM1024P384:
+		r = fee.NewHPKERecipient([]byte(k.KID), k.Hybrid)
+	default:
+		return nil, fmt.Errorf("s3frontend: tenant recipient: wrap key %s has unknown type %q", k.KID, k.KEM)
+	}
+	kem := attribute.String("kem", string(k.KEM))
+	b.recipientWrites.Add(ctx, 1, metric.WithAttributes(kem))
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String("ingot.tenant_recipient.kem", string(k.KEM)))
+	b.logger.Debug("tenant recipient", zap.String("kem", string(k.KEM)), zap.String("kid", k.KID))
+	return r, nil
+}
+
+// newRecipientWrites creates the counter of encrypted body write attempts by
+// the type of tenant wrap key their recipient used, counted when the
+// recipient is resolved. A failure to create it is
+// logged and leaves a no-op: metrics never stop the backend.
+func newRecipientWrites(mp metric.MeterProvider, logger *zap.Logger) metric.Int64Counter {
+	const name = "ingot.encryption.tenant_recipients"
+	c, err := mp.Meter(meterName).Int64Counter(name,
+		metric.WithDescription("Encrypted body write attempts (PutObject, UploadPart, copies) by the tenant wrap key type their envelope recipient used, by kem: x25519 or mlkem1024-p384"),
+		metric.WithUnit("{write}"))
+	if err != nil {
+		logger.Warn("encryption metric not created", zap.String("metric", name), zap.Error(err))
+		return noop.Int64Counter{}
+	}
+	return c
 }
 
 // record wraps the blob's CEK and keeps its encryption state for splitBody.

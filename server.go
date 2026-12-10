@@ -111,6 +111,8 @@ type ServerDeps struct {
 	RegionKeys regionkey.Provider
 	// TenantKeys resolves the requesting tenant's wrap key: the FEE tenant
 	// recipient every write encrypts to. Required; writes fail without it.
+	// The tenantkey.require_hybrid setting is applied only by Module: a host
+	// that needs the policy wraps its source in tenantkey.RequireHybrid.
 	TenantKeys tenantkey.Source
 
 	// Meta is the persistence backing for log-segment metadata.
