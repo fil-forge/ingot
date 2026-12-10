@@ -199,8 +199,8 @@ github.com/fil-forge/versitygw v0.0.0-20261203095623-df122914f86c h1:6bD0cqDUS8o
 github.com/fil-forge/versitygw v0.0.0-20261203095623-df122914f86c/go.mod h1:oFvGsKIJzgO4HCzJh77HY7nAdfySlFfM3qK32GYcVXc=
 github.com/filecoin-project/go-data-segment v0.0.1 h1:1wmDxOG4ubWQm3ZC1XI5nCon5qgSq7Ra3Rb6Dbu10Gs=
 github.com/filecoin-project/go-data-segment v0.0.1/go.mod h1:H0/NKbsRxmRFBcLibmABv+yFNHdmtl5AyplYLnb0Zv4=
-github.com/filecoin-project/go-fee v0.3.2-0.20261209042435-b3e2fd2f5c98 h1:SG3Kq8AyjfwDhz6pmz8ztoOgDpbkuWQ4IvJhAh7zHAk=
-github.com/filecoin-project/go-fee v0.3.2-0.20261209042435-b3e2fd2f5c98/go.mod h1:Et9pmcBJuS4ynWv74WiiZgWGiNg4/2X85pzY9cIjI1w=
+github.com/filecoin-project/go-fee v0.3.2-0.20261210040747-875af01504f1 h1:aJMhmzNhg0YvkorAm+z0nRMEzkfv4cLV9rZRqfj+OX8=
+github.com/filecoin-project/go-fee v0.3.2-0.20261210040747-875af01504f1/go.mod h1:Et9pmcBJuS4ynWv74WiiZgWGiNg4/2X85pzY9cIjI1w=
 github.com/filecoin-project/go-fil-commcid v0.3.1 h1:4EfxpHSlvtkOqa9weG2Yt5kxFmPib2xU7Uc9Lbqk7fs=
 github.com/filecoin-project/go-fil-commcid v0.3.1/go.mod h1:z7Ssf8d7kspF9QRAVHDbZ+43JK4mkhbGH5lyph1TnKY=
 github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHkI4W8=
