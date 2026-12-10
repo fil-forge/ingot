@@ -135,7 +135,9 @@ exits 2.
 (`auth_service_url`/`_did` plus the `auth_service_proofs` delegation chains
 hilt issues to this agent), a region-key provider (`regionkey.provider`:
 `openbao`, or `inprocess` for development) and the did:plc directory tenant
-wrap keys resolve from (`tenantkey.plc_directory_url`). Every key can also be
+wrap keys resolve from (`tenantkey.plc_directory_url`; set
+`tenantkey.require_hybrid` to refuse writes for a tenant whose wrap key is
+not the hybrid post-quantum one). Every key can also be
 set from the environment as `INGOT_` plus the key, `.` replaced by `_`
 (`INGOT_TENANTKEY_PLC_DIRECTORY_URL`). Tenants, access keys, and buckets are owned by
 [hilt](https://github.com/fil-forge/hilt): it authorizes every S3 request
@@ -274,6 +276,13 @@ as neither:
 | -- | -- |
 | `ingot.s3.object_egress_bytes` | Bytes GetObject sent to clients: those read from the body before it closed, so an abandoned download counts what went out |
 | `ingot.s3.object_ingress_bytes` | Bytes PutObject and UploadPart received, whether or not the write succeeded |
+
+Encrypted body write attempts (PutObject, UploadPart, and copies that
+re-encrypt) are counted in `ingot.encryption.tenant_recipients` by the `kem`
+of the tenant wrap key their envelope recipient used: `x25519` or
+`mlkem1024-p384`. The count is taken when the recipient is resolved, so a
+write that fails later still counts; a write refused by
+`tenantkey.require_hybrid` does not.
 
 The same body bytes are counted for each bucket, by the hour, and reported to
 the auth service, which serves them to tenants as their egress (see

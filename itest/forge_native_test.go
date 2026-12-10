@@ -51,7 +51,7 @@ func TestForgeNativeProvision(t *testing.T) {
 	t.Logf("hilt-provisioned round-trip OK: %d bytes through sprue/piri", len(data))
 
 	// 3. Every stored blob is a COSE_Encrypt whose one recipient is the
-	// tenant's wrap key: the kid in the envelope is the fingerprint hilt
+	// tenant's wrap key: the kid in the envelope is the kid hilt
 	// registered for this tenant's active wrap key (its wrap_key row), so the
 	// envelope is recoverable from hilt's custody alone.
 	wantKID := hiltActiveWrapKID(t, ctx, s, "native")
@@ -60,6 +60,11 @@ func TestForgeNativeProvision(t *testing.T) {
 	env := localEnvelope(t, ctx, s, digests[0])
 	require.Len(t, env.Recipients, 1, "stored envelope has %d recipients", len(env.Recipients))
 	kid, ok := env.Recipients[0].Headers.Unprotected.Bytes(cose.HeaderLabelKID)
+	if !ok {
+		// A hybrid (HPKE MLKEM1024-P384) recipient carries its kid in the
+		// protected header; an X25519 (ECDH-ES) one in the unprotected.
+		kid, ok = env.Recipients[0].Headers.Protected.Bytes(cose.HeaderLabelKID)
+	}
 	require.True(t, ok, "envelope recipient kid = %q, want the tenant's active wrap key %q", kid, wantKID)
 	require.Equal(t, wantKID, string(kid), "envelope recipient kid = %q, want the tenant's active wrap key %q", kid, wantKID)
 	t.Logf("stored envelope carries the tenant recipient %s", wantKID)
