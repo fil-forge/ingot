@@ -163,10 +163,11 @@ Internal:
   cursor), `egress.go` (`EgressUsageStore`: the egress counted for each
   space and hour, and what of it hilt has acknowledged), `objects.go`
   (`ObjectCountWrites`, which a bucket commit writes with its root: the
-  objects it adds and takes away go onto the bucket's two totals, gained and
-  lost, and the totals into the hour's row; and `ObjectUsageStore`, the
-  hourly rows and what of them hilt has acknowledged), `stripe.go`
-  (`StripeStore`: a stripe's pieces in `stripe_pieces`),
+  objects it adds and takes away, and their bytes, go onto the bucket's
+  totals, gained and lost, and the totals into the hour's row; and
+  `ObjectUsageStore`, the hourly rows and what of them hilt has
+  acknowledged), `stripe.go` (`StripeStore`: a stripe's pieces in
+  `stripe_pieces`),
   `locallocator.go` (the read tier's `Locator`). One `*Postgres` satisfies
   all of them.
 - **`queue/`** — one package per task queue, each built over the runner
@@ -255,7 +256,10 @@ Internal:
   count is one per version, delete markers included, plus one per part of
   each multipart upload in progress (counted by `PartWrites`, taken away by
   the upload's Complete or Abort); Ingot registers nothing with the upload
-  service for it. The usage sweeper in `server.go`
+  service for it. The same writes count the bucket's stored bytes, reported
+  beside the object counts: each version's and part's size as S3 bills it,
+  whatever the region's scheme, never its blobs' or pieces' bytes on Forge.
+  A part uploaded again keeps the object count and changes the bytes. The usage sweeper in `server.go`
   runs both. Its instruments (`ingot.usage.*`) are created on the global
   meter provider.
 - **`bucketauthority/`** — hilt bucket ops: forwards CreateBucket /

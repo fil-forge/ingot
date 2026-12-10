@@ -198,6 +198,16 @@ func (s *testStore) objectTotals(t testing.TB, bucket string) (added, removed in
 	return added, removed
 }
 
+// byteTotals returns the bytes the bucket has gained and lost over its life,
+// as its commits and its uploads' parts counted them.
+func (s *testStore) byteTotals(t testing.TB, bucket string) (added, removed int64) {
+	t.Helper()
+	require.NoError(t, s.pool.QueryRow(context.Background(),
+		`SELECT bytes_added, bytes_removed FROM ingot.buckets WHERE name = $1`, bucket,
+	).Scan(&added, &removed), "read byte totals")
+	return added, removed
+}
+
 // spaceOf returns the one space whose row in table names digest.
 func (s *testStore) spaceOf(ctx context.Context, table string, digest multihash.Multihash) (did.DID, error) {
 	rows, err := s.pool.Query(ctx, `SELECT space FROM ingot.`+table+` WHERE digest = $1`, []byte(digest))

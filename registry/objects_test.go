@@ -35,11 +35,17 @@ func newObjectFixture(t *testing.T) *objectFixture {
 // does.
 func (f *objectFixture) count(t *testing.T, added, removed int64) {
 	t.Helper()
+	f.change(t, registry.UsageChange{ObjectsAdded: added, ObjectsRemoved: removed})
+}
+
+// change applies c, in one transaction as its commit does.
+func (f *objectFixture) change(t *testing.T, c registry.UsageChange) {
+	t.Helper()
 	ctx := context.Background()
 	tx, err := f.pool.Begin(ctx)
 	require.NoError(t, err, "begin")
 	defer func() { _ = tx.Rollback(ctx) }()
-	for _, st := range registry.ObjectCountWrites(f.name, added, removed) {
+	for _, st := range registry.ObjectCountWrites(f.name, c) {
 		_, err = tx.Exec(ctx, st.SQL, st.Args...)
 		require.NoError(t, err, "object count write")
 	}
@@ -104,7 +110,7 @@ func TestObjectCountWritesKeepTheBucketsTotalsByHour(t *testing.T) {
 	wantTotals(t, f.due(t), [2]int64{5, 1}, [2]int64{5, 5})
 
 	// A change that counts nothing writes nothing.
-	w := registry.ObjectCountWrites(f.name, 0, 0)
+	w := registry.ObjectCountWrites(f.name, registry.UsageChange{})
 	require.Empty(t, w, "a change of no objects has %d writes", len(w))
 }
 
@@ -276,4 +282,54 @@ func TestBucketTotalsSumTheBucketsObjects(t *testing.T) {
 
 	require.NoError(t, r.Delete(ctx, second.name, second.space), "delete bucket")
 	wantBucketTotals(registry.BucketTotals{Buckets: 1, Objects: 3}, "the deleted bucket's objects have gone with it")
+}
+
+// byteTotals strips counts down to their byte totals.
+func byteTotals(counts []registry.ObjectCount) [][2]int64 {
+	out := [][2]int64{}
+	for _, c := range counts {
+		out = append(out, [2]int64{c.BytesAdded, c.BytesRemoved})
+	}
+	return out
+}
+
+// A change adds its bytes to the bucket's totals beside its objects, and the
+// hour's count holds both.
+func TestObjectCountWritesKeepTheBucketsByteTotals(t *testing.T) {
+	f := newObjectFixture(t)
+
+	f.change(t, registry.UsageChange{ObjectsAdded: 2, BytesAdded: 1500})
+	f.change(t, registry.UsageChange{ObjectsAdded: 1, ObjectsRemoved: 1, BytesAdded: 500, BytesRemoved: 1000})
+
+	due := f.due(t)
+	wantTotals(t, due, [2]int64{3, 1})
+	require.Equal(t, [][2]int64{{2000, 1000}}, byteTotals(due), "byte totals")
+}
+
+// A part uploaded again changes the bucket's bytes and not its objects, and
+// that alone makes the hour's count due again.
+func TestAChangeOfBytesAloneIsDue(t *testing.T) {
+	f := newObjectFixture(t)
+	f.change(t, registry.UsageChange{ObjectsAdded: 1, BytesAdded: 5 << 20})
+	f.acknowledge(t, f.due(t)...)
+	require.Empty(t, f.due(t), "acknowledged")
+
+	f.change(t, registry.UsageChange{BytesAdded: 6 << 20, BytesRemoved: 5 << 20})
+
+	due := f.due(t)
+	wantTotals(t, due, [2]int64{1, 0})
+	require.Equal(t, [][2]int64{{11 << 20, 5 << 20}}, byteTotals(due), "byte totals")
+}
+
+// A count whose bytes alone grew after it was read stays due once the read is
+// acknowledged.
+func TestAcknowledgeObjectsLeavesACountWhoseBytesGrewDue(t *testing.T) {
+	f := newObjectFixture(t)
+	f.change(t, registry.UsageChange{ObjectsAdded: 1, BytesAdded: 5 << 20})
+	read := f.due(t)
+	f.change(t, registry.UsageChange{BytesAdded: 6 << 20, BytesRemoved: 5 << 20})
+
+	f.acknowledge(t, read...)
+
+	require.Equal(t, [][2]int64{{11 << 20, 5 << 20}}, byteTotals(f.due(t)), "the bytes grew since the count was read")
 }

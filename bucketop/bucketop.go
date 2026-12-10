@@ -146,12 +146,15 @@ type Tx struct {
 type Mark struct {
 	root              cid.Cid
 	added, removed    int64
+	bytesAdded        int64
+	bytesRemoved      int64
 	claims, drops, gc int
 }
 
 // Mark returns the transaction's current point, for Restore.
 func (tx *Tx) Mark() Mark {
-	return Mark{tx.state.Root, tx.commit.ObjectsAdded, tx.commit.ObjectsRemoved, len(tx.commit.Claims), len(tx.commit.Drops), len(tx.gc)}
+	return Mark{tx.state.Root, tx.commit.ObjectsAdded, tx.commit.ObjectsRemoved, tx.commit.BytesAdded, tx.commit.BytesRemoved,
+		len(tx.commit.Claims), len(tx.commit.Drops), len(tx.gc)}
 }
 
 // Restore returns the transaction to m, dropping what the commit gained
@@ -160,6 +163,7 @@ func (tx *Tx) Mark() Mark {
 func (tx *Tx) Restore(m Mark) {
 	tx.state.Root = m.root
 	tx.commit.ObjectsAdded, tx.commit.ObjectsRemoved = m.added, m.removed
+	tx.commit.BytesAdded, tx.commit.BytesRemoved = m.bytesAdded, m.bytesRemoved
 	tx.commit.Claims = tx.commit.Claims[:m.claims]
 	tx.commit.Drops = tx.commit.Drops[:m.drops]
 	tx.gc = tx.gc[:m.gc]
@@ -173,14 +177,21 @@ func (tx *Tx) Advance(root cid.Cid) { tx.state.Root = root }
 // commit to record as a GC candidate.
 func (tx *Tx) AddGCCandidate(c cid.Cid) { tx.gc = append(tx.gc, c) }
 
-// CountObjectAdded records that this commit adds an object to the bucket:
-// a version of a key, or a delete marker. The bucket's count gains it with
-// the commit.
-func (tx *Tx) CountObjectAdded() { tx.commit.ObjectsAdded++ }
+// CountObjectAdded records that this commit adds an object of size bytes to
+// the bucket: a version of a key, or a delete marker, whose size is zero.
+// The bucket's totals gain it with the commit.
+func (tx *Tx) CountObjectAdded(size int64) {
+	tx.commit.ObjectsAdded++
+	tx.commit.BytesAdded += size
+}
 
-// CountObjectRemoved records that this commit takes an object from the
-// bucket: a version it discards. The bucket's count loses it with the commit.
-func (tx *Tx) CountObjectRemoved() { tx.commit.ObjectsRemoved++ }
+// CountObjectRemoved records that this commit takes an object of size bytes
+// from the bucket: a version it discards. The bucket's totals lose it with
+// the commit.
+func (tx *Tx) CountObjectRemoved(size int64) {
+	tx.commit.ObjectsRemoved++
+	tx.commit.BytesRemoved += size
+}
 
 // ClaimBlobs records the new generation's claims on its body digests for
 // this commit to carry. A claim whose write's pending reference has expired

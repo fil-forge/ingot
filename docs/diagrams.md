@@ -327,7 +327,7 @@ sequenceDiagram
     TX->>TX: applyPut: mint versionId ("null" unless versioning Enabled),<br/>manifest into OpStaging, re-check If-Match against the current version,<br/>MST splice (new nodes into staging), advance the working root
     Note over TX: uploader.CaptureShipAuthority: every append captures the request<br/>proof store, if borrowable and it holds a /blob/add chain<br/>(/stripe/add in a region that codes), as the<br/>space's ship authority, so a write with no body<br/>(a delete, a tag change) leaves one for its segment's ship
     TX->>L: Tx.Append: AppendBatch(catalog blocks, OpRoot) with fsync
-    Q->>R: RootCommitWrites, written with the task's own commit:<br/>the batch's catalog blocks journaled under its segment (catalog_journal,<br/>skipped once the segment has shipped), the root's advance (guarded: it must<br/>find the root it started from), blob_refs gains this version, each claim<br/>taking over the write's pending reference (row deleted, expiry cancelled#59;<br/>an expired one fails the change: SlowDown), superseded version rows removed,<br/>a queue-space-shard.release task, due after the grace, per digest whose<br/>claims reached 0#59;<br/>the bucket's object totals gain this version and lose each discarded one,<br/>and the hour's object_usage row takes the totals
+    Q->>R: RootCommitWrites, written with the task's own commit:<br/>the batch's catalog blocks journaled under its segment (catalog_journal,<br/>skipped once the segment has shipped), the root's advance (guarded: it must<br/>find the root it started from), blob_refs gains this version, each claim<br/>taking over the write's pending reference (row deleted, expiry cancelled#59;<br/>an expired one fails the change: SlowDown), superseded version rows removed,<br/>a queue-space-shard.release task, due after the grace, per digest whose<br/>claims reached 0#59;<br/>the bucket's object and byte totals gain this version and lose each discarded one,<br/>and the hour's object_usage row takes the totals
     Q-->>B: the change's result (version id, seq)
     B-->>C: 200 + ETag (+ x-amz-version-id when versioning is configured)
     Note over B,U: a task runner worker runs each queue-space-shard.release once its grace passes:<br/>crypto-shred (its blob_encryption_params row deleted), then /blob/remove<br/>(/stripe/remove for a stripe)
@@ -376,8 +376,14 @@ sequenceDiagram
   counts too, from the `queue-multipart-upload.add-part` that first records
   its part number until the upload's Complete or Abort. This is the set AWS
   reports for `NumberOfObjects`.
+- The bucket counts its stored bytes beside its objects: each version's size
+  as S3 bills it, from its commit until it is removed, and each part's from
+  its upload until it is replaced, left out at Complete or aborted. A part
+  uploaded again keeps the object count and changes the bytes. The size is
+  the object's, never its blobs' or pieces', so a region that codes counts
+  the same as one that does not.
 - The count is two totals on the bucket's row, the objects it has gained and
-  the objects it has lost, which only grow. The commit adds to them and copies
+  the objects it has lost, which only grow, and two more for the bytes. The commit adds to them and copies
   them to the current hour's `object_usage` row in the same transaction as the
   root's advance, so the count moves exactly when the version commits, and the
   write calls no other service.
@@ -1159,6 +1165,8 @@ erDiagram
         boolean closing "set by DeleteBucket's queue-bucket.close"
         bigint objects_added "versions and delete markers ever committed"
         bigint objects_removed "versions and delete markers ever discarded"
+        bigint bytes_added "sizes of the versions and parts ever stored"
+        bigint bytes_removed "sizes of the versions and parts ever removed"
     }
     segments {
         bigint seq PK "from segment_seq"
@@ -1302,6 +1310,10 @@ erDiagram
         bigint removed "the bucket's objects_removed as of the hour"
         bigint added_reported "the total the auth service last acknowledged"
         bigint removed_reported "the total the auth service last acknowledged"
+        bigint bytes_added "the bucket's bytes_added as of the hour"
+        bigint bytes_removed "the bucket's bytes_removed as of the hour"
+        bigint bytes_added_reported "the total the auth service last acknowledged"
+        bigint bytes_removed_reported "the total the auth service last acknowledged"
         timestamptz dirty_since "when its unreported part became due: its first change since the last ack, or the ack of a report it outgrew; NULL when up to date"
     }
 
