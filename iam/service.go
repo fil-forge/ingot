@@ -558,9 +558,9 @@ func (s *Service) authorizeLocal(ctx context.Context, req s3.Request, access str
 	// covered by a chain to this instance's agent in THIS key's store, ending
 	// in a delegation keyDID issued: space→…→keyDID→agent, which carries both
 	// keyDID's own grant (Hilt's bucket scoping) and the onward
-	// re-delegation. The store also holds the tenant's longer-lived
-	// delegations of the cleanup commands, which reach the agent without
-	// passing through keyDID and outlive it on purpose, so the probe is
+	// re-delegation. The store also holds the tenant's delegations of the
+	// cleanup commands and the catalog ship's /blob/add, which reach the agent
+	// without passing through keyDID and outlive it on purpose, so the probe is
 	// restricted to keyDID's. Cross-key mixing is structurally impossible,
 	// so one probe per command suffices.
 	for _, r := range reqs {

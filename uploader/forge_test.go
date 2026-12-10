@@ -350,3 +350,105 @@ func TestSubmitShardShipsUnderCommitCapture(t *testing.T) {
 	_, _, err = fg.SubmitShard(ctx, blockstore.PlaneCatalog, chainless, shard)
 	require.ErrorIs(t, err, ErrNoShipAuthority)
 }
+
+// keyAndTenantCapture captures, as space's ship authority, an access key's
+// store holding the key's /blob/add chain to the agent (root → tenant → key →
+// agent) and, when withTenantAdd is set, the /blob/add the tenant issues the
+// agent beside it, expiring a second before the key's, as Hilt issues it.
+type keyAndTenantCapture struct {
+	keys       *iam.KeyProofs
+	store      ucanlib.ProofStore
+	space      did.DID
+	tenant     did.DID
+	root       ucan.Delegation
+	keyGrant   ucan.Delegation
+	keyLeaf    ucan.Delegation
+	tenantShip ucan.Delegation
+}
+
+func captureKeyAndTenant(t *testing.T, fg *Forge, withTenantAdd bool) keyAndTenantCapture {
+	t.Helper()
+	agent := fg.client.Issuer().DID()
+	var space, tenant, key multikey.Issuer
+	for _, iss := range []*multikey.Issuer{&space, &tenant, &key} {
+		var err error
+		*iss, err = ed25519.GenerateIssuer()
+		require.NoError(t, err)
+	}
+	exp := ucan.Now() + 3600
+	root, err := delegation.Delegate(space, tenant.DID(), space.DID(), command.Top(), delegation.WithNoExpiration())
+	require.NoError(t, err)
+	keyGrant, err := blobcmds.Add.Delegate(tenant, key.DID(), space.DID(), delegation.WithNoExpiration())
+	require.NoError(t, err)
+	keyLeaf, err := blobcmds.Add.Delegate(key, agent, space.DID(), delegation.WithExpiration(exp))
+	require.NoError(t, err)
+	tenantShip, err := blobcmds.Add.Delegate(tenant, agent, space.DID(), delegation.WithExpiration(exp-1))
+	require.NoError(t, err)
+
+	keys := iam.NewKeyProofs()
+	keys.Deposit(key.DID(), root, keyGrant, keyLeaf)
+	if withTenantAdd {
+		keys.Deposit(key.DID(), tenantShip)
+	}
+	store := keys.For(key.DID())
+	fg.CaptureShipAuthority(borrowable(store), space.DID())
+	return keyAndTenantCapture{keys, store, space.DID(), tenant.DID(), root, keyGrant, keyLeaf, tenantShip}
+}
+
+// missingCARShard is a catalog shard whose CAR file does not exist, so a ship
+// that gets past its authority check fails reading it, naming the file.
+func missingCARShard(t *testing.T) CARShard {
+	t.Helper()
+	mh, err := multihash.Sum([]byte("car"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	return CARShard{
+		Path:      filepath.Join(t.TempDir(), "missing.car"),
+		Size:      1,
+		SHA256:    mh,
+		Positions: map[cid.Cid]blockstore.BlockLoc{cid.NewCidV1(cid.Raw, mh): {Offset: 0, Length: 1}},
+	}
+}
+
+// Hilt issues the tenant's /blob/add a second short of the key's, so the ship
+// signs with the key's chain while it stands.
+func TestCatalogShipSignsWithTheKeysChainWhileItStands(t *testing.T) {
+	fg := newTestForge(t)
+	c := captureKeyAndTenant(t, fg, true)
+
+	chain, err := fg.chainFor(context.Background(), c.store, c.space, blobcmds.Add.Command)
+	require.NoError(t, err)
+	require.Equal(t, links([]ucan.Delegation{c.root, c.keyGrant, c.keyLeaf}), links(chain))
+}
+
+// Hilt revokes the tenant's grants to an access key when the tenant is
+// disabled, a bucket policy is written or the key is deleted. A segment
+// sealed after that ships under the /blob/add the tenant issued the agent.
+func TestCatalogShipsUnderTheTenantsAddAfterTheKeysGrantIsRevoked(t *testing.T) {
+	fg := newTestForge(t)
+	ctx := context.Background()
+	c := captureKeyAndTenant(t, fg, true)
+	c.keys.InvalidateHolders(c.keyGrant.Link(), c.tenant)
+
+	chain, err := fg.chainFor(ctx, c.store, c.space, blobcmds.Add.Command)
+	require.NoError(t, err)
+	require.Equal(t, links([]ucan.Delegation{c.root, c.tenantShip}), links(chain))
+	_, _, err = fg.SubmitShard(ctx, blockstore.PlaneCatalog, c.space, missingCARShard(t))
+	require.ErrorContains(t, err, "missing.car", "the ship stopped before reading the segment")
+}
+
+func TestCatalogShipHasNoAuthorityAfterTheKeysGrantIsRevokedWithoutTheTenantsAdd(t *testing.T) {
+	fg := newTestForge(t)
+	c := captureKeyAndTenant(t, fg, false)
+	c.keys.InvalidateHolders(c.keyGrant.Link(), c.tenant)
+
+	_, _, err := fg.SubmitShard(context.Background(), blockstore.PlaneCatalog, c.space, missingCARShard(t))
+	require.ErrorIs(t, err, ErrNoShipAuthority)
+}
+
+func links(ds []ucan.Delegation) []cid.Cid {
+	out := make([]cid.Cid, len(ds))
+	for i, d := range ds {
+		out[i] = d.Link()
+	}
+	return out
+}
