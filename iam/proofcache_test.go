@@ -5,10 +5,12 @@ import (
 	"testing"
 	"time"
 
+	blobcmds "github.com/fil-forge/libforge/commands/blob"
 	contentcmds "github.com/fil-forge/libforge/commands/content"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/multikey/ed25519"
 	"github.com/fil-forge/ucantone/ucan"
+	"github.com/fil-forge/ucantone/ucan/command"
 	"github.com/fil-forge/ucantone/ucan/delegation"
 	"github.com/stretchr/testify/require"
 
@@ -194,7 +196,7 @@ func TestDelegationCacheProofChainVia(t *testing.T) {
 	agent, err := ed25519.GenerateIssuer()
 	require.NoError(t, err)
 	// tenantLeaf below stands for the tenant's own delegation to the agent,
-	// as Hilt issues for a request's cleanup commands: it outlives the key's
+	// as Hilt issues for a request's cleanup commands and catalog ship: it outlives the key's
 	// and skips the key entirely.
 
 	t.Run("prefers the key's chain over a longer-lived one that skips the key", func(t *testing.T) {
@@ -225,22 +227,26 @@ func TestDelegationCacheProofChainVia(t *testing.T) {
 		require.Equal(t, keyLeaf.Link(), chain[2].Link(), "the restricted lookup ends in the key's delegation")
 	})
 
-	t.Run("finds nothing when only a chain that skips the key is cached", func(t *testing.T) {
-		bucket, err := ed25519.GenerateIssuer()
-		require.NoError(t, err)
-		tenant, err := ed25519.GenerateIssuer()
-		require.NoError(t, err)
-		accessKey, err := ed25519.GenerateIssuer()
-		require.NoError(t, err)
-		root, err := contentcmds.Retrieve.Delegate(bucket, tenant.DID(), bucket.DID(), delegation.WithNoExpiration())
-		require.NoError(t, err)
-		tenantLeaf, err := contentcmds.Retrieve.Delegate(tenant, agent.DID(), bucket.DID(), delegation.WithExpiration(ucan.Now()+8*86400))
-		require.NoError(t, err)
-		c := hiltiam.NewDelegationCache(nil)
-		c.Add(root, tenantLeaf)
+	// The tenant's /blob/add to the agent, for shipping the catalog after the
+	// key's grant is revoked, must not authorize a write either.
+	for _, cmd := range []ucan.Command{contentcmds.Retrieve.Command, blobcmds.Add.Command} {
+		t.Run("finds nothing for "+cmd.String()+" when only a chain that skips the key is cached", func(t *testing.T) {
+			bucket, err := ed25519.GenerateIssuer()
+			require.NoError(t, err)
+			tenant, err := ed25519.GenerateIssuer()
+			require.NoError(t, err)
+			accessKey, err := ed25519.GenerateIssuer()
+			require.NoError(t, err)
+			root, err := delegation.Delegate(bucket, tenant.DID(), bucket.DID(), command.Top(), delegation.WithNoExpiration())
+			require.NoError(t, err)
+			tenantLeaf, err := delegation.Delegate(tenant, agent.DID(), bucket.DID(), cmd, delegation.WithExpiration(ucan.Now()+8*86400))
+			require.NoError(t, err)
+			c := hiltiam.NewDelegationCache(nil)
+			c.Add(root, tenantLeaf)
 
-		chain, _, err := c.ProofChainVia(ctx, agent.DID(), contentcmds.Retrieve.Command, bucket.DID(), accessKey.DID())
-		require.NoError(t, err)
-		require.Empty(t, chain)
-	})
+			chain, _, err := c.ProofChainVia(ctx, agent.DID(), cmd, bucket.DID(), accessKey.DID())
+			require.NoError(t, err)
+			require.Empty(t, chain)
+		})
+	}
 }
