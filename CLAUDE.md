@@ -497,7 +497,7 @@ forge-mode daemon. Two tiers:
     (`forge_catalog_usage`), the read-after-eviction network tier and the
     local blob budget sweeper (`forge_eviction`), a real `aws s3 cp`
     multipart round trip from the official CLI image (`forge_awscli`), and
-    encryption, authorization, object counts, bucket deletes and the
+    encryption, authorization, object counts, stored bytes, bucket deletes and the
     Complete keepalive in the other `forge_*_test.go` files.
   - **`forge_s3compat_test.go`** — the S3 compatibility corpus behind
     `make s3compat` (skips unless `INGOT_S3COMPAT` is set).

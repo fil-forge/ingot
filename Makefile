@@ -64,6 +64,7 @@ GROUP_uploads     += TestForgeScenarios                   # 1m19
 GROUP_releases    := TestForgeDeleteReleasesNetworkBlob   # 0m12 (shared), waits on piri's removal sweep
 GROUP_releases    += TestForgeDeleteBucketReleases        # 0m54 (shared)
 GROUP_releases    += TestForgeObjectCount                 # 0m01 (shared)
+GROUP_releases    += TestForgeStoredBytes                 # 1m17
 GROUP_auth        := TestForgeAccessKeyExpiry             # 0m12 (shared), waits for the key to lapse
 GROUP_auth        += TestForgeCopyAuthorization           # 0m01 (shared)
 GROUP_auth        += TestForgeRoutePermissions            # 0m01 (shared)
