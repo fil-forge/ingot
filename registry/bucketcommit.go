@@ -105,7 +105,7 @@ func (r *Postgres) RootCommitWrites(ctx context.Context, name string, expect, ne
 		SQL:  `UPDATE ingot.buckets SET root_cid = $1 WHERE name = $2 AND root_cid IS NOT DISTINCT FROM $3`,
 		Args: []any{next.Bytes(), name, expectBytes},
 	})
-	w.Statements = append(w.Statements, ObjectCountWrites(name, c.ObjectsAdded, c.ObjectsRemoved)...)
+	w.Statements = append(w.Statements, ObjectCountWrites(name, c.usage())...)
 	if err := r.claimWrites(ctx, &w, c.Claims); err != nil {
 		return CommitWrites{}, err
 	}

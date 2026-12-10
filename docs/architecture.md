@@ -784,8 +784,12 @@ CREATE TABLE ingot.buckets (
     closing            boolean NOT NULL DEFAULT false,   -- set by DeleteBucket's queue-bucket.close (§7.3)
     objects_added      bigint NOT NULL DEFAULT 0 CHECK (objects_added >= 0),
                                                          -- versions and delete markers ever committed
-    objects_removed    bigint NOT NULL DEFAULT 0 CHECK (objects_removed >= 0)
+    objects_removed    bigint NOT NULL DEFAULT 0 CHECK (objects_removed >= 0),
                                                          -- versions and delete markers ever discarded
+    bytes_added        bigint NOT NULL DEFAULT 0 CHECK (bytes_added >= 0),
+                                                         -- sizes of the versions and parts ever stored
+    bytes_removed      bigint NOT NULL DEFAULT 0 CHECK (bytes_removed >= 0)
+                                                         -- sizes of the versions and parts ever removed
 );
 -- A bucket is its own space: the commits that drop a space's claims are one
 -- bucket's, which run one at a time, so a release queued only once no claim
@@ -1092,7 +1096,8 @@ CREATE TABLE ingot.egress_flushes (
     added_at timestamptz NOT NULL DEFAULT now()          -- deleted with the acknowledged counts
 );
 
--- A bucket's object totals (buckets.objects_added, objects_removed) as of
+-- A bucket's object and byte totals (buckets.objects_added, objects_removed,
+-- bytes_added, bytes_removed) as of
 -- each hour in which they changed, by its space, and the totals the auth
 -- service last acknowledged. A commit copies the bucket's totals to the
 -- current hour's row in its own transaction. A row is due for reporting
@@ -1104,10 +1109,15 @@ CREATE TABLE ingot.object_usage (
     removed          bigint      NOT NULL CHECK (removed >= 0),
     added_reported   bigint      NOT NULL DEFAULT 0 CHECK (added_reported >= 0),
     removed_reported bigint      NOT NULL DEFAULT 0 CHECK (removed_reported >= 0),
+    bytes_added      bigint      NOT NULL DEFAULT 0 CHECK (bytes_added >= 0),
+    bytes_removed    bigint      NOT NULL DEFAULT 0 CHECK (bytes_removed >= 0),
+    bytes_added_reported   bigint NOT NULL DEFAULT 0 CHECK (bytes_added_reported >= 0),
+    bytes_removed_reported bigint NOT NULL DEFAULT 0 CHECK (bytes_removed_reported >= 0),
     dirty_since      timestamptz,                        -- when its unreported part became due; NULL when up to date
     reported_at      timestamptz,                        -- when it was last acknowledged
     PRIMARY KEY (space, hour),
-    CHECK ((dirty_since IS NULL) = (added = added_reported AND removed = removed_reported))
+    CHECK ((dirty_since IS NULL) = (added = added_reported AND removed = removed_reported AND
+                                    bytes_added = bytes_added_reported AND bytes_removed = bytes_removed_reported))
 );
 ```
 

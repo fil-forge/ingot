@@ -93,19 +93,26 @@ func (r *Postgres) PartWrites(ctx context.Context, p MultipartPart, tree *PartTr
 	if err != nil {
 		return w, fmt.Errorf("registry: put part: session space: %w", err)
 	}
-	var replaced []multihash.Multihash
+	var (
+		replaced     []multihash.Multihash
+		replacedSize int64
+	)
 	err = r.pool.QueryRow(ctx,
-		`SELECT blob_digests FROM ingot.multipart_parts WHERE upload_id = $1 AND part_number = $2`,
-		p.UploadID, p.PartNumber).Scan(&replaced)
+		`SELECT blob_digests, size FROM ingot.multipart_parts WHERE upload_id = $1 AND part_number = $2`,
+		p.UploadID, p.PartNumber).Scan(&replaced, &replacedSize)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return w, fmt.Errorf("registry: put part: read replaced: %w", err)
 	}
 	// A part number the upload did not hold is an object the bucket gains,
-	// as the S3 object count has it; one that replaces a part changes
-	// nothing. The upload's Complete or Abort takes its parts away again.
+	// as the S3 object count has it; one that replaces a part keeps the
+	// count. Either way the bucket gains the part's bytes, and loses the
+	// replaced part's. The upload's Complete or Abort takes its parts away
+	// again.
+	change := UsageChange{BytesAdded: p.Size, BytesRemoved: replacedSize}
 	if errors.Is(err, pgx.ErrNoRows) {
-		w.Statements = append(w.Statements, SpaceObjectCountWrites(space, 1, 0)...)
+		change.ObjectsAdded = 1
 	}
+	w.Statements = append(w.Statements, SpaceObjectCountWrites(space, change)...)
 
 	pstate := p.State
 	if pstate == "" {
