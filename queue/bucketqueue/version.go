@@ -116,6 +116,7 @@ type discardedVersion struct {
 	seq       uint64
 	digests   []multihash.Multihash
 	striped   bool
+	size      int64
 }
 
 // Reserve allocates a version seq and mints its id ahead of the commit,
@@ -357,7 +358,7 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 				if err != nil {
 					return cid.Undef, err
 				}
-				discards = append(discards, discardedVersion{superseded.VersionID, superseded.Seq, digests, supersededMf.Body.Striped()})
+				discards = append(discards, discardedVersion{superseded.VersionID, superseded.Seq, digests, supersededMf.Body.Striped(), supersededMf.Body.Size})
 				discardSeqs = append(discardSeqs, superseded.Seq)
 				tx.AddGCCandidate(superseded.Manifest)
 			}
@@ -380,7 +381,7 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 						if err != nil {
 							return cid.Undef, err
 						}
-						discards = append(discards, discardedVersion{registry.NullVersionID, newLeaf.NullSeq, digests, nullEm.Manifest.Body.Striped()})
+						discards = append(discards, discardedVersion{registry.NullVersionID, newLeaf.NullSeq, digests, nullEm.Manifest.Body.Striped(), nullEm.Manifest.Body.Size})
 						discardSeqs = append(discardSeqs, newLeaf.NullSeq)
 						if prevTree, err = prevTree.Delete(ctx, nullKey); err != nil {
 							return cid.Undef, fmt.Errorf("prev delete null: %w", err)
@@ -503,9 +504,9 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 		// destination and a delete marker all count as one object — which is
 		// what AWS reports for NumberOfObjects, along with the parts of
 		// multipart uploads in progress, which the multipart queue counts.
-		tx.CountObjectAdded()
-		for range discards {
-			tx.CountObjectRemoved()
+		tx.CountObjectAdded(mf.Body.Size)
+		for _, d := range discards {
+			tx.CountObjectRemoved(d.size)
 		}
 		return t2.GetPointer(ctx, tx)
 	}()
@@ -571,7 +572,7 @@ func (q *Queue) applyDeleteVersion(ctx context.Context, sc *commitScope, key, ve
 			q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, mf), mf.Seq), digests, mf.Body.Striped())
 			res.Found, res.DeleteMarker = true, mf.DeleteMarker
 			// The version is gone for good, so the bucket stops counting it.
-			tx.CountObjectRemoved()
+			tx.CountObjectRemoved(mf.Body.Size)
 			// The value block is the manifest — one GC candidate covers it.
 			tx.AddGCCandidate(valCid)
 			t2, err := t.Delete(ctx, key)
@@ -648,7 +649,7 @@ func (q *Queue) applyDeleteVersion(ctx context.Context, sc *commitScope, key, ve
 		q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, targetMf), targetMf.Seq), digests, targetMf.Body.Striped())
 		res.Found, res.DeleteMarker = true, targetMf.DeleteMarker
 		// The version is gone for good, so the bucket stops counting it.
-		tx.CountObjectRemoved()
+		tx.CountObjectRemoved(targetMf.Body.Size)
 		tx.AddGCCandidate(targetCid)
 		tx.AddGCCandidate(valCid)
 

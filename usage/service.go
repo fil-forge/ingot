@@ -254,8 +254,8 @@ func (s *Service) reportEgress(ctx context.Context, stats *ReportStats) error {
 	return nil
 }
 
-// reportObjects sends the object counts that were waiting when it began, as
-// reportEgress sends the egress.
+// reportObjects sends the object counts that were waiting when it began, and
+// the stored bytes beside them, as reportEgress sends the egress.
 func (s *Service) reportObjects(ctx context.Context, stats *ReportStats) error {
 	backlog, err := s.store.ObjectBacklog(ctx)
 	if err != nil {
@@ -269,7 +269,8 @@ func (s *Service) reportObjects(ctx context.Context, stats *ReportStats) error {
 		if len(due) == 0 {
 			break
 		}
-		ok, err := s.reporter.ReportUsage(ctx, &usagecmds.ReportArguments{Objects: groupObjectsBySpace(due)})
+		objects, stored := groupObjectsBySpace(due)
+		ok, err := s.reporter.ReportUsage(ctx, &usagecmds.ReportArguments{Objects: objects, Stored: stored})
 		if err != nil {
 			return err
 		}
@@ -388,20 +389,29 @@ func groupBySpace(counts []registry.EgressCount) []usagecmds.SpaceEgress {
 }
 
 // groupObjectsBySpace turns object counts ordered by hour into the report's
-// shape: one entry for each space, holding its hours in order.
-func groupObjectsBySpace(counts []registry.ObjectCount) []usagecmds.SpaceObjects {
+// shape: the object counts and the stored bytes, each with one entry for
+// each space, holding its hours in order.
+func groupObjectsBySpace(counts []registry.ObjectCount) ([]usagecmds.SpaceObjects, []usagecmds.SpaceStored) {
 	index := map[did.DID]int{}
-	var out []usagecmds.SpaceObjects
+	var (
+		objects []usagecmds.SpaceObjects
+		stored  []usagecmds.SpaceStored
+	)
 	for _, c := range counts {
 		i, ok := index[c.Space]
 		if !ok {
-			i = len(out)
+			i = len(objects)
 			index[c.Space] = i
-			out = append(out, usagecmds.SpaceObjects{Space: c.Space})
+			objects = append(objects, usagecmds.SpaceObjects{Space: c.Space})
+			stored = append(stored, usagecmds.SpaceStored{Space: c.Space})
 		}
-		out[i].Hours = append(out[i].Hours, usagecmds.HourObjects{
-			Hour: c.Hour.Unix(), Added: uint64(c.Added), Removed: uint64(c.Removed),
+		hour := c.Hour.Unix()
+		objects[i].Hours = append(objects[i].Hours, usagecmds.HourObjects{
+			Hour: hour, Added: uint64(c.Added), Removed: uint64(c.Removed),
+		})
+		stored[i].Hours = append(stored[i].Hours, usagecmds.HourStored{
+			Hour: hour, Added: uint64(c.BytesAdded), Removed: uint64(c.BytesRemoved),
 		})
 	}
-	return out
+	return objects, stored
 }

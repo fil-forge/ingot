@@ -158,6 +158,8 @@ type fakeReporter struct {
 	reports [][]usagecmds.SpaceEgress
 	// objects is the object counts of each report that carried some.
 	objects [][]usagecmds.SpaceObjects
+	// stored is the stored bytes of each report that carried some.
+	stored [][]usagecmds.SpaceStored
 	// warn is the warning to answer with for a space, by name.
 	warn map[did.DID]string
 	err  error
@@ -185,6 +187,9 @@ func (f *fakeReporter) ReportUsage(_ context.Context, report *usagecmds.ReportAr
 		for _, e := range report.Egress {
 			warn(e.Space)
 		}
+	}
+	if len(report.Stored) > 0 {
+		f.stored = append(f.stored, report.Stored)
 	}
 	if len(report.Objects) > 0 {
 		f.objects = append(f.objects, report.Objects)
@@ -258,7 +263,13 @@ func (f *fixture) bucket(t *testing.T, name string) did.DID {
 // the commit does.
 func (f *fixture) change(t *testing.T, name string, added, removed int64) {
 	t.Helper()
-	for _, st := range registry.ObjectCountWrites(name, added, removed) {
+	f.changeUsage(t, name, registry.UsageChange{ObjectsAdded: added, ObjectsRemoved: removed})
+}
+
+// changeUsage counts c for the bucket, as a commit does.
+func (f *fixture) changeUsage(t *testing.T, name string, c registry.UsageChange) {
+	t.Helper()
+	for _, st := range registry.ObjectCountWrites(name, c) {
 		_, err := f.pool.Exec(context.Background(), st.SQL, st.Args...)
 		require.NoError(t, err, "object count write")
 	}
@@ -720,4 +731,27 @@ func TestObjectBacklogGauges(t *testing.T) {
 	f.report(t)
 	require.Zero(t, metricValue(t, reader, "ingot.usage.object_unreported_counts"), "unreported object counts after a report")
 	require.Zero(t, metricValue(t, reader, "ingot.usage.object_oldest_unreported_age"), "oldest unreported object count age")
+}
+
+// The stored bytes go out in the same report as the object counts, from the
+// same hours, each with the bucket's byte totals.
+func TestReportSendsStoredBytesWithTheObjectCounts(t *testing.T) {
+	f := newFixture(t, Config{})
+	a, b := f.bucket(t, "bucket-a"), f.bucket(t, "bucket-b")
+	f.changeUsage(t, "bucket-a", registry.UsageChange{ObjectsAdded: 2, BytesAdded: 1500})
+	f.changeUsage(t, "bucket-a", registry.UsageChange{ObjectsAdded: 1, ObjectsRemoved: 1, BytesAdded: 400, BytesRemoved: 1000})
+	f.changeUsage(t, "bucket-b", registry.UsageChange{ObjectsAdded: 1, BytesAdded: 7})
+
+	f.report(t)
+
+	require.Len(t, f.reporter.objects, 1, "object reports")
+	require.Len(t, f.reporter.stored, 1, "reports carrying stored bytes")
+	got := map[did.DID][2]uint64{}
+	for i, s := range f.reporter.stored[0] {
+		require.Equal(t, f.reporter.objects[0][i].Space, s.Space, "stored bytes and object counts list the spaces in one order")
+		require.Len(t, s.Hours, 1, "space %s reported %d hours", s.Space, len(s.Hours))
+		require.Equal(t, f.reporter.objects[0][i].Hours[0].Hour, s.Hours[0].Hour, "stored bytes and object counts for one hour")
+		got[s.Space] = [2]uint64{s.Hours[0].Added, s.Hours[0].Removed}
+	}
+	require.Equal(t, map[did.DID][2]uint64{a: {1900, 1000}, b: {7, 0}}, got, "reported stored bytes")
 }
