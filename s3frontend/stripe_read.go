@@ -74,6 +74,8 @@ type codedStripeReader struct {
 	// failed are the pieces the read does without.
 	failed map[int]bool
 	read   *stripeRead
+	// readFrom records the node each piece is read from.
+	readFrom func(slot int, node did.DID)
 
 	cur  io.Reader
 	open pieceReads
@@ -222,6 +224,9 @@ func (r *codedStripeReader) openPieces(ranges map[int]erasure.Range) (map[int]io
 			}
 			readers[slot] = rc
 			r.open = append(r.open, rc)
+			if node, ok := blockstore.NodeOf(rc); ok && r.readFrom != nil {
+				r.readFrom(slot, node)
+			}
 		})
 	}
 	wg.Wait()
@@ -234,10 +239,7 @@ func (r *codedStripeReader) closeCur() error {
 	return err
 }
 
-func (r *codedStripeReader) Close() error {
-	r.read.done()
-	return r.closeCur()
-}
+func (r *codedStripeReader) Close() error { return r.closeCur() }
 
 // copiesReader reads stored bytes [off, end] of a stripe of copies, all of
 // which have one digest: the read tier reads it from one copy, and from the
@@ -250,6 +252,8 @@ type copiesReader struct {
 	off, end int64 // end inclusive
 	cur      io.ReadCloser
 	read     *stripeRead
+	// readFrom records the node the copy is read from.
+	readFrom func(node did.DID)
 }
 
 func (r *copiesReader) Read(p []byte) (int, error) {
@@ -261,6 +265,9 @@ func (r *copiesReader) Read(p []byte) (int, error) {
 		if r.cur, err = blockstore.OpenBlobRangeOf(r.ctx, r.blobs, r.space, r.digest, r.off, r.end); err != nil {
 			r.cur = nil
 			return 0, r.unreadable(err)
+		}
+		if node, ok := blockstore.NodeOf(r.cur); ok && r.readFrom != nil {
+			r.readFrom(node)
 		}
 	}
 	n, err := r.cur.Read(p)
@@ -282,7 +289,6 @@ func (r *copiesReader) unreadable(err error) error {
 }
 
 func (r *copiesReader) Close() error {
-	r.read.done()
 	if r.cur == nil {
 		return nil
 	}

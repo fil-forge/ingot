@@ -58,6 +58,9 @@ type stripeNodes struct {
 	answers map[string]error
 	// opens counts the opens of each piece, by digest.
 	opens map[string]int
+	// wrong are the slots, by digest, whose nodes send the piece's bytes
+	// flipped.
+	wrong map[string]map[int]bool
 	// open counts the piece reads opened and not yet closed.
 	open int
 	// startErr and concludeErr, when set, are the answers to a /stripe/add
@@ -85,7 +88,7 @@ type sentSlot struct {
 }
 
 func newStripeNodes() *stripeNodes {
-	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, refused: map[string]int{}, answers: map[string]error{}, opens: map[string]int{}}
+	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, refused: map[string]int{}, answers: map[string]error{}, opens: map[string]int{}, wrong: map[string]map[int]bool{}}
 }
 
 func (n *stripeNodes) StartBlob(ctx context.Context, space did.DID, size int64) (uploader.StreamedBlob, error) {
@@ -270,6 +273,15 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 				continue
 			}
 			var r io.Reader = bytes.NewReader(sl.data)
+			if n.wrong[string(digest)][slot] {
+				flipped := bytes.Clone(sl.data)
+				// A pattern of the piece's own, so that wrong pieces do not
+				// cancel out when parity is decoded from them.
+				for i := range flipped {
+					flipped[i] ^= byte(i) | 1 ^ digest[len(digest)-1]
+				}
+				r = bytes.NewReader(flipped)
+			}
 			if f := n.failing[string(digest)]; f != nil && f.times != 0 {
 				f.times--
 				r = io.MultiReader(io.LimitReader(r, int64(f.after)), iotest.ErrReader(fmt.Errorf("%w: the node went away", blockstore.ErrNoLocationAnswered)))
@@ -279,6 +291,22 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 		}
 	}
 	return nil, fmt.Errorf("%w: no node holds %x", blockstore.ErrNoLocationAnswered, digest)
+}
+
+// OpenBlobRange serves bytes [start, end] of a piece as OpenBlob does,
+// reporting the node it reads from.
+func (n *stripeNodes) OpenBlobRange(ctx context.Context, space did.DID, digest multihash.Multihash, start, end int64) (io.ReadCloser, error) {
+	rc, err := n.OpenBlob(ctx, space, digest)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := io.CopyN(io.Discard, rc, start); err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	c := rc.(*countedRead)
+	c.Reader = io.LimitReader(c.Reader, end-start+1)
+	return c, nil
 }
 
 // pieceNode is the node the nodes hold a stripe's slot at.
@@ -329,6 +357,19 @@ func (n *stripeNodes) refuse(digest []byte, times int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.refused[string(digest)] = times
+}
+
+// sendWrong makes the nodes holding the piece with the given digest in the
+// given slots send its bytes flipped.
+func (n *stripeNodes) sendWrong(digest []byte, slots ...int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.wrong[string(digest)] == nil {
+		n.wrong[string(digest)] = map[int]bool{}
+	}
+	for _, slot := range slots {
+		n.wrong[string(digest)][slot] = true
+	}
 }
 
 // opensOf counts the opens of the piece with the given digest.
