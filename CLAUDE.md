@@ -291,7 +291,9 @@ Internal:
 - **`bucket/`** — the per-object model: `manifest.go` (`ObjectManifest`,
   `Body`), `leaf.go` (`ValueUnion`, `ObjectLeaf`, `VersionNode`),
   `chunker.go` (`SplitBody`, body readers), `sized.go` (`SplitSizedBody`, for
-  a body of declared length), `cbor_gen.go`.
+  a body of declared length), `stripes.go` (`StripeList`, the manifest's
+  stripe list, and `StripedManifest`, the `"/objectmanifest/2"` form of a
+  manifest whose body is striped), `cbor_gen.go`.
 - **`mst/`** — the forked MST (deps: go-cid, blockstore, ucantone/did — trees
   carry their bucket's space for network-backed reads).
 - **`internal/pgtest`** — a fresh, migrated Postgres database per test;

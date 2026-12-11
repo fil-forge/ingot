@@ -87,12 +87,16 @@ func (s *VersionState) Empty() bool {
 // that into the loud failure the format requires. A format revision adds an
 // arm under a new key ("/objectmanifest/1") and old blocks keep decoding.
 //
-// Manifests are written under "/objectmanifest/1". "/objectmanifest/0"
-// blocks, whose blob list is inline, still decode: ObjectValue converts them,
-// so callers only ever see Manifest.
+// A manifest whose body lists blobs is written under "/objectmanifest/1",
+// one whose body lists stripes under "/objectmanifest/2", so a reader that
+// knows only "/objectmanifest/1" fails on a striped manifest.
+// "/objectmanifest/0" blocks, whose blob list is inline, still decode.
+// ObjectValue reads both other arms into an ObjectManifest, so callers only
+// ever see Manifest.
 type ValueUnion struct {
 	ManifestV0 *ObjectManifestV0 `cborgen:"/objectmanifest/0,omitempty"`
 	Manifest   *ObjectManifest   `cborgen:"/objectmanifest/1,omitempty"`
+	Striped    *StripedManifest  `cborgen:"/objectmanifest/2,omitempty"`
 	Leaf       *ObjectLeaf       `cborgen:"/objectleaf/0,omitempty"`
 }
 
@@ -103,6 +107,9 @@ func (u *ValueUnion) arms() int {
 		n++
 	}
 	if u.Manifest != nil {
+		n++
+	}
+	if u.Striped != nil {
 		n++
 	}
 	if u.Leaf != nil {
@@ -137,6 +144,14 @@ func (v *ObjectValue) MarshalCBOR(w io.Writer) error {
 	if v.ManifestV0 != nil {
 		return fmt.Errorf("bucket: /objectmanifest/0 is decode-only")
 	}
+	if v.Manifest != nil && v.Manifest.Body.Striped() {
+		striped, err := newStripedManifest(v.Manifest)
+		if err != nil {
+			return err
+		}
+		u := ValueUnion{Striped: striped}
+		return u.MarshalCBOR(w)
+	}
 	return v.ValueUnion.MarshalCBOR(w)
 }
 
@@ -150,13 +165,16 @@ func (v *ObjectValue) UnmarshalCBOR(r io.Reader) error {
 	if v.ManifestV0 != nil {
 		v.Manifest, v.ManifestV0 = v.ManifestV0.upgrade(), nil
 	}
+	if v.Striped != nil {
+		v.Manifest, v.Striped = v.Striped.toObjectManifest(), nil
+	}
 	return nil
 }
 
 // EnvelopedManifest reads/writes one manifest block under its
-// "/objectmanifest/1" union key (reading "/objectmanifest/0" too) — the form
-// every manifest is stored in (§2.3), as a value block and as a prev-tree
-// entry alike. Decoding a leaf block through it is an error.
+// "/objectmanifest/1" union key, or "/objectmanifest/2" for a striped body
+// (reading "/objectmanifest/0" too) — the form every manifest is stored in
+// (§2.3), as a value block and as a prev-tree entry alike. Decoding a leaf block through it is an error.
 type EnvelopedManifest struct {
 	Manifest *ObjectManifest
 }
