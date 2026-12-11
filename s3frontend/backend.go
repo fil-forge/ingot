@@ -419,7 +419,7 @@ func New(d Deps) (*Backend, error) {
 		}
 		// Whatever StripeK is: rows written while the region coded name
 		// stripes after it stops.
-		bd.CatalogStripes = d.Stripes
+		bd.CatalogStripes, bd.CatalogPieces = d.Stripes, d.Pieces
 		if d.tuneBuckets != nil {
 			d.tuneBuckets(&bd)
 		}

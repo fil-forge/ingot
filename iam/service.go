@@ -64,6 +64,7 @@ import (
 	hiltauth "github.com/fil-forge/hilt/pkg/rpc/service/auth"
 	"github.com/fil-forge/hilt/pkg/s3perm"
 	"github.com/fil-forge/hilt/pkg/sigv4"
+	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/internal/fasthttputil"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/internal/tracing"
@@ -227,6 +228,9 @@ func (s *Service) GetUserAccountForRequest(ctx fiber.Ctx, accessKeyStr string) (
 	// for what the URL does not show (a DeleteObjects entry naming a version).
 	ctx.Locals(reqscope.ActionsKey(), reqscope.ActionSet(store))
 	ctx.Locals(reqscope.BorrowableKey(), true)
+	// The storage nodes this request finds failing, which its later reads
+	// skip.
+	ctx.Locals(blockstore.NodeMemoryKey(), blockstore.NewNodeMemory())
 
 	// Local fast path: with a cached verification key, a cached action set
 	// permitting the request's S3 action on every bucket it acts on, and

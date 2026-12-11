@@ -460,3 +460,27 @@ func TestDeleteBucketFailsOnACatalogBlobStoredAsAStripeWithNoStripeRemoverWired(
 	require.ErrorContains(t, err, "no stripe remover")
 	require.Equal(t, catalogRemovals{}, removed)
 }
+
+// pieceDeletes records the stripes whose piece rows a delete forgets.
+type pieceDeletes struct {
+	registry.StripeStore
+	stripes []multihash.Multihash
+}
+
+func (p *pieceDeletes) DeleteStripePieces(ctx context.Context, space did.DID, stripe multihash.Multihash) error {
+	p.stripes = append(p.stripes, stripe)
+	return p.StripeStore.DeleteStripePieces(ctx, space, stripe)
+}
+
+func TestDeleteBucketForgetsThePiecesOfEachCatalogStripeItRemoves(t *testing.T) {
+	log := anyCatalogLog(t, true)
+	deletes := &pieceDeletes{}
+
+	_, err := deleteBucketWithCatalog(t, log, func(d *Deps) {
+		deletes.StripeStore = d.Pieces
+		d.Pieces = deletes
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, []multihash.Multihash{log.retiredStripe, log.segmentStripe}, deletes.stripes)
+}

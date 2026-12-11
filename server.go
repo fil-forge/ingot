@@ -692,13 +692,7 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 		// retained), so retention can never retire blocks the read tier
 		// can't resolve. Re-runs are idempotent (upserts) and the re-ship's
 		// blob/add dedups on piri.
-		if err := locations.PutLocation(ctx, registry.BlobLocation{
-			Space:    st.Space,
-			Digest:   sha,
-			Provider: carLoc.Provider,
-			URL:      carLoc.URL,
-			Size:     seg.Size(),
-		}); err != nil {
+		if err := putSegmentLocation(ctx, locations, st.Space, sha, seg.Size(), carLoc); err != nil {
 			return nil, fmt.Errorf("record segment %d %s location for %q: %w", seg.Seq(), plane, bucket, err)
 		}
 		incs := make([]registry.BlobInclusion, 0, len(positions))
@@ -755,6 +749,20 @@ func newSegmentStripesFunc(up uploader.Uploader) func(seg *logstore.Segment) (ca
 		}
 		return car.Hash(), index.Hash(), nil
 	}
+}
+
+// putSegmentLocation records where a segment's CAR is: as the pieces of its
+// stripe when it is stored as a stripe of copies, so a read fails over from
+// one copy to the next, and otherwise as a blob location.
+func putSegmentLocation(ctx context.Context, locations registry.LocationStore, space did.DID, digest multihash.Multihash, size int64, loc uploader.BlobLocation) error {
+	if len(loc.Copies) == 0 {
+		return locations.PutLocation(ctx, registry.BlobLocation{Space: space, Digest: digest, Provider: loc.Provider, URL: loc.URL, Size: size})
+	}
+	pieces := make([]registry.StripePiece, len(loc.Copies))
+	for slot, c := range loc.Copies {
+		pieces[slot] = registry.StripePiece{Slot: slot, Digest: digest, Provider: c.Provider, URL: c.URL}
+	}
+	return locations.PutStripePieces(ctx, space, loc.Stripe, pieces)
 }
 
 // buildS3API constructs the versitygw S3ApiServer with the wiring ingot

@@ -207,7 +207,7 @@ flowchart TB
         commit["queue-bucket.commit: manifest + MST splice into OpStaging,<br/>one fsynced AppendBatch into the bucket's log,<br/>guarded root advance journaling the new blocks<br/>in Postgres (catalog_journal), 200 to the client"]
         seal["open segment seals at SealBytes / SealBlocks / SealAge<br/>(CAR + .idx + .ops)"]
         ship["queue-bucket.ship: /blob/add the sealed CAR<br/>(in a region that codes, its two stripes written on the<br/>segment's row, then /stripe/add of three copies),<br/>PUT, conclude, accept"]
-        incl["blob_locations (the CAR) + shard_inclusions<br/>(inner byte ranges), then the guarded<br/>forge_root_cid advance, the segment's journal<br/>rows deleted, and retention"]
+        incl["blob_locations (the CAR), or stripe_pieces for each<br/>copy (in a region that codes), + shard_inclusions<br/>(inner byte ranges), then the guarded<br/>forge_root_cid advance, the segment's journal<br/>rows deleted, and retention"]
         commit --> seal --> ship --> incl
     end
 
@@ -446,12 +446,18 @@ sequenceDiagram
             alt whole blob in blob_locations
                 LC-->>LY: provider URL + whole-blob range
             else inner block via shard_inclusions
-                LC-->>LY: shard location + inclusive byte range
+                LC-->>LY: the shard's location, or every copy's from stripe_pieces,<br/>+ inclusive byte range
             else a stripe's piece via stripe_pieces (by the piece's digest)
-                LC-->>LY: the piece's provider URL, open-ended range
+                LC-->>LY: every located row's provider URL, open-ended range
             end
-            LY->>P: content/retrieve (UCAN, audience = the commitment's provider,<br/>proofs from reqscope.ProofStore#59;<br/>narrowed to the ciphertext span for an encrypted blob)
-            P-->>LY: ranged bytes, length-checked
+            Note over LY: authority and range checked once#59; locations shuffled#59;<br/>nodes this request saw fail skipped (NodeMemory)
+            loop one location at a time, each once, until the range is read
+                LY->>P: content/retrieve (UCAN, audience = the commitment's provider,<br/>proofs from reqscope.ProofStore#59;<br/>from the byte reached, narrowed to the ciphertext span for an encrypted blob)
+                P-->>LY: ranged bytes, length-checked
+                opt no answer, broken off, stalled (5s first byte, 15s after), NotAllocated or InternalServerError
+                    Note over LY: next location from the byte reached#59; the node is remembered<br/>for the request unless NotAllocated#59; any other error fails the read
+                end
+            end
         end
         opt encrypted blob (FEE)
             Note over B: aesstream.SpanReader decrypts the span as it streams#59;<br/>a tampered chunk fails authentication mid-stream (ErrCorrupted)

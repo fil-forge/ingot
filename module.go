@@ -625,11 +625,17 @@ func provideMigrationHook(pool *pgxpool.Pool, tasks *taskrunner.Runner, logger *
 // request-scoped proof store the IAM service stashes on the context; Forge
 // reads it from there, so this reader takes no proof dependency.
 func provideForgeReader(cfg config.Config, blobClient blobHTTPClient, id identity.Identity, locations registry.LocationStore, inclusions registry.InclusionStore, pieces registry.StripeStore, logger *zap.Logger) (blockstore.BlockReader, error) {
+	firstByte, stall, err := cfg.ReadTimeouts()
+	if err != nil {
+		return nil, err
+	}
 	forge, err := blockstore.NewForge(blockstore.ForgeConfig{
-		Locator:    registry.NewLocalLocator(locations, inclusions, pieces),
-		Signer:     id,
-		HTTPClient: blobClient.Client,
-		Logger:     logger,
+		Locator:          registry.NewLocalLocator(locations, inclusions, pieces),
+		Signer:           id,
+		HTTPClient:       blobClient.Client,
+		Logger:           logger,
+		FirstByteTimeout: firstByte,
+		StallTimeout:     stall,
 	})
 	if err != nil {
 		return nil, err

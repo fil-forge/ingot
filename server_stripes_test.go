@@ -95,3 +95,32 @@ func TestAShipNamesTheStripesOfTheShardItSubmits(t *testing.T) {
 func TestAShipHasNoStripesHookWhenItsUploaderStoresNoStripes(t *testing.T) {
 	require.Nil(t, newSegmentStripesFunc(testfakes.NopUploader{}))
 }
+
+func TestASegmentStoredAsCopiesIsRecordedOnlyAsThePiecesOfItsStripe(t *testing.T) {
+	ctx := t.Context()
+	reg := registry.NewPostgres(pgtest.New(t))
+	space := testutil.RandomDID(t)
+	digest, err := multihash.Sum([]byte("any segment"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	stripe, err := multihash.Sum([]byte("any segment stripe"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	copies := []uploader.BlobLocation{
+		{Provider: "did:web:node-a", URL: "http://node-a/blob"},
+		{Provider: "did:web:node-b", URL: "http://node-b/blob"},
+		{Provider: "did:web:node-c", URL: "http://node-c/blob"},
+	}
+	loc := copies[0]
+	loc.Stripe, loc.Copies = stripe, copies
+
+	require.NoError(t, putSegmentLocation(ctx, reg, space, digest, 100, loc))
+
+	_, err = reg.GetLocation(ctx, space, digest)
+	require.ErrorIs(t, err, registry.ErrNotFound)
+	pieces, err := reg.PieceLocations(ctx, space, digest)
+	require.NoError(t, err)
+	urls := make([]string, len(pieces))
+	for i, p := range pieces {
+		urls[i] = p.URL
+	}
+	require.Equal(t, []string{"http://node-a/blob", "http://node-b/blob", "http://node-c/blob"}, urls)
+}
