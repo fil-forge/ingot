@@ -86,15 +86,22 @@ the same stripes, with their records, and its reference to each counts
 while a piece of the stripe is located.
 
 A coded stripe is read from its data pieces, opened in parallel
-(`s3frontend/stripe_read.go`). A piece that fails, or sends nothing for
-30 s, is asked for again from the byte it reached; when it fails again the
-rest of the stripe is read from k of the pieces left, data before parity,
-and decoded. Fewer than k left ends the read: GetObject opens the first
-stripe of the range before it answers, so that case answers 503
+(`s3frontend/stripe_read.go`). The read tier tries each of a piece's
+locations once, carrying on from the byte reached, and skips nodes the
+request saw fail (see "the read tier" below). When it gives up on a piece
+(`blockstore.ErrNoLocationAnswered`: every location failed by not
+answering, stalling, or answering `NotAllocated` or `InternalServerError`;
+or the piece has no location) the rest of the stripe is read from k of the
+pieces left, data before parity, and decoded, without asking the failed
+piece again. Any other error fails the read with that error: it would be
+the same at every piece. Fewer than k left ends the read: GetObject opens
+the first stripe of the range before it answers, so that case answers 503
 ServiceUnavailable with no body, and later in the body it ends the
-response short. A stripe of copies is read from one copy, and from the
-next copy from the byte reached when one fails or stalls: a read asked for
-again starts at the next location (`blockstore.WithLocationOffset`).
+response short. CopyObject, UploadPartCopy and a Complete that reads a
+part back answer 503 too. A stripe of copies is read through the read tier
+alone, which moves from one copy to the next. Each read of a stripe is
+counted by outcome (`ingot.stripes.reads`), and each piece or copy that
+failed it by reason and node (`ingot.stripes.piece_failures`).
 
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns

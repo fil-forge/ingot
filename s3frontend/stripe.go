@@ -200,6 +200,7 @@ type recordsByStripe struct {
 	catalog blockstore.Reader
 	space   did.DID
 	logger  *zap.Logger
+	metrics *stripeMetrics
 }
 
 // catalogRecords reads the records of space's stripes from the catalog.
@@ -315,7 +316,7 @@ func stripeSize(rec stripecmds.Record) int64 {
 // stripeBodyOpener is bodyOpener for a body of stripes, given their encoded
 // records. A stripe the records do not cover is not read.
 func (b *Backend) stripeBodyOpener(ctx context.Context, space did.DID, stripes msbucket.BlobIndex, records [][]byte, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
-	recs := &recordsByStripe{known: make(map[string]stripecmds.Record, len(records)), logger: b.logger}
+	recs := &recordsByStripe{known: make(map[string]stripecmds.Record, len(records)), logger: b.logger, metrics: b.stripeMetrics}
 	for _, raw := range records {
 		var rec stripecmds.Record
 		if err := rec.UnmarshalCBOR(bytes.NewReader(raw)); err != nil {
@@ -333,7 +334,8 @@ func (b *Backend) stripeBodyOpener(ctx context.Context, space did.DID, stripes m
 // open opens stored bytes [start, end] of the stripe with the given digest:
 // from its data pieces, read in the order the layout deals them, and past
 // the ones that fail from k of its pieces (codedStripeReader), or from one
-// copy of a stripe of copies (copiesReader). Each piece is read by its own
+// copy of a stripe of copies (copiesReader), counted in the stripe metrics
+// when it is closed. Each piece is read by its own
 // digest, which the read tier locates at the node that holds it. Nothing is
 // fetched until the first Read.
 func (recs *recordsByStripe) open(ctx context.Context, read blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64) (io.ReadCloser, error) {
@@ -342,9 +344,10 @@ func (recs *recordsByStripe) open(ctx context.Context, read blockstore.BlobReade
 		return nil, err
 	}
 	s := msbucket.StripeLink(digest)
+	sr, ctx := recs.metrics.startRead(ctx)
 	rs := st.ReedSolomon
 	if rs == nil {
-		return &copiesReader{ctx: ctx, read: read, space: space, digest: st.Copies.Digest, tries: int(st.Copies.Copies), off: start, end: end}, nil
+		return &copiesReader{ctx: ctx, blobs: read, space: space, digest: st.Copies.Digest, off: start, end: end, read: sr}, nil
 	}
 	if uint64(len(rs.Pieces)) < rs.K {
 		return nil, fmt.Errorf("s3frontend: stripe %s records %d pieces for %d data pieces", s, len(rs.Pieces), rs.K)
@@ -362,9 +365,9 @@ func (recs *recordsByStripe) open(ctx context.Context, read blockstore.BlobReade
 		logger = zap.NewNop()
 	}
 	return &codedStripeReader{
-		ctx: ctx, read: read, space: space, s: s, pieces: pieces, layout: layout, logger: logger,
+		ctx: ctx, blobs: read, space: space, s: s, pieces: pieces, layout: layout, logger: logger,
 		off: uint64(start), end: uint64(end) + 1,
-		retried: map[int]bool{}, failed: map[int]bool{},
+		failed: map[int]bool{}, read: sr,
 	}, nil
 }
 

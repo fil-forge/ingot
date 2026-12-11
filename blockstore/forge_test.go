@@ -353,3 +353,22 @@ func TestForgeStartsEachReadAtARandomLocation(t *testing.T) {
 
 	require.Equal(t, map[string]bool{"copy a": true, "copy b": true, "copy c": true}, seen)
 }
+
+func TestForgeReportsEachLocationThatFailsARead(t *testing.T) {
+	f := newCopiesForge(t, map[string]any{
+		"http://node-a/blob": noAnswer("http://node-a/blob"),
+		"http://node-b/blob": answered("NotAllocated"),
+		"http://node-c/blob": "blob",
+	}, "http://node-a/blob", "http://node-b/blob", "http://node-c/blob")
+	type report struct {
+		node    did.DID
+		failure Failure
+	}
+	var got []report
+	ctx := WithFailureReport(t.Context(), func(node did.DID, f Failure) { got = append(got, report{node, f}) })
+
+	_, err := readAll(t, ctx, f)
+
+	require.NoError(t, err)
+	require.Equal(t, []report{{f.nodes[0], FailureNoAnswer}, {f.nodes[1], FailureNotAllocated}}, got)
+}
