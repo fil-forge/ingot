@@ -823,6 +823,8 @@ CREATE TABLE ingot.segments (
     shipped_at   bigint,
     bucket       text   NOT NULL,                        -- the log is segregated per bucket
     index_digest bytea,                                  -- shipped sharded-dag-index blob
+    car_stripe   bytea,                                  -- multihash of S when the CAR is stored as a stripe
+    index_stripe bytea,                                  -- the same for the index blob; both written before the ship sends
     retired_at   bigint,                                 -- files unlinked; the row stays until DeleteBucket
     dead_bytes   bigint                                  -- already dead when shipped; NULL = unmeasured
 );

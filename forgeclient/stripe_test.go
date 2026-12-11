@@ -3,12 +3,14 @@ package forgeclient
 import (
 	"bytes"
 	"context"
+	"io"
 	"iter"
 	"net/http"
 	"net/http/httptest"
 	"runtime/debug"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/fil-forge/libforge/commands"
 	assertcmds "github.com/fil-forge/libforge/commands/assert"
@@ -58,6 +60,9 @@ type stripeSprue struct {
 	concludes []int
 	// removed are the stripes /stripe/remove was invoked for.
 	removed []cid.Cid
+	// accepted are the stripes the accept tasks accepted, named by the
+	// records built from what was sent.
+	accepted []cid.Cid
 
 	// addFailure, when set, is the failure every /stripe/add answers with.
 	addFailure string
@@ -71,6 +76,9 @@ type stripeSprue struct {
 	// dropLocationOf, when not negative, is the slot whose location
 	// commitment is left out of the answer.
 	dropLocationOf int
+	// answerStripe, when defined, is the S every accepted stripe is answered
+	// with, in place of the one its record gives.
+	answerStripe cid.Cid
 }
 
 type pendingStripe struct {
@@ -258,6 +266,10 @@ func (f *stripeSprue) accept(task cid.Cid, st *pendingStripe) (ucan.Container, e
 	s, err := rec.Link()
 	if err != nil {
 		return nil, err
+	}
+	f.accepted = append(f.accepted, s)
+	if f.answerStripe.Defined() {
+		s = f.answerStripe
 	}
 	var claims []ucan.Invocation
 	var sites []cid.Cid
@@ -509,4 +521,102 @@ func TestStripeAddReportsNodesThatCannotTakeAPieceNowAsUnavailableNotUnplaceable
 	require.Error(t, err)
 	require.False(t, IsStripeUnplaceable(err), "%v", err)
 	require.True(t, IsStripeCandidateUnavailable(err), "%v", err)
+}
+
+// putRecorder is a storage node's upload endpoint: it records the body of each
+// PUT it is sent, by URL.
+type putRecorder struct {
+	mu     sync.Mutex
+	bodies map[string][]byte
+}
+
+func (p *putRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.bodies[r.URL.String()] = body
+}
+
+func (p *putRecorder) client() *http.Client {
+	return &http.Client{Transport: handlerTransport{p}}
+}
+
+// sumOf is the SHA2-256 digest of data.
+func sumOf(t *testing.T, data []byte) multihash.Multihash {
+	t.Helper()
+	d, err := multihash.Sum(data, multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	return d
+}
+
+func TestStoreCopiesPutsTheWholeDataToEachOfThreeSlotsAndConcludesThemTogether(t *testing.T) {
+	c, fake, space := stripeFixture(t)
+	nodes := &putRecorder{bodies: map[string][]byte{}}
+	data := []byte("any catalog segment")
+	digest := sumOf(t, data)
+
+	accepted, err := c.StoreCopies(t.Context(), space, bytes.NewReader(data), digest, uint64(len(data)), 3, WithPutClient(nodes.client()))
+	require.NoError(t, err)
+
+	rec, err := stripecmds.RecordFor(stripecmds.Copies(3), uint64(len(data)), []multihash.Multihash{digest, digest, digest})
+	require.NoError(t, err)
+	s, err := rec.Link()
+	require.NoError(t, err)
+	require.Equal(t, s, accepted.Stripe)
+	require.Equal(t, []multihash.Multihash{digest, digest, digest}, locatedDigests(t, accepted.Locations))
+	require.Equal(t, []int{3}, fake.concludes)
+	var sent [][]byte
+	for _, body := range nodes.bodies {
+		sent = append(sent, body)
+	}
+	require.Equal(t, [][]byte{data, data, data}, sent)
+}
+
+func TestStoreCopiesFailsWhenTheUploadServiceAcceptsAStripeOtherThanTheOneSent(t *testing.T) {
+	c, fake, space := stripeFixture(t)
+	fake.answerStripe = randomCID(t)
+	nodes := &putRecorder{bodies: map[string][]byte{}}
+	data := []byte("any catalog segment")
+
+	_, err := c.StoreCopies(t.Context(), space, bytes.NewReader(data), sumOf(t, data), uint64(len(data)), 3, WithPutClient(nodes.client()))
+
+	require.ErrorContains(t, err, "accepted stripe "+fake.answerStripe.String())
+}
+
+// heldPuts is a storage node that answers no PUT until want of them are
+// waiting on it together, and fails one that has waited too long.
+type heldPuts struct {
+	want int
+
+	mu      sync.Mutex
+	waiting int
+	all     chan struct{}
+}
+
+func (h *heldPuts) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	if h.waiting++; h.waiting == h.want {
+		close(h.all)
+	}
+	h.mu.Unlock()
+	select {
+	case <-h.all:
+	case <-time.After(5 * time.Second):
+		http.Error(w, "the other copies' PUTs never arrived", http.StatusGatewayTimeout)
+	}
+}
+
+func TestStoreCopiesHasThePutsOfAllCopiesInFlightTogether(t *testing.T) {
+	c, _, space := stripeFixture(t)
+	nodes := &heldPuts{want: 3, all: make(chan struct{})}
+	data := []byte("any catalog segment")
+
+	_, err := c.StoreCopies(t.Context(), space, bytes.NewReader(data), sumOf(t, data), uint64(len(data)), 3,
+		WithPutClient(&http.Client{Transport: handlerTransport{nodes}}))
+
+	require.NoError(t, err)
 }

@@ -224,6 +224,7 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 			SealAge:   cfg.SealAgeCatalog,
 			Ship:      cfg.ShipCatalog,
 			Retain:    cfg.RetainCatalog,
+			Stripes:   newSegmentStripesFunc(deps.Uploader),
 		},
 		FlushFor: func(bucket string) logstore.FlushFunc {
 			return newBucketFlushFunc(deps.Uploader, deps.Registry, deps.Locations, deps.Inclusions, bucket, logger)
@@ -660,10 +661,14 @@ func SegmentsDir(dataDir string) string { return filepath.Join(dataDir, "segment
 func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations registry.LocationStore, inclusions registry.InclusionStore, bucket string, logger *zap.Logger) logstore.FlushFunc {
 	plane := blockstore.PlaneCatalog
 	return func(ctx context.Context, seg *logstore.Segment) (multihash.Multihash, error) {
-		positions := seg.Positions()
-		if len(positions) == 0 {
+		shard, err := segmentShard(seg)
+		if err != nil {
+			return nil, err
+		}
+		if len(shard.Positions) == 0 {
 			return nil, nil
 		}
+		positions, sha := shard.Positions, shard.SHA256
 		st, err := reg.Get(ctx, bucket)
 		if errors.Is(err, registry.ErrNotFound) {
 			logger.Info("dropping segment for deleted bucket",
@@ -672,18 +677,6 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 		}
 		if err != nil {
 			return nil, fmt.Errorf("resolve space for %q: %w", bucket, err)
-		}
-		// Segment stores the raw 32-byte SHA-256 of the CAR file; the
-		// uploader and ShardedDagIndexView want the multihash form.
-		sha, err := multihash.Encode(seg.SHA256(), multihash.SHA2_256)
-		if err != nil {
-			return nil, fmt.Errorf("encode segment %d %s sha: %w", seg.Seq(), plane, err)
-		}
-		shard := uploader.CARShard{
-			Path:      seg.CARPath(),
-			Size:      seg.Size(),
-			SHA256:    sha,
-			Positions: positions,
 		}
 		carLoc, indexDigest, err := up.SubmitShard(ctx, plane, st.Space, shard)
 		if err != nil {
@@ -722,6 +715,45 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 			return nil, fmt.Errorf("record segment %d %s inclusions for %q: %w", seg.Seq(), plane, bucket, err)
 		}
 		return indexDigest, nil
+	}
+}
+
+// segmentShard describes sealed segment seg as the shard its ship submits.
+// A shard with no positions is a header-only CAR, which ships nothing.
+func segmentShard(seg *logstore.Segment) (uploader.CARShard, error) {
+	// Segment stores the raw 32-byte SHA-256 of the CAR file; the
+	// uploader and ShardedDagIndexView want the multihash form.
+	sha, err := multihash.Encode(seg.SHA256(), multihash.SHA2_256)
+	if err != nil {
+		return uploader.CARShard{}, fmt.Errorf("encode segment %d %s sha: %w", seg.Seq(), blockstore.PlaneCatalog, err)
+	}
+	return uploader.CARShard{
+		Path:      seg.CARPath(),
+		Size:      seg.Size(),
+		SHA256:    sha,
+		Positions: seg.Positions(),
+	}, nil
+}
+
+// newSegmentStripesFunc builds the logstore Stripes hook from up: the
+// stripes up stores a segment's shard as, for the shard newBucketFlushFunc
+// submits. It is nil for an uploader that stores no stripes, and the hook
+// names none for a segment the flush ships nothing for.
+func newSegmentStripesFunc(up uploader.Uploader) func(seg *logstore.Segment) (car, index multihash.Multihash, err error) {
+	striper, ok := up.(uploader.CatalogStriper)
+	if !ok {
+		return nil
+	}
+	return func(seg *logstore.Segment) (multihash.Multihash, multihash.Multihash, error) {
+		shard, err := segmentShard(seg)
+		if err != nil || len(shard.Positions) == 0 {
+			return nil, nil, err
+		}
+		car, index, ok, err := striper.CatalogStripes(shard)
+		if err != nil || !ok {
+			return nil, nil, err
+		}
+		return car.Hash(), index.Hash(), nil
 	}
 }
 

@@ -203,6 +203,39 @@ at PUT time or a sealed catalog CAR from a `queue-bucket.ship`:
    range are recorded locally (`blob_locations` and `shard_inclusions`)
    before the segment is marked shipped.
 
+In a region that codes, a catalog CAR and its index blob are each stored as
+one stripe of three copies (`uploader.CatalogCopies`, whatever their size)
+in place of steps 1 to 4: one `/stripe/add` with the copies scheme, the
+whole blob PUT to each slot (the three PUTs run concurrently), one
+`/ucan/conclude` of all three puts, and a
+`/stripe/accept` receipt whose S must be the link of the copies record of
+the blob's digest and size (`forgeclient.StoreCopies`). The ship's authority
+is then a `/stripe/add` chain, not a `/blob/add` one. Each copy holds the
+whole blob under its own digest, so the lookup from a catalog block to a
+byte range inside a segment works unchanged and reading a segment needs no
+stripe record. The first copy's location is recorded for the CAR, as in
+step 5; the other copies' locations are not recorded yet. `/index/add`
+follows as before.
+
+Before each ship attempt sends anything, the two stripes are written on the
+segment's row (`car_stripe` and `index_stripe`, the multihash of each S):
+the ship asks the uploader for them (`uploader.CatalogStriper`, which
+`Forge` answers from the shard alone) and stores them with
+`MarkSegmentStripes`, and a failure of either fails the attempt. An
+uploader that stores blobs names none, and the columns stay NULL.
+DeleteBucket follows the row and sends one remove for each blob:
+`/stripe/remove` of the stripe the row names, or `/blob/remove` of the
+blob's digest when it names none. It does not read the region's setting,
+so a region that stops coding, or changes `CatalogCopies`, removes the
+stripes its rows name, and a ship interrupted after its
+`/stripe/add` leaves nothing the row does not name: an unshipped segment's
+index stripe is removed too. Either remove succeeds when the space holds
+nothing. Two cases stay out of reach. A segment whose first ship attempt
+stored a blob and whose retry stores a stripe, or the reverse, has one row
+for two stored copies: the row names the stripe, and the blob stays in the
+space. And an interrupted ship of an index stored as a plain blob cannot be
+named: its digest is written only when the segment is marked shipped.
+
 Multipart parts stop after step 2 (**parked**: durable, unaccepted) and
 each blob's `queue-space-shard.accept`, queued by the upload's
 `queue-multipart-upload.accept`, runs steps 3 and 4 in the background

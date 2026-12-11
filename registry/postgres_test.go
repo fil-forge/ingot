@@ -870,3 +870,55 @@ func TestCommitRootCountsObjects(t *testing.T) {
 	require.Equal(t, int64(2), got[len(got)-1].Added, "counted %+v, want 2 added and 2 removed", got)
 	require.Equal(t, int64(2), got[len(got)-1].Removed, "counted %+v, want 2 added and 2 removed", got)
 }
+
+// openSegment inserts an open catalog segment row for bucket and returns its
+// seq.
+func openSegment(t *testing.T, r *registry.Postgres, bucket string) uint64 {
+	t.Helper()
+	seq, err := r.NextSegmentSeq(t.Context())
+	require.NoError(t, err, "NextSegmentSeq")
+	require.NoError(t, r.InsertSegmentOpen(t.Context(), blockstore.PlaneCatalog, seq, bucket), "InsertSegmentOpen")
+	return seq
+}
+
+func TestListSegmentsReturnsTheStripesASegmentWasMarkedWith(t *testing.T) {
+	r := registry.NewPostgres(pgtest.New(t))
+	seq := openSegment(t, r, "any-bucket")
+	car, index := liveDigest(t, "any car stripe"), liveDigest(t, "any index stripe")
+
+	require.NoError(t, r.MarkSegmentStripes(t.Context(), blockstore.PlaneCatalog, seq, car, index))
+
+	rows, err := r.ListSegments(t.Context(), blockstore.PlaneCatalog, "any-bucket")
+	require.NoError(t, err)
+	require.Equal(t, []logstore.SegmentMeta{{
+		Seq: seq, Plane: blockstore.PlaneCatalog, Bucket: "any-bucket", State: logstore.StateOpen, DeadBytes: -1,
+		CARStripe: car, IndexStripe: index,
+	}}, rows)
+}
+
+func TestListRetiredSegmentsReturnsTheStripesASegmentWasMarkedWith(t *testing.T) {
+	r := registry.NewPostgres(pgtest.New(t))
+	seq := openSegment(t, r, "any-bucket")
+	car, index := liveDigest(t, "any car stripe"), liveDigest(t, "any index stripe")
+	require.NoError(t, r.MarkSegmentStripes(t.Context(), blockstore.PlaneCatalog, seq, car, index))
+
+	require.NoError(t, r.RetireSegment(t.Context(), blockstore.PlaneCatalog, seq, 3))
+
+	rows, err := r.ListRetiredSegments(t.Context(), blockstore.PlaneCatalog, "any-bucket")
+	require.NoError(t, err)
+	require.Equal(t, []logstore.SegmentMeta{{
+		Seq: seq, Plane: blockstore.PlaneCatalog, Bucket: "any-bucket", State: logstore.StateOpen, DeadBytes: -1, RetiredAt: 3,
+		CARStripe: car, IndexStripe: index,
+	}}, rows)
+}
+
+func TestListSegmentsReturnsNoStripesForASegmentNeverMarked(t *testing.T) {
+	r := registry.NewPostgres(pgtest.New(t))
+	seq := openSegment(t, r, "any-bucket")
+
+	rows, err := r.ListSegments(t.Context(), blockstore.PlaneCatalog, "any-bucket")
+	require.NoError(t, err)
+	require.Equal(t, []logstore.SegmentMeta{{
+		Seq: seq, Plane: blockstore.PlaneCatalog, Bucket: "any-bucket", State: logstore.StateOpen, DeadBytes: -1,
+	}}, rows)
+}

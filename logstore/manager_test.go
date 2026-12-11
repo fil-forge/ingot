@@ -218,13 +218,13 @@ func TestManager_RemoveBucketLog(t *testing.T) {
 	require.NoError(t, err, "beta block must survive alpha's removal")
 }
 
-// TestManager_QuiesceAndShippedSegmentDigests: quiescing joins the flush
+// TestManager_QuiesceAndShippedSegmentBlobs: quiescing joins the flush
 // pipeline so the enumeration afterwards is final — every shipped segment
 // contributes its CAR multihash and index-blob digest, sealed-but-unshipped
 // segments contribute their CAR only (a flush aborted after the CAR's
 // blob/add may have registered it), and a bucket with no sealed segments
 // contributes nothing.
-func TestManager_QuiesceAndShippedSegmentDigests(t *testing.T) {
+func TestManager_QuiesceAndShippedSegmentBlobs(t *testing.T) {
 	dir := t.TempDir()
 	meta := newFakeMeta()
 	flush := newRecordingFlush()
@@ -249,8 +249,8 @@ func TestManager_QuiesceAndShippedSegmentDigests(t *testing.T) {
 	}
 	require.NotZero(t, sealed, "expected the quiesce to force-seal the open segment")
 
-	digests, err := m.ShippedSegmentDigests(context.Background(), "alpha")
-	require.NoError(t, err, "ShippedSegmentDigests")
+	digests, err := m.ShippedSegmentBlobs(context.Background(), "alpha")
+	require.NoError(t, err, "ShippedSegmentBlobs")
 	// Every sealed segment contributes a 34-byte sha2-256 CAR multihash;
 	// shipped ones additionally the flush's index digest.
 	wantLen := 0
@@ -261,13 +261,14 @@ func TestManager_QuiesceAndShippedSegmentDigests(t *testing.T) {
 		}
 	}
 	require.Len(t, digests, wantLen, "got %d digests, want %d (sealed=%d shipped=%v)", len(digests), wantLen, sealed, shipped)
-	for _, d := range digests {
+	for _, b := range digests {
+		d := b.Digest
 		require.True(t, len(d) == 34 || string(d) == string(fakeIndexDigest), "unexpected digest %q (len %d)", d, len(d))
 	}
 
 	// A bucket with no sealed segments reports none, and the quiesced
 	// bucket reopens lazily for new appends.
-	got, err := m.ShippedSegmentDigests(context.Background(), "gamma")
+	got, err := m.ShippedSegmentBlobs(context.Background(), "gamma")
 	require.NoError(t, err, "gamma")
 	require.Empty(t, got, "gamma digests")
 	appendFor(t, m, "alpha", "post-quiesce-write")
@@ -307,17 +308,18 @@ func TestManager_ReleaseRetiredSegments(t *testing.T) {
 	}
 
 	// The unretired listing leaves retired segments to ReleaseRetiredSegments.
-	digests, err := m.ShippedSegmentDigests(ctx, "alpha")
-	require.NoError(t, err, "ShippedSegmentDigests")
-	for _, d := range digests {
-		seq, ok := cars[string(d)]
-		require.False(t, ok, "ShippedSegmentDigests lists retired segment %d", seq)
+	digests, err := m.ShippedSegmentBlobs(ctx, "alpha")
+	require.NoError(t, err, "ShippedSegmentBlobs")
+	for _, b := range digests {
+		seq, ok := cars[string(b.Digest)]
+		require.False(t, ok, "ShippedSegmentBlobs lists retired segment %d", seq)
 	}
 
 	released := map[string]int{}
 	refused := errors.New("release refused")
 	carCalls := 0
-	err = m.ReleaseRetiredSegments(ctx, "alpha", func(d multihash.Multihash) error {
+	err = m.ReleaseRetiredSegments(ctx, "alpha", func(b blockstore.SegmentBlob) error {
+		d := b.Digest
 		if _, ok := cars[string(d)]; ok {
 			if carCalls++; carCalls == 2 {
 				return refused
@@ -331,8 +333,8 @@ func TestManager_ReleaseRetiredSegments(t *testing.T) {
 	require.NoError(t, err, "ListRetiredSegments")
 	require.Len(t, left, len(retired)-1, "retired rows left after one segment's release")
 
-	require.NoError(t, m.ReleaseRetiredSegments(ctx, "alpha", func(d multihash.Multihash) error {
-		released[string(d)]++
+	require.NoError(t, m.ReleaseRetiredSegments(ctx, "alpha", func(b blockstore.SegmentBlob) error {
+		released[string(b.Digest)]++
 		return nil
 	}), "retried ReleaseRetiredSegments")
 	for car, seq := range cars {
@@ -353,4 +355,53 @@ func TestManager_RejectsUnsafeBucketNames(t *testing.T) {
 		_, err := m.logFor(context.Background(), name)
 		require.Error(t, err, "logFor(%q) should fail", name)
 	}
+}
+
+// anyStripedRow is the row of a sealed segment whose ship recorded both
+// stripes, with the multihash of its CAR.
+func anyStripedRow(t *testing.T) (SegmentMeta, multihash.Multihash) {
+	t.Helper()
+	car, err := multihash.Sum([]byte("any car"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	decoded, err := multihash.Decode(car)
+	require.NoError(t, err)
+	return SegmentMeta{
+		Seq: 7, Plane: blockstore.PlaneCatalog, Bucket: "any-bucket", State: StateSealed, SHA256: decoded.Digest,
+		CARStripe: multihash.Multihash("any car stripe"), IndexStripe: multihash.Multihash("any index stripe"),
+	}, car
+}
+
+func TestShippedSegmentBlobsListsTheCARAndIndexStripesOfASealedSegmentThatHasNotShipped(t *testing.T) {
+	row, car := anyStripedRow(t)
+	meta := newFakeMeta()
+	meta.segments[row.Seq] = &row
+	m := &Manager{meta: meta}
+
+	blobs, err := m.ShippedSegmentBlobs(t.Context(), "any-bucket")
+
+	require.NoError(t, err)
+	require.Equal(t, []blockstore.SegmentBlob{
+		{Digest: car, Stripe: row.CARStripe},
+		{Stripe: row.IndexStripe},
+	}, blobs)
+}
+
+func TestReleaseRetiredSegmentsReleasesTheStripesOfARetiredSegment(t *testing.T) {
+	row, car := anyStripedRow(t)
+	row.ShippedAt, row.RetiredAt, row.IndexDigest = 2, 3, multihash.Multihash("any index digest")
+	meta := newFakeMeta()
+	meta.segments[row.Seq] = &row
+	m := &Manager{meta: meta}
+
+	var released []blockstore.SegmentBlob
+	err := m.ReleaseRetiredSegments(t.Context(), "any-bucket", func(b blockstore.SegmentBlob) error {
+		released = append(released, b)
+		return nil
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, []blockstore.SegmentBlob{
+		{Digest: car, Stripe: row.CARStripe},
+		{Digest: row.IndexDigest, Stripe: row.IndexStripe},
+	}, released)
 }
