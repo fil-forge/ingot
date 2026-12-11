@@ -1,6 +1,7 @@
 package s3frontend
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
@@ -357,14 +358,19 @@ func TestUploadPartCopyStoresThePartAsAStripeWhenTheRegionCodes(t *testing.T) {
 	require.True(t, string(src) == string(decryptStripe(t, b, e.Stripe, sent[0].envelope(t), len(src))), "the part read back from the stripe's data pieces differs from the source")
 }
 
-func TestUploadPartCopyFromASourceStoredAsStripesIsNotImplemented(t *testing.T) {
+func TestUploadPartCopyCopiesFromASourceStoredAsStripes(t *testing.T) {
 	b, _, _ := newStripeBackend(t)
-	putObjV(t, b, "any-source", codedBody())
+	src := codedBody()
+	putObjV(t, b, "any-source", src)
 	uploadID := mpCreate(t, b, "any-key", "", "")
 
-	_, err := upc(t, b, "any-key", uploadID, 1, "bk/any-source", nil)
+	res, err := upc(t, b, "any-key", uploadID, 1, "bk/any-source", nil)
+	require.NoError(t, err, "UploadPartCopy")
+	completeUpload(t, b, "any-key", uploadID, []types.CompletedPart{completed(res, 1)})
 
-	require.Equal(t, s3err.GetAPIError(s3err.ErrNotImplemented), err)
+	_, got, err := getObjV(t, b, "any-key", "")
+	require.NoError(t, err, "GetObject")
+	require.True(t, bytes.Equal(src, got), "the copied part differs from its source")
 }
 
 func TestCompleteMultipartUploadRefusesPartsStoredBothAsBlobsAndAsStripes(t *testing.T) {

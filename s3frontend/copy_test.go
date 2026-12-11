@@ -290,7 +290,7 @@ func TestPinBlobsRefusesABlobTheSpaceNoLongerHolds(t *testing.T) {
 	require.NoError(t, err)
 	var blobs msbucket.BlobRefs
 	blobs.Append(mustSum([]byte("released")), 8)
-	_, err = b.pinBlobs(ctx, st, blobs)
+	_, err = b.pinBlobs(ctx, st, blobs, false)
 	require.ErrorIs(t, err, spaceshardqueue.ErrBlobGone, "pinBlobs of an unlocated blob")
 }
 

@@ -94,7 +94,7 @@ func TestPendingReferenceHoldsTheBlobUntilItExpires(t *testing.T) {
 	blobs := storedBlobs(t, b, rv)
 	d := blobs[0].Digest
 	// A same-space copy that takes its reference and dies before its commit.
-	refs, err := b.pinBlobs(ctx, st, blobs)
+	refs, err := b.pinBlobs(ctx, st, blobs, false)
 	require.NoError(t, err, "pinBlobs")
 
 	deleteFrom(t, b, "bk", "k")
@@ -122,9 +122,9 @@ func TestAFailedWritesCleanupLeavesAnotherWritesReference(t *testing.T) {
 	require.NoError(t, err)
 	blobs := storedBlobs(t, b, rv)
 	d := blobs[0].Digest
-	failed, err := b.pinBlobs(ctx, st, blobs)
+	failed, err := b.pinBlobs(ctx, st, blobs, false)
 	require.NoError(t, err, "pinBlobs")
-	_, err = b.pinBlobs(ctx, st, blobs)
+	_, err = b.pinBlobs(ctx, st, blobs, false)
 	require.NoError(t, err, "pinBlobs")
 	deleteFrom(t, b, "bk", "k")
 	drainReleases(t, b)

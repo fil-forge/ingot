@@ -937,11 +937,8 @@ func (b *Backend) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.
 	if isRange {
 		readStart, readEnd = startOffset, startOffset+length-1
 	}
-	if err := readableBody(mf.Body); err != nil {
-		return nil, err
-	}
 	blobs := mf.Body.Index(b.read, st.Space)
-	opener, err := b.bodyOpener(ctx, st.Space, blobs, mf.Plaintext, readStart, readEnd)
+	opener, err := b.storedBodyOpener(ctx, st.Space, mf.Body, blobs, mf.Plaintext, readStart, readEnd)
 	if err != nil {
 		return nil, err
 	}
