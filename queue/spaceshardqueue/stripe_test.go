@@ -860,3 +860,28 @@ func TestParkStripeAfterAnAcceptThatFailedForGoodParksTheNewPiecesOverItsRows(t 
 
 	require.Equal(t, parksOf(second), f.parked(t, s))
 }
+
+func TestPinStripeTakesAReferenceOnTheStripeQueueToAStripeTheSpaceHolds(t *testing.T) {
+	f := newStripeFixture(t)
+	pieces := sentPieces(t, "any")
+	s := stripeOf(pieces)
+	_, err := f.add(t, pieces)
+	require.NoError(t, err)
+
+	_, err = f.q.PinStripe(t.Context(), f.space, "any-bucket", s, spaceshardqueue.ReleaseTask{})
+
+	require.NoError(t, err)
+	require.Equal(t, 2, f.references(t, s))
+	require.Equal(t, [][]uploader.UploadedBlob{pieces}, f.service.concluded, "a pin concludes nothing")
+	require.Empty(t, f.ended(t, spaceshardqueue.Name, spaceshardqueue.AddAction), "adds on the blob queue")
+}
+
+func TestPinStripeFailsForAStripeTheSpaceDoesNotHold(t *testing.T) {
+	f := newStripeFixture(t)
+	s := stripeOf(sentPieces(t, "any"))
+
+	_, err := f.q.PinStripe(t.Context(), f.space, "any-bucket", s, spaceshardqueue.ReleaseTask{})
+
+	require.ErrorIs(t, err, spaceshardqueue.ErrBlobGone)
+	require.Zero(t, f.references(t, s))
+}

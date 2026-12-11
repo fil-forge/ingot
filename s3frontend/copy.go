@@ -294,7 +294,7 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 				return s3response.CopyObjectOutput{}, err
 			}
 		}
-		if refs, err = b.pinBlobs(ctx, bucketState, blobs); err != nil {
+		if refs, err = b.pinBlobs(ctx, bucketState, blobs, srcMf.Body.Striped()); err != nil {
 			if errors.Is(err, spaceshardqueue.ErrBlobGone) {
 				return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 			}
@@ -369,9 +369,10 @@ func (b *Backend) copySourceBucket(ctx context.Context, dst *registry.State, src
 }
 
 // pinBlobs takes a same-space copy's reference to each of the source's blobs,
-// for the copy's commit to claim, and returns them by string(digest). A blob
-// the space no longer holds fails with errBlobGone.
-func (b *Backend) pinBlobs(ctx context.Context, bucket *registry.State, blobs msbucket.BlobRefs) (map[string]taskrunner.TaskID, error) {
+// or stripes when striped, for the copy's commit to claim, and returns them
+// by string(digest). A blob or stripe the space no longer holds fails with
+// errBlobGone.
+func (b *Backend) pinBlobs(ctx context.Context, bucket *registry.State, blobs msbucket.BlobRefs, striped bool) (map[string]taskrunner.TaskID, error) {
 	release := b.releaseAuthority(ctx, bucket.Space)
 	refs := make(map[string]taskrunner.TaskID, len(blobs))
 	for _, blob := range blobs {
@@ -379,7 +380,16 @@ func (b *Backend) pinBlobs(ctx context.Context, bucket *registry.State, blobs ms
 		if _, ok := refs[k]; ok {
 			continue
 		}
-		ref, err := b.addBlob(ctx, bucket.Space, bucket.Name, blob.Digest, 0, spaceshardqueue.Copy, nil, release)
+		var ref taskrunner.TaskID
+		var err error
+		if striped {
+			ref, err = b.blobs.PinStripe(ctx, bucket.Space, bucket.Name, msbucket.StripeLink(blob.Digest), release)
+			if errors.Is(err, spaceshardqueue.ErrBusy) {
+				err = s3err.GetAPIError(s3err.ErrSlowDown)
+			}
+		} else {
+			ref, err = b.addBlob(ctx, bucket.Space, bucket.Name, blob.Digest, 0, spaceshardqueue.Copy, nil, release)
+		}
 		if err != nil {
 			return nil, err
 		}

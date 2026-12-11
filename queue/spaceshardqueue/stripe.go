@@ -60,6 +60,34 @@ func (q *Queue) ParkStripe(ctx context.Context, space did.DID, bucket string, s 
 	return res.ref, err
 }
 
+// PinStripe runs a queue-space-stripe.add for a same-space copy of a body
+// that lists the stripe s, written to bucket in space, and returns the
+// reference it took. The copy sends nothing: the add takes the reference
+// while a piece of s is located, and fails with ErrBlobGone when none is. It
+// runs on the stripe's subject, so a release of s either runs first, and the
+// copy finds it gone, or finds the copy's reference and leaves it.
+func (q *Queue) PinStripe(ctx context.Context, space did.DID, bucket string, s cid.Cid, release ReleaseTask) (taskrunner.TaskID, error) {
+	res, err := q.add(ctx, StripeName, space, bucket, s.Hash(), 0, Copy, release)
+	return res.ref, err
+}
+
+// holdsStripe reports whether space holds the stripe for provided digest
+func (q *Queue) holdsStripe(ctx context.Context, space did.DID, digest multihash.Multihash) (bool, error) {
+	if q.pieces == nil {
+		return false, nil
+	}
+	pieces, err := q.pieces.StripePieces(ctx, space, digest)
+	if err != nil {
+		return false, fmt.Errorf("lookup stripe pieces: %w", err)
+	}
+	for _, p := range pieces {
+		if p.URL != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // runStripeAdd is queue-space-stripe.add: it takes the write's pending
 // reference to the stripe (takePendingRef) and concludes the stripe, whose
 // pieces went to their nodes as the body arrived, traced as a stripe.upload
@@ -69,7 +97,8 @@ func (q *Queue) ParkStripe(ctx context.Context, space did.DID, bucket string, s 
 // failed add removes the stripe. A stripe the space holds already is
 // concluded all the same: the upload service accepts none of the new pieces
 // and the receipt locates the ones it holds. An add in Part mode takes the
-// reference and parks the stripe instead (parkStripe).
+// reference and parks the stripe instead (parkStripe), and one in Copy mode
+// takes it on a stripe the space holds (PinStripe).
 func (q *Queue) runStripeAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) (_ []byte, err error) {
 	space, digest, err := ParseSubject(t.Subject)
 	if err != nil {
@@ -78,6 +107,19 @@ func (q *Queue) runStripeAdd(ctx context.Context, ex *taskrunner.Exec, t taskrun
 	var args AddTask
 	if err := args.UnmarshalCBOR(bytes.NewReader(t.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decode add: %w", err))
+	}
+	if args.Mode == Copy {
+		held, err := q.holdsStripe(ctx, space, digest)
+		if err != nil {
+			return nil, err
+		}
+		if !held {
+			return nil, ErrBlobGone
+		}
+		if err := q.takePendingRef(ctx, ex, t, space, digest, args.Release); err != nil {
+			return nil, err
+		}
+		return addResult{ref: t.ID, reused: true}.encode(), nil
 	}
 	pieces, _ := ctx.Value(addStripeKey{}).([]uploader.UploadedBlob)
 	if len(pieces) == 0 {
