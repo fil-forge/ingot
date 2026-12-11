@@ -322,7 +322,7 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 // size is the body's declared length (see splitBody); plaintext stores the
 // body as received (see storesPlaintext).
 func (b *Backend) ingestBody(ctx context.Context, bucket *registry.State, r io.Reader, size int64, md5Src bodyMD5Source, plaintext bool) (writtenBody, map[string]taskrunner.TaskID, error) {
-	body, err := b.splitBody(ctx, bucket.Space, r, size, md5Src, plaintext, !b.dropAcceptedBodies, b.stripeK > 0)
+	body, err := b.splitBody(ctx, bucket.Space, r, size, md5Src, plaintext, !b.dropAcceptedBodies)
 	if err != nil {
 		return writtenBody{}, nil, err
 	}
@@ -390,10 +390,10 @@ func declaredLength(n *int64) int64 {
 //
 // size is the body's declared length; a body that turns out a different
 // length fails. cache tees each blob into the cache, for the write to adopt
-// once the provider holds it. stripes stores each piece of the split as a
-// stripe, of which no local copy is kept. opts are passed through to the
+// once the provider holds it. In a region that codes each piece of the split
+// is stored as a stripe, of which no local copy is kept. opts are passed through to the
 // split (a part skips the whole-body tree).
-func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, size int64, md5Src bodyMD5Source, plaintext, cache, stripes bool, opts ...msbucket.SplitOption) (_ writtenBody, err error) {
+func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, size int64, md5Src bodyMD5Source, plaintext, cache bool, opts ...msbucket.SplitOption) (_ writtenBody, err error) {
 	// The span covers receiving the body (it streams in from the client as
 	// SplitSizedBody reads it), encrypting it and sending it to its
 	// providers; the body.received event marks where the client finished
@@ -434,7 +434,7 @@ func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, siz
 		splitOpts = append(splitOpts, msbucket.WithoutMD5())
 	}
 	maxPiece := b.maxBlobSize
-	if stripes {
+	if b.stripeK > 0 {
 		enc.stripes, enc.stripeK, enc.stripeM = b.stripes, b.stripeK, b.stripeM
 		maxPiece = stripeChunkLimit(b.stripeK, b.maxBlobSize)
 	}

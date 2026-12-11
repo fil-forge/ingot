@@ -32,7 +32,7 @@ func newMultipartMetrics(mp metric.MeterProvider, b *Backend, logger *zap.Logger
 	meter := mp.Meter(meterName)
 	m := multipartMetrics{acceptPasses: noop.Int64Counter{}, completeDeferred: noop.Int64Counter{}}
 	if c, err := meter.Int64Counter("ingot.multipart.accept_passes", metric.WithUnit("{pass}"),
-		metric.WithDescription("Multipart part blobs concluded, by outcome: accepted, or failed (the blob's accept retries; a timed-out conclude included)")); err == nil {
+		metric.WithDescription("Multipart part blobs and part stripes concluded, by outcome: accepted, or failed (the accept retries; a timed-out conclude included)")); err == nil {
 		m.acceptPasses = c
 	} else {
 		logger.Warn("multipart metrics: create accept_passes counter", zap.Error(err))

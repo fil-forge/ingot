@@ -87,7 +87,7 @@ func mapUploadError(err error, op string) error {
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
 	case errors.Is(err, multipartqueue.ErrPreconditionFailed):
 		return s3err.GetAPIError(s3err.ErrPreconditionFailed)
-	case errors.Is(err, multipartqueue.ErrInvalidPart):
+	case errors.Is(err, multipartqueue.ErrInvalidPart), errors.Is(err, multipartqueue.ErrMixedParts):
 		return s3err.GetAPIError(s3err.ErrInvalidPart)
 	case errors.Is(err, multipartqueue.ErrMalformedPartList):
 		return s3err.GetAPIError(s3err.ErrMalformedXML)
@@ -150,7 +150,10 @@ func partError(e *multipartqueue.PartError) error {
 // Complete hashes again.
 type uploadBodies struct{ b *Backend }
 
-func (u uploadBodies) BodyOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
+func (u uploadBodies) BodyOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, stripes [][]byte, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
+	if len(stripes) > 0 {
+		return u.b.stripeBodyOpener(ctx, space, blobs, stripes, plaintext, start, end)
+	}
 	return u.b.bodyOpener(ctx, space, blobs, plaintext, start, end)
 }
 

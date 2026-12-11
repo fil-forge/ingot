@@ -429,6 +429,7 @@ func New(d Deps) (*Backend, error) {
 			Multipart:        d.Multipart,
 			Intents:          d.Intents,
 			Parks:            d.Parks,
+			Pieces:           d.Pieces,
 			Read:             b.read,
 			Bodies:           uploadBodies{b},
 			Buckets:          b.buckets,

@@ -451,7 +451,10 @@ durable and accepted in Piri, so a crash never leaves a catalog entry pointing a
 Parts upload concurrently, and each part's blobs are accepted while the client is still uploading.
 Each upload's `queue-multipart-upload.accept` task queues a `queue-space-shard.accept` for each
 blob of its parked parts, which concludes that blob under the blob's own subject, so `Complete` has
-only the last few parts left to accept before it commits.
+only the last few parts left to accept before it commits. In a region that codes a part is stored
+as erasure coding stripes, parked and accepted the same way on `queue-space-stripe`: `UploadPart`
+answers once the pieces are on their nodes, and each stripe's `queue-space-stripe.accept`
+concludes it.
 
 ```
 create, add-part, complete, abort and reap run on queue-multipart-upload (subject = uploadId; one at a time)
@@ -460,6 +463,9 @@ CreateMultipartUpload → queue-multipart-upload.create: queue-bucket.admit-uplo
                         session TTL out (multipart_session_ttl, default 7 days)
 UploadPart(n)         → ingest + split; blob/add + PUT as the body arrives
                         queue-space-shard.add per blob → PARKED (park row + pending reference)
+                        a region that codes: stripe/add + PUT per piece; queue-space-stripe.add
+                        in part mode per stripe → PARKED (put state on its piece rows + pending
+                        reference); the part row carries the stripes' records
                         queue-multipart-upload.add-part: record part (parked), taking the
                         references over, and queue the upload's
                         queue-multipart-upload.accept in the same transaction;
@@ -467,8 +473,9 @@ UploadPart(n)         → ingest + split; blob/add + PUT as the body arrives
                         ETag = hex(part MD5); a part keeps no local copy
 queue-multipart-upload.accept (on the upload's subject, in turn with its other changes)
      session not open → nothing to do
-     queue, with its commit, a queue-space-shard.accept per blob of the parked parts
-        (a replacement due now: one pending per blob); a part with no blobs → accepted
+     queue, with its commit, a queue-space-shard.accept per blob of the parked parts, or a
+        queue-space-stripe.accept per stripe of a parked part stored as stripes
+        (a replacement due now: one pending per blob or stripe); a part with no blobs → accepted
 queue-space-shard.accept (subject = space/digest: never beside the blob's release or adds)
      located → nothing to conclude; nothing in the space references it → left for its release
      parked → conclude it (one /ucan/conclude, 2 min timeout); writes commit with the task:
@@ -478,26 +485,35 @@ queue-space-shard.accept (subject = space/digest: never beside the blob's releas
         limit, from 5 s, up to 5 min apart
      the provider no longer holds the allocation → drop the park and fail for good;
         Complete answers InvalidPart for the part, and the client uploads it again
+queue-space-stripe.accept (subject = space/multihash of S: never beside the stripe's release or adds)
+     every piece located → nothing to conclude; nothing references it → left for its release
+     parked → conclude the stored pieces (one /ucan/conclude, 2 min timeout); writes commit with
+        the task: each piece located, the put state cleared; intent → accepted;
+        take the stripe off its parts' lists; a part left with none → accepted
+     a failed conclude retries as a blob's does
+     the upload service does not accept the stripe → clear the put state and fail for good;
+        Complete answers InvalidPart for the part, and the client uploads it again
 CompleteMultipartUpload([parts]) → queue-multipart-upload.complete
      waiting > 10 s behind the upload's other changes → 409 OperationAborted
      upload already completed → replay its ETag and version id
      validate parts (S3 rules); check the re-hash budget; reserve and report the version id
-     queue the accept of each blob of the named parts still parked (omitted parts cannot
-        fail it), committed at once, then bring them forward and wait for them; their writes
-        commit before Complete reads the parts and assembles the tree
+     queue the accept of each blob or stripe of the named parts still parked (omitted parts
+        cannot fail it), committed at once, then bring them forward and wait for them; their
+        writes commit before Complete reads the parts and assembles the tree
      accepts not finished within 30 s → 409 OperationAborted, the upload stays open
-     a named part still parked (its blob's accept failed) → Complete fails, for a retry
-     a named part not accepted with the same blobs → InvalidPart, and the client uploads it again
+     a named part still parked (its blob's or stripe's accept failed) → Complete fails, for a retry
+     a named part not accepted with the same blobs or stripes → InvalidPart, and the client
+        uploads it again
      COMMIT (queue-bucket.commit as a sync child, a Put change): manifest pins ordered
         [blobs..]+ranges; object ETag = hex(md5(concat part MD5s)) + "-N";
         splice; blob_refs += version per digest; guarded root advance;
         in the same transaction: session open→completed (guarded), part trees deleted,
-        releases of the unlisted parts' blobs queued, queue-multipart-upload.reap
-        scheduled one session TTL out
+        releases of the unlisted parts' blobs and stripes queued, each on the queue of its
+        kind, queue-multipart-upload.reap scheduled one session TTL out
 AbortMultipartUpload (or the auto-abort) → queue-multipart-upload.abort
      open uploads only; delete the session (parts cascade) and queue a release, due now,
-        of each part blob still there to release
-     parked blobs → abort;  accepted blobs → remove (§6)
+        of each part blob or stripe still there to release
+     parked blobs → abort;  accepted blobs → remove (§6);  stripes → /stripe/remove
 queue-multipart-upload.reap
      delete the completed session and its parts; releases nothing
 ```
@@ -1018,7 +1034,8 @@ CREATE TABLE ingot.multipart_parts (
                       CHECK (state IN ('parked','accepted')),
     created_at    timestamptz NOT NULL DEFAULT now(),
     checksum      text   NOT NULL DEFAULT '',
-    unaccepted    bytea[] NOT NULL DEFAULT '{}',         -- a parked part's blobs still to be accepted; each blob's accept takes itself off
+    unaccepted    bytea[] NOT NULL DEFAULT '{}',         -- a parked part's blobs or stripes still to be accepted; each one's accept takes itself off
+    stripe_records bytea[],                              -- a part stored as stripes: each stripe's encoded record, once, for Complete to write, and blob_digests then names stripes, whose accepts and releases are queue-space-stripe tasks; NULL for a part of blobs
     PRIMARY KEY (upload_id, part_number),
     CHECK (span_lengths IS NULL OR cardinality(span_lengths) = cardinality(blob_digests))
 );
@@ -1133,8 +1150,9 @@ parts of its open multipart sessions, counted in one statement
 (`registry.CountReferences`). The drop of the last claim queues `remove(digest)`
 ([§6](#6-the-forgechain-layer)) as a `queue-space-shard.release` task on the task runner, subject
 `<space>/<hex digest>`, in the same transaction and due after the release grace; the release does
-nothing while any reference remains. A stripe of a striped body is released the same way by a
-`queue-space-stripe.release`, on the subject of the space and the multihash of S.
+nothing while any reference remains. A stripe of a striped body, or of a multipart part stored as
+stripes, is released the same way by a `queue-space-stripe.release`, on the subject of the space
+and the multihash of S.
 `upload_intents` and `blob_parks` are keyed by
 `(space, digest)`, like every other blob table — the disk-side and park-side indexes, shared across whatever objects of the
 space reference the same bytes. The cached file itself is one per digest, shared across spaces, and

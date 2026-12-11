@@ -545,6 +545,9 @@ func (s *testStore) PutPart(ctx context.Context, p registry.MultipartPart, tree 
 	if err := s.tasks.CancelTx(ctx, tx, spaceshardqueue.Name, w.Expiries...); err != nil {
 		return nil, err
 	}
+	if err := s.tasks.CancelTx(ctx, tx, spaceshardqueue.StripeName, w.StripeExpiries...); err != nil {
+		return nil, err
+	}
 	var released []multihash.Multihash
 	for _, r := range w.Releases {
 		released = append(released, r.Digest)
