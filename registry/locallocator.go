@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 
 	"github.com/fil-forge/libforge/blobindex"
@@ -23,6 +24,19 @@ type InclusionReader interface {
 	GetInclusion(ctx context.Context, space did.DID, digest mh.Multihash) (*BlobInclusion, error)
 }
 
+// PieceReader finds where a stripe's piece is stored.
+type PieceReader interface {
+	// PieceLocation returns where a located piece of a stripe in space with
+	// the given digest is stored, or ErrNotFound. Pieces that share a digest
+	// hold the same bytes, so any one of them answers. The location's size
+	// is pieceSizeUnknown.
+	PieceLocation(ctx context.Context, space did.DID, digest mh.Multihash) (*BlobLocation, error)
+}
+
+// pieceSizeUnknown is the size of a piece's location: a piece's row holds
+// no size, so its range is open-ended and a read of it names its own range.
+const pieceSizeUnknown = math.MaxInt64
+
 // LocalLocator resolves a blob's retrieval location from the local
 // blob_locations + shard_inclusions tables instead of the indexing-service —
 // the appliance read tier (the R0/R1 reduction, docs/architecture.md §8). It
@@ -40,20 +54,21 @@ type InclusionReader interface {
 // inclusive — see Forge.GetBlock). A catalog block (manifest / MST node) is
 // stored *inside* a shipped segment CAR: it resolves via its shard_inclusions
 // row to the shard's blob_locations row, with the inner byte range — which is
-// what keeps retention-retired catalog blocks readable.
+// what keeps retention-retired catalog blocks readable. A stripe's piece is
+// stored whole on its node and resolves from its stripe_pieces row.
 //
-// LocationReader / InclusionReader are the read slices of LocationStore /
-// InclusionStore the LocalLocator needs. *Postgres
-// satisfies both.
+// LocationReader / InclusionReader / PieceReader are the read slices of the
+// stores the LocalLocator needs. *Postgres satisfies all three.
 type LocalLocator struct {
 	locations  LocationReader
 	inclusions InclusionReader
+	pieces     PieceReader
 }
 
-// NewLocalLocator builds a LocalLocator over the blob-location and
-// shard-inclusion tables.
-func NewLocalLocator(locations LocationReader, inclusions InclusionReader) *LocalLocator {
-	return &LocalLocator{locations: locations, inclusions: inclusions}
+// NewLocalLocator builds a LocalLocator over the blob-location,
+// shard-inclusion and stripe-piece tables.
+func NewLocalLocator(locations LocationReader, inclusions InclusionReader, pieces PieceReader) *LocalLocator {
+	return &LocalLocator{locations: locations, inclusions: inclusions, pieces: pieces}
 }
 
 var _ locator.Locator = (*LocalLocator)(nil)
@@ -81,7 +96,8 @@ func (l *LocalLocator) Locate(ctx context.Context, spaces []did.DID, digest mh.M
 }
 
 // locateIn resolves digest within one space: whole-blob row first, then the
-// inclusion → shard-location path. Returns ErrNotFound when neither exists.
+// inclusion → shard-location path, then a stripe's piece. Returns ErrNotFound
+// when none exists.
 func (l *LocalLocator) locateIn(ctx context.Context, space did.DID, digest mh.Multihash) (locator.Location, error) {
 	bl, err := l.locations.GetLocation(ctx, space, digest)
 	if err == nil {
@@ -92,10 +108,17 @@ func (l *LocalLocator) locateIn(ctx context.Context, space did.DID, digest mh.Mu
 	}
 
 	inc, err := l.inclusions.GetInclusion(ctx, space, digest)
-	if err != nil {
+	if errors.Is(err, ErrNotFound) {
+		piece, err := l.pieces.PieceLocation(ctx, space, digest)
 		if errors.Is(err, ErrNotFound) {
 			return locator.Location{}, ErrNotFound
 		}
+		if err != nil {
+			return locator.Location{}, fmt.Errorf("local locator: get piece location: %w", err)
+		}
+		return blobLocationToLocation(space, digest, piece)
+	}
+	if err != nil {
 		return locator.Location{}, fmt.Errorf("local locator: get inclusion: %w", err)
 	}
 	shardLoc, err := l.locations.GetLocation(ctx, space, inc.ShardDigest)

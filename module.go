@@ -620,12 +620,13 @@ func provideMigrationHook(pool *pgxpool.Pool, tasks *taskrunner.Runner, logger *
 // indexing-service — same retrieval path, no indexer dependency for reads
 // (docs/architecture.md §8). Whole blobs resolve directly; catalog blocks in
 // retention-retired segments resolve through their inclusion row to a ranged
-// read of the shipped shard. Per-space retrieval authority is the
+// read of the shipped shard, and a stripe's piece through its stripe_pieces
+// row. Per-space retrieval authority is the
 // request-scoped proof store the IAM service stashes on the context; Forge
 // reads it from there, so this reader takes no proof dependency.
-func provideForgeReader(cfg config.Config, blobClient blobHTTPClient, id identity.Identity, locations registry.LocationStore, inclusions registry.InclusionStore, logger *zap.Logger) (blockstore.BlockReader, error) {
+func provideForgeReader(cfg config.Config, blobClient blobHTTPClient, id identity.Identity, locations registry.LocationStore, inclusions registry.InclusionStore, pieces registry.StripeStore, logger *zap.Logger) (blockstore.BlockReader, error) {
 	forge, err := blockstore.NewForge(blockstore.ForgeConfig{
-		Locator:    registry.NewLocalLocator(locations, inclusions),
+		Locator:    registry.NewLocalLocator(locations, inclusions, pieces),
 		Signer:     id,
 		HTTPClient: blobClient.Client,
 		Logger:     logger,

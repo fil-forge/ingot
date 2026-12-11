@@ -59,10 +59,19 @@ import (
 // optional. The guard below only turns a mis-built harness into a clear
 // error instead of a nil-pointer panic.
 func (b *Backend) bodyOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
+	return b.rangeOpener(ctx, space, blobs, nil, plaintext, start, end)
+}
+
+// rangeOpener is bodyOpener for a body of blobs (stripes nil) or of the
+// stripes whose records stripes holds.
+func (b *Backend) rangeOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, stripes recordsByStripe, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
 	if b.regionKeys == nil || b.encParams == nil {
 		return nil, errors.New("s3frontend: encryption dependencies not configured (EncParams, RegionKeys)")
 	}
 	plain := msbucket.NewPlainOpener(b.read)
+	if stripes != nil {
+		plain = plainStripeOpener{read: b.read, stripes: stripes}
+	}
 	if plaintext || end < start {
 		return plain, nil
 	}
@@ -70,6 +79,7 @@ func (b *Backend) bodyOpener(ctx context.Context, space did.DID, blobs msbucket.
 		read:      b.read,
 		keys:      b.regionKeys,
 		enc:       make(map[string]encBlob),
+		stripes:   stripes,
 		b:         b,
 		space:     space,
 		blobs:     blobs,
@@ -98,6 +108,10 @@ type decryptingOpener struct {
 	read blockstore.BlobReader
 	keys regionkey.Provider
 	enc  map[string]encBlob
+	// stripes, when set, says the body's blobs are stripes, and holds their
+	// records: a stripe's stored size is its record's, and its stored bytes
+	// are read from its data pieces.
+	stripes recordsByStripe
 
 	b                  *Backend
 	space              did.DID
@@ -137,9 +151,11 @@ func (o *decryptingOpener) prefetch(ctx context.Context, off int64) error {
 	// out of reach of whoever can write to the object store. The chunk
 	// geometry is derived from it, so a truncated or padded stored blob
 	// surfaces as a decrypt error rather than as silently wrong bytes.
-	locs, err := o.b.locations.GetLocations(ctx, o.space, covered)
-	if err != nil {
-		return fmt.Errorf("s3frontend: encrypted blob locations: %w", err)
+	var locs map[string]registry.BlobLocation
+	if o.stripes == nil {
+		if locs, err = o.b.locations.GetLocations(ctx, o.space, covered); err != nil {
+			return fmt.Errorf("s3frontend: encrypted blob locations: %w", err)
+		}
 	}
 	for _, d := range covered {
 		p, ok := params[string(d)]
@@ -150,6 +166,13 @@ func (o *decryptingOpener) prefetch(ctx context.Context, off int64) error {
 			return fmt.Errorf("s3frontend: blob %x has no encryption-params row; refusing to serve ciphertext", d)
 		}
 		loc, ok := locs[string(d)]
+		if o.stripes != nil {
+			rec, striped := o.stripes[string(d)]
+			if !striped {
+				return fmt.Errorf("s3frontend: stripe %s has no record; refusing to read it", msbucket.StripeLink(d))
+			}
+			loc.Size, ok = stripeSize(rec), true
+		}
 		if !ok {
 			return fmt.Errorf("s3frontend: encrypted blob %x has no recorded location: %w", d, registry.ErrNotFound)
 		}
@@ -209,7 +232,12 @@ func (o *decryptingOpener) OpenBlobRange(ctx context.Context, space did.DID, ref
 			ref.Digest, start, end, rr.Size())
 	}
 	spanStart, spanEnd := rr.CiphertextSpan()
-	span, err := blockstore.OpenBlobRangeOf(ctx, o.read, space, ref.Digest, spanStart, spanEnd)
+	var span io.ReadCloser
+	if o.stripes != nil {
+		span, err = o.stripes.open(ctx, o.read, space, ref.Digest, spanStart, spanEnd)
+	} else {
+		span, err = blockstore.OpenBlobRangeOf(ctx, o.read, space, ref.Digest, spanStart, spanEnd)
+	}
 	if err != nil {
 		_ = rr.Close()
 		return nil, fmt.Errorf("s3frontend: fetch ciphertext span of blob %x: %w", ref.Digest, err)

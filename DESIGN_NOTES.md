@@ -638,6 +638,16 @@ cancels the expiry it takes over on the stripe queue
 `DropRefsNow` are given digests or a space and no kind, and act on both
 queues: the queue that holds no task of a subject has nothing to run.
 
+A read of a stripe opens each piece by the piece's own digest. The local
+locator finds no blob location or inclusion for it and takes the node from
+the piece's row (`registry.Postgres.PieceLocation`), any located one when
+pieces share a digest. The row holds no size, so the location's range is
+open-ended and the read names its own range. Given the stripe's record,
+`s3frontend` reads a range of the stripe's stored bytes from its data pieces
+in the order the layout deals them, or from one copy
+(`stripeBodyOpener`), and decrypts it with the parameters under S. A piece
+that cannot be opened fails the read: nothing is rebuilt from parity.
+
 The row the write records takes its references over. A PutObject's or
 CopyObject's commit claims each blob with the add's task ID
 (`BlobClaim.Ref`): in the root advance's transaction the pending reference is
