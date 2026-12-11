@@ -257,22 +257,24 @@ func TestPieceLocationsListEveryCopyInSlotOrder(t *testing.T) {
 	require.Equal(t, []string{"https://node-a.test/blob", "https://node-b.test/blob", "https://node-c.test/blob"}, urlsOf(locs))
 }
 
-func TestInvalidatePieceLocationDropsOnlyThatNodesCopy(t *testing.T) {
+func TestDeleteStripePiecesForgetsOnlyThatStripe(t *testing.T) {
 	pool := pgtest.New(t)
 	pg := registry.NewPostgres(pool)
 	ctx := t.Context()
 	space := testutil.RandomDID(t)
-	stripe, copy := sumOf(t, "any stripe of copies"), sumOf(t, "the copied blob")
-	require.NoError(t, pg.PutStripePieces(ctx, space, stripe, []registry.StripePiece{
-		{Slot: 0, Digest: copy, Provider: "did:web:node-a", URL: "https://node-a.test/blob"},
-		{Slot: 1, Digest: copy, Provider: "did:web:node-b", URL: "https://node-b.test/blob"},
-	}))
+	removed, kept := sumOf(t, "a removed stripe"), sumOf(t, "a kept stripe")
+	copy, other := sumOf(t, "the removed stripe's blob"), sumOf(t, "the kept stripe's blob")
+	require.NoError(t, pg.PutStripePieces(ctx, space, removed, []registry.StripePiece{{Slot: 0, Digest: copy, Provider: "did:web:node-a", URL: "https://node-a.test/blob"}}))
+	require.NoError(t, pg.PutStripePieces(ctx, space, kept, []registry.StripePiece{{Slot: 0, Digest: other, Provider: "did:web:node-a", URL: "https://node-a.test/other"}}))
 
-	require.NoError(t, pg.InvalidatePieceLocation(ctx, space, copy, "did:web:node-a"))
+	require.NoError(t, pg.DeleteStripePieces(ctx, space, removed))
 
 	locs, err := pg.PieceLocations(ctx, space, copy)
 	require.NoError(t, err)
-	require.Equal(t, []string{"https://node-b.test/blob"}, urlsOf(locs))
+	require.Empty(t, locs)
+	locs, err = pg.PieceLocations(ctx, space, other)
+	require.NoError(t, err)
+	require.Equal(t, []string{"https://node-a.test/other"}, urlsOf(locs))
 }
 
 func urlsOf(locs []registry.BlobLocation) []string {

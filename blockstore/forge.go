@@ -1,12 +1,15 @@
 package blockstore
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/fil-forge/libforge/blobindex"
 	"github.com/fil-forge/libforge/commands"
@@ -55,11 +58,17 @@ var ErrNotFound = errors.New("blockstore: not found")
 // as a background job) cannot retrieve.
 type Forge struct {
 	locator locator.Locator
-	// fetch is retrieveAt, which tests replace.
-	fetch      func(ctx context.Context, space did.DID, digest mh.Multihash, loc locator.Location, target commands.CborURL, start, end int64) (io.ReadCloser, int64, error)
-	signer     ucan.Issuer // service identity (issuer of /content/retrieve invocations)
-	httpClient *http.Client
-	logger     *zap.Logger
+	// authorize is authority, fetch is retrieveAt, and shuffle orders a
+	// read's locations at random; tests replace them.
+	authorize func(ctx context.Context, space did.DID) (retrievalAuthority, error)
+	fetch     func(ctx context.Context, auth retrievalAuthority, loc locator.Location, target commands.CborURL) (io.ReadCloser, error)
+	shuffle   func([]locator.Location)
+	// firstByte and stall bound how long a location may keep a read
+	// waiting: for its first byte, and for each byte after.
+	firstByte, stall time.Duration
+	signer           ucan.Issuer // service identity (issuer of /content/retrieve invocations)
+	httpClient       *http.Client
+	logger           *zap.Logger
 }
 
 var (
@@ -86,7 +95,19 @@ type ForgeConfig struct {
 	HTTPClient *http.Client
 	// Logger is optional.
 	Logger *zap.Logger
+	// FirstByteTimeout is how long a location may take to send a read's
+	// first byte, and StallTimeout how long it may then pause, before the
+	// read moves on to the next location. Zero is DefaultFirstByteTimeout
+	// and DefaultStallTimeout.
+	FirstByteTimeout, StallTimeout time.Duration
 }
+
+// The defaults of ForgeConfig's timeouts.
+// shortcut: guesses; adjust once reads on real nodes are measured.
+const (
+	DefaultFirstByteTimeout = 5 * time.Second
+	DefaultStallTimeout     = 15 * time.Second
+)
 
 // NewForge constructs a Forge block reader. It uses cfg.Locator when set (the
 // appliance read tier); otherwise it builds an indexing-service-backed locator
@@ -134,192 +155,169 @@ func NewForge(cfg ForgeConfig) (*Forge, error) {
 		signer:     cfg.Signer,
 		httpClient: httpc,
 		logger:     logger,
+		shuffle:    shuffleLocations,
+		firstByte:  cmp.Or(cfg.FirstByteTimeout, DefaultFirstByteTimeout),
+		stall:      cmp.Or(cfg.StallTimeout, DefaultStallTimeout),
 	}
-	f.fetch = f.retrieveAt
+	f.authorize, f.fetch = f.authority, f.retrieveAt
 	return f, nil
 }
 
-// retrieve resolves c within space through the locator and issues a
-// UCAN-authorized /content/retrieve to the piri node that holds it, returning
-// the response body stream and the expected byte length (the location Range
-// is inclusive, so End-Start+1). The caller owns the returned reader and must
-// Close it. Shared by GetBlock (which buffers small catalog blocks) and
-// OpenBlob (which streams large body blobs straight through).
+// retrieve resolves digest within space through the locator and opens
+// start..end of it (an inclusive sub-range of the located bytes, HTTP Range
+// semantics; end < 0 is the locator's whole range) at one of its locations,
+// returning the reader and the expected byte length. The reader moves on to
+// the next location when the one it reads fails, and carries on from the
+// byte it reached (locationRead). The caller owns the reader and must Close
+// it.
 //
 // It logs any error before returning it. OpenBlob hands the returned reader
 // straight to the S3 layer, which streams it as a fixed-length body; a
-// retrieval that fails there (e.g. piri answering a failure receipt in an
-// empty 200 when it can't resolve a did:plc principal in the proof chain)
-// otherwise surfaces only as a bare client-side EOF mid-body, with nothing
-// attributable in ingot's own logs.
-// start/end select an inclusive sub-range of the located bytes (HTTP Range
-// semantics). end < 0 retrieves the locator's whole range (the entire blob,
-// for a body blob).
+// retrieval that fails there otherwise surfaces only as a bare client-side
+// EOF mid-body, with nothing attributable in ingot's own logs.
 func (f *Forge) retrieve(ctx context.Context, space did.DID, digest mh.Multihash, start, end int64) (io.ReadCloser, int64, error) {
-	rc, got, err := f.doRetrieve(ctx, space, digest, start, end)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		f.logger.Warn("forge: retrieve failed",
-			zap.Stringer("space", space), zap.String("digest", digestutil.Format(digest)), zap.Error(err))
+	r, err := f.openRead(ctx, space, digest, start, end)
+	if err != nil {
+		if !errors.Is(err, ErrNotFound) {
+			f.logger.Warn("forge: retrieve failed",
+				zap.Stringer("space", space), zap.String("digest", digestutil.Format(digest)), zap.Error(err))
+		}
+		return nil, 0, err
 	}
-	return rc, got, err
+	return r, r.length, nil
 }
 
-func (f *Forge) doRetrieve(ctx context.Context, space did.DID, digest mh.Multihash, start, end int64) (io.ReadCloser, int64, error) {
+func (f *Forge) openRead(ctx context.Context, space did.DID, digest mh.Multihash, start, end int64) (*locationRead, error) {
 	locations, err := f.locator.Locate(ctx, []did.DID{space}, digest)
 	if err != nil {
 		var nf locator.NotFoundError
 		if errors.As(err, &nf) {
-			return nil, 0, ErrNotFound
+			return nil, ErrNotFound
 		}
-		return nil, 0, fmt.Errorf("forge: locate %s: %w", digestutil.Format(digest), err)
+		return nil, fmt.Errorf("forge: locate %s: %w", digestutil.Format(digest), err)
 	}
 	if len(locations) == 0 {
-		return nil, 0, ErrNotFound
+		return nil, ErrNotFound
 	}
-
-	// Each location, and each of its URLs, is tried in turn, from the one
-	// the ctx's location offset names: the copies of a blob stored as copies
-	// are its locations. A node that answers that it does not hold the blob
-	// is invalidated.
-	if n, _ := ctx.Value(locationOffsetKey{}).(int); n%len(locations) != 0 {
-		n = (n%len(locations) + len(locations)) % len(locations)
-		locations = append(locations[n:len(locations):len(locations)], locations[:n]...)
-	}
-	var errs []error
-	for _, loc := range locations {
-		if len(loc.Commitment.Location) == 0 {
-			errs = append(errs, fmt.Errorf("forge: empty location URL set for %s at %s", digestutil.Format(digest), loc.Commitment.Node))
-			continue
-		}
-		for _, target := range loc.Commitment.Location {
-			rc, n, err := f.fetch(ctx, space, digest, loc, target, start, end)
-			if err == nil {
-				return rc, n, nil
-			}
-			errs = append(errs, err)
-			if ctx.Err() != nil {
-				return nil, 0, errors.Join(errs...)
-			}
-			if isNotAllocated(err) {
-				f.invalidate(ctx, space, loc)
-			}
+	for i := range locations {
+		if locations[i].Range, err = narrow(locations[i].Range, start, end); err != nil {
+			return nil, fmt.Errorf("forge: %s: %w", digestutil.Format(digest), err)
 		}
 	}
-	return nil, 0, errors.Join(errs...)
-}
-
-type locationOffsetKey struct{}
-
-// WithLocationOffset makes the reads through ctx try a blob's locations from
-// the n-th, wrapping round, so that a read asked for again after a failure
-// part way tries another copy first.
-func WithLocationOffset(ctx context.Context, n int) context.Context {
-	return context.WithValue(ctx, locationOffsetKey{}, n)
-}
-
-// notAllocated is the name of the failure a storage node answers a retrieve
-// with when it does not hold the blob in the space.
-const notAllocated = "NotAllocated"
-
-func isNotAllocated(err error) bool {
-	var named interface{ Name() string }
-	return errors.As(err, &named) && named.Name() == notAllocated
-}
-
-// invalidate has the locator invalidate loc's node, when it can.
-func (f *Forge) invalidate(ctx context.Context, space did.DID, loc locator.Location) {
-	fg, ok := f.locator.(locator.LocationInvalidator)
-	if !ok {
-		return
-	}
-	if err := fg.InvalidateLocation(ctx, space, loc.Commitment.Content, loc.Commitment.Node); err != nil {
-		f.logger.Warn("forge: invalidate a location", zap.Stringer("node", loc.Commitment.Node), zap.Error(err))
-	}
-}
-
-// retrieveAt issues the /content/retrieve of start..end of loc to target, one
-// URL of loc's node.
-func (f *Forge) retrieveAt(ctx context.Context, space did.DID, digest mh.Multihash, loc locator.Location, target commands.CborURL, start, end int64) (io.ReadCloser, int64, error) {
-	cm := loc.Commitment
-
-	// Narrow the located range to the caller's inclusive sub-range. loc.Range
-	// is inclusive too and, for a whole blob, starts at 0 — so the sub-range
-	// maps to [Range.Start+start, Range.Start+end], with the end clamped to
-	// the located end (HTTP Range semantics). The decrypting read path uses
-	// this to fetch only the ciphertext chunks it needs.
-	if end >= 0 {
-		first := loc.Range.Start + start
-		if start < 0 || end < start || first > loc.Range.End {
-			return nil, 0, fmt.Errorf("forge: range [%d,%d] of %s is unsatisfiable", start, end, digestutil.Format(digest))
-		}
-		last := loc.Range.Start + end
-		if last > loc.Range.End {
-			last = loc.Range.End
-		}
-		loc.Range = blobindex.Range{Start: first, End: last}
-	}
-
 	// The commitment's space scopes the retrieve capability; fall back to
 	// the caller's space if the commitment lacks one (the local locator
 	// always stamps it).
-	if cm.Space != did.Undef {
+	if cm := locations[0].Commitment; cm.Space != did.Undef {
 		space = cm.Space
 	}
+	auth, err := f.authorize(ctx, space)
+	if err != nil {
+		return nil, err
+	}
+	f.shuffle(locations)
+	nodes := NodeMemoryOf(ctx)
+	if nodes == nil {
+		nodes = NewNodeMemory()
+	}
+	r := &locationRead{
+		f: f, ctx: ctx, space: space, digest: digest, auth: auth, nodes: nodes,
+		locs:   locations,
+		length: locations[0].Range.End - locations[0].Range.Start + 1,
+	}
+	if err := r.open(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
 
-	// audience for the retrieve invocation is the storage provider that issued
-	// the location commitment.
-	provider := cm.Node
+// shuffleLocations orders a read's locations at random, so the reads of a
+// blob stored at several nodes spread over them, and a node that is down
+// costs only the reads that pick it first.
+func shuffleLocations(locs []locator.Location) {
+	rand.Shuffle(len(locs), func(i, j int) { locs[i], locs[j] = locs[j], locs[i] })
+}
 
-	// Retrieval authority is the requesting access key's space→…→agent
-	// chain, from the proof store the auth layer scoped onto this request's
-	// context. No store (a context that never passed through the IAM layer)
-	// or an empty chain is an auth gap, not absent data — surface it
-	// explicitly.
+// narrow narrows located range rg to the caller's inclusive sub-range
+// [start, end]. rg is inclusive too and, for a whole blob, starts at 0, so
+// the sub-range maps to [rg.Start+start, rg.Start+end], with the end clamped
+// to the located end (HTTP Range semantics). The decrypting read path uses
+// this to fetch only the ciphertext chunks it needs. end < 0 keeps rg.
+func narrow(rg blobindex.Range, start, end int64) (blobindex.Range, error) {
+	if end < 0 {
+		return rg, nil
+	}
+	first := rg.Start + start
+	if start < 0 || end < start || first > rg.End {
+		return rg, fmt.Errorf("range [%d,%d] is unsatisfiable", start, end)
+	}
+	return blobindex.Range{Start: first, End: min(rg.Start+end, rg.End)}, nil
+}
+
+// retrievalAuthority is the proof chain a retrieve from space is invoked
+// with.
+type retrievalAuthority struct {
+	space  did.DID
+	proofs []ucan.Delegation
+	links  []cid.Cid
+}
+
+// authority is the request's retrieval authority for space: the requesting
+// access key's space→…→agent chain, from the proof store the auth layer
+// scoped onto this request's context. No store (a context that never passed
+// through the IAM layer) or an empty chain is an auth gap, not absent data,
+// and is the same at every location.
+func (f *Forge) authority(ctx context.Context, space did.DID) (retrievalAuthority, error) {
 	store, ok := reqscope.ProofStore(ctx)
 	if !ok {
-		return nil, 0, fmt.Errorf("forge: no request-scoped retrieval authority for space %s", space)
+		return retrievalAuthority{}, fmt.Errorf("forge: no request-scoped retrieval authority for space %s", space)
 	}
 	proofs, links, err := store.ProofChain(ctx, f.signer.DID(), contentcmds.Retrieve.Command, space)
 	if err != nil {
-		return nil, 0, fmt.Errorf("forge: retrieval proof chain for %s: %w", space, err)
+		return retrievalAuthority{}, fmt.Errorf("forge: retrieval proof chain for %s: %w", space, err)
 	}
 	if len(proofs) == 0 {
-		return nil, 0, fmt.Errorf("forge: no retrieval authority for space %s (no cached delegation chain)", space)
+		return retrievalAuthority{}, fmt.Errorf("forge: no retrieval authority for space %s (no cached delegation chain)", space)
 	}
+	return retrievalAuthority{space: space, proofs: proofs, links: links}, nil
+}
 
+// retrieveAt issues the /content/retrieve of loc's range to target, one URL
+// of loc's node.
+func (f *Forge) retrieveAt(ctx context.Context, auth retrievalAuthority, loc locator.Location, target commands.CborURL) (io.ReadCloser, error) {
 	inv, err := contentcmds.Retrieve.Invoke(
 		f.signer,
-		space,
+		auth.space,
 		&contentcmds.RetrieveArguments{
-			Blob:  contentcmds.Blob{Digest: cm.Content},
+			Blob:  contentcmds.Blob{Digest: loc.Commitment.Content},
 			Range: contentcmds.Range{Start: uint64(loc.Range.Start), End: uint64(loc.Range.End)},
 		},
-		invocation.WithAudience(provider),
-		invocation.WithProofs(links...),
+		// The audience is the storage provider that issued the location
+		// commitment.
+		invocation.WithAudience(loc.Commitment.Node),
+		invocation.WithProofs(auth.links...),
 	)
 	if err != nil {
-		return nil, 0, fmt.Errorf("forge: build retrieve invocation: %w", err)
+		return nil, fmt.Errorf("forge: build retrieve invocation: %w", err)
 	}
 
 	rclient, err := retrieval.NewClient(target.URL(), retrieval.WithHTTPClient(f.httpClient))
 	if err != nil {
-		return nil, 0, fmt.Errorf("forge: build retrieval client: %w", err)
+		return nil, fmt.Errorf("forge: build retrieval client: %w", err)
 	}
 
 	_, _, meta, err := ucanexec.Execute[*contentcmds.RetrieveOK](
 		ctx, rclient, inv,
-		execution.WithDelegations(proofs...),
+		execution.WithDelegations(auth.proofs...),
 	)
 	if err != nil {
-		return nil, 0, fmt.Errorf("forge: retrieve %s: %w", digestutil.Format(digest), err)
+		return nil, fmt.Errorf("forge: retrieve %s from %s: %w", digestutil.Format(loc.Commitment.Content), loc.Commitment.Node, err)
 	}
 
 	hcRes, ok := meta.(*retrieval.HTTPHeaderResponseContainer)
 	if !ok {
-		return nil, 0, fmt.Errorf("forge: unexpected retrieval metadata type %T", meta)
+		return nil, fmt.Errorf("forge: unexpected retrieval metadata type %T", meta)
 	}
-	// Range is inclusive, so the expected length is End - Start + 1.
-	return hcRes.Body, loc.Range.End - loc.Range.Start + 1, nil
+	return hcRes.Body, nil
 }
 
 // GetBlock resolves the CID through the locator and retrieves the bytes from piri

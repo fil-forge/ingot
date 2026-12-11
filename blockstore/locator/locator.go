@@ -23,12 +23,6 @@ type Locator interface {
 	LocateMany(ctx context.Context, spaces []did.DID, digests []mh.Multihash) (blobindex.MultihashMap[[]Location], error)
 }
 
-// LocationInvalidator is a Locator that can stop returning a location: the read tier
-// calls InvalidateLocation when node answers that it does not hold digest in space.
-type LocationInvalidator interface {
-	InvalidateLocation(ctx context.Context, space did.DID, digest mh.Multihash, node did.DID) error
-}
-
 // Commitment is the fields extracted from a signed location commitment UCAN.
 type Commitment struct {
 	Node     did.DID

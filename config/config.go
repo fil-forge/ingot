@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/viper"
 	"go.uber.org/multierr"
 
+	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/internal/cors"
 )
@@ -192,6 +193,13 @@ type Config struct {
 	// cached. Empty →
 	// default 24h; under 1h is an error.
 	LocalBlobOrphanAge string `mapstructure:"local_blob_orphan_age" yaml:"local_blob_orphan_age"`
+	// ReadFirstByteTimeout is how long a storage node may take to send the
+	// first byte of a read, and ReadStallTimeout how long it may then pause
+	// (Go duration strings), before the read moves on to the blob's or
+	// piece's next location and the node is skipped for the rest of the
+	// request. Empty → 5s and 15s.
+	ReadFirstByteTimeout string `mapstructure:"read_first_byte_timeout" yaml:"read_first_byte_timeout"`
+	ReadStallTimeout     string `mapstructure:"read_stall_timeout" yaml:"read_stall_timeout"`
 	// CacheWrites moves each body's local copy into the cache once the
 	// provider has accepted it, so a read soon after a write is served from
 	// local disk. false drops the copy at once: local disk then holds only
@@ -374,6 +382,20 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 
 // parseDurationKnob parses a duration knob: empty takes def,
 // negative is an error.
+// ReadTimeouts resolves ReadFirstByteTimeout and ReadStallTimeout.
+func (c Config) ReadTimeouts() (firstByte, stall time.Duration, err error) {
+	if firstByte, err = parseDurationKnob("read_first_byte_timeout", c.ReadFirstByteTimeout, blockstore.DefaultFirstByteTimeout); err != nil {
+		return 0, 0, err
+	}
+	if stall, err = parseDurationKnob("read_stall_timeout", c.ReadStallTimeout, blockstore.DefaultStallTimeout); err != nil {
+		return 0, 0, err
+	}
+	if firstByte == 0 || stall == 0 {
+		return 0, 0, fmt.Errorf("ingot: read_first_byte_timeout %q and read_stall_timeout %q: must be positive", c.ReadFirstByteTimeout, c.ReadStallTimeout)
+	}
+	return firstByte, stall, nil
+}
+
 func parseDurationKnob(name, value string, def time.Duration) (time.Duration, error) {
 	if value == "" {
 		return def, nil

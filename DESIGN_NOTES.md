@@ -213,10 +213,12 @@ the blob's digest and size (`forgeclient.StoreCopies`). The ship's authority
 is then a `/stripe/add` chain, not a `/blob/add` one. Each copy holds the
 whole blob under its own digest, so the lookup from a catalog block to a
 byte range inside a segment works unchanged and reading a segment needs no
-stripe record. The first copy's location is recorded for the CAR, as in
-step 5, and every copy's location is recorded as a piece of the stripe
-(`registry.Postgres.PutStripePieces`), so a read of the segment or of a
-block in it tries each copy in turn. `/index/add` follows as before.
+stripe record. The CAR's copies are recorded in one statement as the pieces
+of its stripe (`registry.Postgres.PutStripePieces`), in place of step 5's
+blob location: the locator finds a segment with no blob location through
+its piece rows, so a read of the segment or of a block in it can be served
+by any copy. DeleteBucket deletes a catalog stripe's piece rows once it has
+removed the stripe. `/index/add` follows as before.
 
 Before each ship attempt sends anything, the two stripes are written on the
 segment's row (`car_stripe` and `index_stripe`, the multihash of each S):
@@ -712,9 +714,26 @@ A read of a stripe opens each piece by the piece's own digest. The local
 locator finds no blob location or inclusion for it and takes the nodes from
 the piece rows with that digest (`registry.Postgres.PieceLocations`), every
 copy when pieces share a digest. A row holds no size, so the location's
-range is open-ended and the read names its own range. The read tier
-(`blockstore.Forge`) tries a digest's locations in turn, and has the locator
-invalidate a piece's location when its node answers `NotAllocated`. Given the stripe's record,
+range is open-ended and the read names its own range.
+
+The read tier (`blockstore.Forge`) owns failover, for every read through it:
+catalog blocks, segments, blobs and pieces alike. The authority and range
+checks run once; then it shuffles the digest's locations, so the reads of a
+stripe of copies spread over its nodes, and reads from one at a time, each
+tried once. A location that fails in one of four ways is left for the next,
+and the read carries on there from the byte it reached: the node did not
+answer or broke off, kept the read waiting (`read_first_byte_timeout`, 5s,
+for the answer and first byte, `read_stall_timeout`, 15s, for each read
+after, counting only time spent waiting on the node), or answered
+`NotAllocated` or `InternalServerError`. Any other error fails the read at
+once, since every location would give it; a read that runs out of locations
+fails with `ErrNoLocationAnswered`. A node that failed, other than by
+answering `NotAllocated` (it may hold other blobs), is remembered for the
+rest of the request (`blockstore.NodeMemory`, set by the IAM layer) and its
+locations skipped without asking it, and a caller can exclude a node too.
+`NotAllocated` is logged; nothing changes the location rows, which stay the
+only record of where a blob is until repair exists. The reader reports the
+node it reads from (`blockstore.NodeOf`). Given the stripe's record,
 `s3frontend` reads a range of the stripe's stored bytes from its data pieces
 in the order the layout deals them, or from one copy
 (`stripeBodyOpener`), and decrypts it with the parameters under S. A piece

@@ -450,7 +450,9 @@ Ship, Retain}` override block (the only plane), `ReadCacheBytes` (0 → 256 MiB,
 <0 → off), `BlobMaxIdleConnsPerHost` (0 → 32, negative is an error: the
 idle connections the blob client, shared by PUTs and retrieval GETs, keeps to
 each storage provider's host; set it near the peak concurrent transfers to
-one host), `UploadServiceURL`/`UploadServiceDID`/`UploadReceiptsURL` (sprue),
+one host), `ReadFirstByteTimeout`/`ReadStallTimeout` (empty → 5s/15s: how
+long a storage node may take to send a read's first byte, and then pause,
+before the read tier moves to the next location), `UploadServiceURL`/`UploadServiceDID`/`UploadReceiptsURL` (sprue),
 `AuthServiceURL`/`AuthServiceDID`/`AuthServiceProofs` (hilt; proofs = file
 path or string-encoded UCAN container, required alongside the URL and
 validated at startup down to holding at least one delegation),

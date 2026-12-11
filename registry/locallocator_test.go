@@ -156,8 +156,7 @@ func TestLocalLocator_NotFound(t *testing.T) {
 
 const otherProviderDID = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"
 
-// copyRows are the piece rows of a blob stored as a stripe of three copies:
-// the first is the copy its blob_locations row also names.
+// copyRows are the piece rows of a blob stored as a stripe of three copies.
 func copyRows(space did.DID, digest mh.Multihash) []BlobLocation {
 	return []BlobLocation{
 		{Space: space, Digest: digest, Provider: testProviderDID, URL: "http://piri-0/blob", Size: pieceSizeUnknown},
@@ -174,24 +173,11 @@ func locationsOf(locs []locator.Location) []string {
 	return out
 }
 
-func TestLocalLocatorListsEveryCopyOfAWholeBlobWithItsSize(t *testing.T) {
-	digest := mustDigest(t, "a segment stored as copies")
-	space, _ := did.Parse(testProviderDID)
-	store := fakeLocStore{
-		locs:   map[string]*BlobLocation{string(digest): {Space: space, Digest: digest, Provider: testProviderDID, URL: "http://piri-0/blob", Size: 100}},
-		pieces: map[string][]BlobLocation{string(digest): copyRows(space, digest)},
-	}
-
-	locs, err := NewLocalLocator(store, store, store).Locate(context.Background(), []did.DID{space}, digest)
-	require.NoError(t, err)
-	require.Equal(t, []string{"http://piri-0/blob [0,99]", "http://piri-1/blob [0,99]", "http://piri-2/blob [0,99]"}, locationsOf(locs))
-}
-
-func TestLocalLocatorListsEveryCopyOfAShardForABlockInIt(t *testing.T) {
+func TestLocalLocatorListsEveryCopyOfASegmentForABlockInIt(t *testing.T) {
 	block, shard := mustDigest(t, "a retired block"), mustDigest(t, "its segment, stored as copies")
 	space, _ := did.Parse(testProviderDID)
+	// A segment stored as copies has piece rows and no blob_locations row.
 	store := fakeLocStore{
-		locs:   map[string]*BlobLocation{string(shard): {Space: space, Digest: shard, Provider: testProviderDID, URL: "http://piri-0/blob", Size: 100}},
 		incs:   map[string]*BlobInclusion{string(block): {Space: space, Digest: block, ShardDigest: shard, RangeStart: 10, RangeEnd: 19}},
 		pieces: map[string][]BlobLocation{string(shard): copyRows(space, shard)},
 	}
@@ -199,6 +185,17 @@ func TestLocalLocatorListsEveryCopyOfAShardForABlockInIt(t *testing.T) {
 	locs, err := NewLocalLocator(store, store, store).Locate(context.Background(), []did.DID{space}, block)
 	require.NoError(t, err)
 	require.Equal(t, []string{"http://piri-0/blob [10,19]", "http://piri-1/blob [10,19]", "http://piri-2/blob [10,19]"}, locationsOf(locs))
+}
+
+func TestLocalLocatorFailsForABlockWhoseSegmentHasNoLocation(t *testing.T) {
+	block, shard := mustDigest(t, "a retired block"), mustDigest(t, "its unlocated segment")
+	space, _ := did.Parse(testProviderDID)
+	store := fakeLocStore{
+		incs: map[string]*BlobInclusion{string(block): {Space: space, Digest: block, ShardDigest: shard, RangeStart: 10, RangeEnd: 19}},
+	}
+
+	_, err := NewLocalLocator(store, store, store).Locate(context.Background(), []did.DID{space}, block)
+	require.ErrorContains(t, err, "has an inclusion but no location")
 }
 
 func TestLocalLocatorListsEveryCopyOfAStripePiece(t *testing.T) {
@@ -210,18 +207,4 @@ func TestLocalLocatorListsEveryCopyOfAStripePiece(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, locs, 3)
 	require.Equal(t, "http://piri-2/blob", locs[2].Commitment.Location[0].URL().String())
-}
-
-func TestLocalLocatorLeavesOutAnInvalidatedFirstCopyOfAWholeBlob(t *testing.T) {
-	digest := mustDigest(t, "a segment whose first copy is gone")
-	space, _ := did.Parse(testProviderDID)
-	store := fakeLocStore{
-		locs: map[string]*BlobLocation{string(digest): {Space: space, Digest: digest, Provider: testProviderDID, URL: "http://piri-0/blob", Size: 100}},
-		// piri-0's piece row was invalidated, so PieceLocations no longer lists it.
-		pieces: map[string][]BlobLocation{string(digest): copyRows(space, digest)[1:]},
-	}
-
-	locs, err := NewLocalLocator(store, store, store).Locate(context.Background(), []did.DID{space}, digest)
-	require.NoError(t, err)
-	require.Equal(t, []string{"http://piri-1/blob [0,99]", "http://piri-2/blob [0,99]"}, locationsOf(locs))
 }

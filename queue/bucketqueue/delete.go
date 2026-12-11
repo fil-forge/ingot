@@ -207,7 +207,8 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 // space, a segment's CAR or its index, with one remove: /stripe/remove of the
 // stripe its segment's row names, or /blob/remove of its digest when the row
 // names none. The row says how the blob was stored, whatever the region's
-// scheme setting. Either succeeds when the space holds nothing.
+// scheme setting. Either succeeds when the space holds nothing. A removed
+// stripe's piece rows, where its copies were, go with it.
 func (q *Queue) releaseCatalogBlob(ctx context.Context, space did.DID, b blockstore.SegmentBlob) error {
 	if len(b.Stripe) == 0 {
 		return q.remover.RemoveBlob(ctx, space, b.Digest)
@@ -216,7 +217,13 @@ func (q *Queue) releaseCatalogBlob(ctx context.Context, space did.DID, b blockst
 	if q.stripes == nil {
 		return fmt.Errorf("a catalog blob is stored as stripe %s and no stripe remover is wired", s)
 	}
-	return q.stripes.RemoveStripe(ctx, space, s)
+	if err := q.stripes.RemoveStripe(ctx, space, s); err != nil {
+		return err
+	}
+	if q.pieces == nil {
+		return nil
+	}
+	return q.pieces.DeleteStripePieces(ctx, space, b.Stripe)
 }
 
 // SegmentDigestLister is the slice of the catalog log DeleteBucket needs to

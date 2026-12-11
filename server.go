@@ -692,17 +692,8 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 		// retained), so retention can never retire blocks the read tier
 		// can't resolve. Re-runs are idempotent (upserts) and the re-ship's
 		// blob/add dedups on piri.
-		if err := locations.PutLocation(ctx, registry.BlobLocation{
-			Space:    st.Space,
-			Digest:   sha,
-			Provider: carLoc.Provider,
-			URL:      carLoc.URL,
-			Size:     seg.Size(),
-		}); err != nil {
+		if err := putSegmentLocation(ctx, locations, st.Space, sha, seg.Size(), carLoc); err != nil {
 			return nil, fmt.Errorf("record segment %d %s location for %q: %w", seg.Seq(), plane, bucket, err)
-		}
-		if err := putCopies(ctx, locations, st.Space, sha, carLoc); err != nil {
-			return nil, fmt.Errorf("record segment %d %s copies for %q: %w", seg.Seq(), plane, bucket, err)
 		}
 		incs := make([]registry.BlobInclusion, 0, len(positions))
 		for c, loc := range positions {
@@ -760,12 +751,12 @@ func newSegmentStripesFunc(up uploader.Uploader) func(seg *logstore.Segment) (ca
 	}
 }
 
-// putCopies records where each copy of a catalog blob stored as copies is,
-// as the pieces of its stripe, so a read fails over from one copy to the
-// next. A blob stored whole has none.
-func putCopies(ctx context.Context, locations registry.LocationStore, space did.DID, digest multihash.Multihash, loc uploader.BlobLocation) error {
+// putSegmentLocation records where a segment's CAR is: as the pieces of its
+// stripe when it is stored as a stripe of copies, so a read fails over from
+// one copy to the next, and otherwise as a blob location.
+func putSegmentLocation(ctx context.Context, locations registry.LocationStore, space did.DID, digest multihash.Multihash, size int64, loc uploader.BlobLocation) error {
 	if len(loc.Copies) == 0 {
-		return nil
+		return locations.PutLocation(ctx, registry.BlobLocation{Space: space, Digest: digest, Provider: loc.Provider, URL: loc.URL, Size: size})
 	}
 	pieces := make([]registry.StripePiece, len(loc.Copies))
 	for slot, c := range loc.Copies {
