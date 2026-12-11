@@ -20,6 +20,7 @@ import (
 	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fil-forge/ingot/blockstore"
 	msbucket "github.com/fil-forge/ingot/bucket"
 )
 
@@ -189,7 +190,20 @@ func (c *slowCatalog) Get(_ context.Context, _ did.DID, k cid.Cid, out any) erro
 	return out.(interface{ UnmarshalCBOR(io.Reader) error }).UnmarshalCBOR(&buf)
 }
 
-func TestStripeRecordsLoadSeveralAtOnce(t *testing.T) {
+// slowStore is a catalog read store whose Get is cat's.
+type slowStore struct {
+	blockstore.ReadStore
+	cat *slowCatalog
+}
+
+func (s slowStore) Get(ctx context.Context, space did.DID, k cid.Cid, out any) error {
+	return s.cat.Get(ctx, space, k, out)
+}
+
+// anySlowCatalog holds the records of four stripes of copies, and returns
+// their digests.
+func anySlowCatalog(t *testing.T) (*slowCatalog, []multihash.Multihash) {
+	t.Helper()
 	cat := &slowCatalog{recs: map[cid.Cid]stripecmds.Record{}}
 	var digests []multihash.Multihash
 	for i := range 4 {
@@ -201,6 +215,11 @@ func TestStripeRecordsLoadSeveralAtOnce(t *testing.T) {
 		cat.recs[s] = rec
 		digests = append(digests, s.Hash())
 	}
+	return cat, digests
+}
+
+func TestStripeRecordsLoadSeveralAtOnce(t *testing.T) {
+	cat, digests := anySlowCatalog(t)
 
 	recs := catalogRecords(cat, testutil.RandomDID(t))
 	require.NoError(t, recs.load(context.Background(), digests))
@@ -210,4 +229,18 @@ func TestStripeRecordsLoadSeveralAtOnce(t *testing.T) {
 		_, ok := recs.known[string(d)]
 		require.True(t, ok, "record of %s loaded", msbucket.StripeLink(d))
 	}
+}
+
+func TestAPinnedCopyReadsItsStripeRecordsSeveralAtOnce(t *testing.T) {
+	cat, digests := anySlowCatalog(t)
+	refs := make(msbucket.BlobRefs, len(digests))
+	for i, d := range digests {
+		refs[i] = msbucket.BlobRef{Digest: d}
+	}
+
+	got, err := (&Backend{read: slowStore{cat: cat}}).encodedRecords(context.Background(), testutil.RandomDID(t), refs)
+
+	require.NoError(t, err)
+	require.Len(t, got, len(digests))
+	require.Greater(t, cat.max, 1, "records loaded at once")
 }
