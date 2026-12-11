@@ -27,6 +27,12 @@ type ServerConfig struct {
 	// 0 → bucket.DefaultMaxBlobSize.
 	MaxBlobSize int64
 
+	// RequireHybridTenantKey refuses writes for a tenant whose wrap key is
+	// not the hybrid post-quantum MLKEM1024-P384 key
+	// (tenantkey.require_hybrid). New applies it to ServerDeps.TenantKeys,
+	// whichever source the host supplies.
+	RequireHybridTenantKey bool
+
 	// MultipartRehashBudget bounds the bytes CompleteMultipartUpload re-reads
 	// for parts hashed at a wrong assumed offset. 0 → s3frontend default.
 	MultipartRehashBudget int64
