@@ -281,6 +281,13 @@ func (recs *recordsByStripe) fetch(ctx context.Context, digest multihash.Multiha
 // encodes them, for a commit that lists the stripes again: a pinned copy's.
 func (b *Backend) encodedRecords(ctx context.Context, space did.DID, stripes msbucket.BlobRefs) ([][]byte, error) {
 	recs := catalogRecords(b.read, space)
+	digests := make([]multihash.Multihash, len(stripes))
+	for i, st := range stripes {
+		digests[i] = st.Digest
+	}
+	if err := recs.load(ctx, digests); err != nil {
+		return nil, err
+	}
 	out := make([][]byte, 0, len(stripes))
 	for _, st := range stripes {
 		rec, err := recs.get(ctx, st.Digest)
