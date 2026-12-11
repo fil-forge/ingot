@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/fil-forge/versitygw/s3response"
+	"github.com/filecoin-project/go-fee/aesstream"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/testutil"
@@ -442,5 +443,100 @@ func TestStripeReadsAreCountedByOutcomeWithTheirPieceFailures(t *testing.T) {
 		"ingot.stripes.piece_failures{node=did:web:node-1,reason=not_allocated}": 2,
 		"ingot.stripes.piece_failures{node=did:web:node-0,reason=not_allocated}": 1,
 		"ingot.stripes.piece_failures{node=did:web:node-2,reason=not_allocated}": 1,
+	}, collectStripeMetrics(t, reader))
+}
+
+func TestGetObjectReadsPastAPieceThatSendsWrongBytes(t *testing.T) {
+	for name, fail := range map[string]func(nodes *stripeNodes, pieces [][]byte){
+		"a data piece": func(n *stripeNodes, p [][]byte) { n.sendWrong(p[1], 1) },
+		"a parity piece read in place of a lost data piece": func(n *stripeNodes, p [][]byte) {
+			n.lose(p[0])
+			n.sendWrong(p[anyK], anyK)
+		},
+		// The lost piece is read around without counting as wrong.
+		"a data piece, with another lost": func(n *stripeNodes, p [][]byte) {
+			n.lose(p[0])
+			n.sendWrong(p[1], 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, _, nodes := newStripeBackend(t)
+			body, pieces := codedPieces(t, b, nodes)
+			fail(nodes, pieces)
+
+			_, got, err := getObjV(t, b, "any-key", "")
+			require.NoError(t, err, "GetObject")
+			require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored (%d bytes read, %d wanted)", len(got), len(body))
+
+			start, end := len(body)/3, len(body)-3
+			got = getRange(t, b, "any-key", fmt.Sprintf("bytes=%d-%d", start, end))
+			require.True(t, bytes.Equal(body[start:end+1], got), "the range read back differs from the bytes stored")
+		})
+	}
+}
+
+func TestGetObjectFailsWithTheTagErrorWhenTwoPiecesSendWrongBytes(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	_, pieces := codedPieces(t, b, nodes)
+	nodes.sendWrong(pieces[0], 0)
+	nodes.sendWrong(pieces[2], 2)
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.ErrorIs(t, err, aesstream.ErrCorrupted)
+}
+
+func TestGetObjectEndsTheSearchForAWrongPieceOnAnErrorThatIsNotATag(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	_, pieces := codedPieces(t, b, nodes)
+	nodes.sendWrong(pieces[1], 1)
+	// Every candidate reads the first parity piece.
+	refusal := errors.New("any refusal every piece would give")
+	nodes.answer(pieces[anyK], refusal)
+	bucket, key := "bk", "any-key"
+
+	// The first chunk is in the first data piece alone.
+	out, err := b.GetObject(context.Background(), &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+	require.NoError(t, err, "GetObject")
+	defer out.Body.Close()
+	_, err = io.ReadAll(out.Body)
+
+	require.ErrorIs(t, err, refusal)
+}
+
+func TestGetObjectReadsAStripeOfCopiesFromAnotherNodeWhenOneSendsWrongBytes(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	body := testBody(70_000)
+	putObjV(t, b, "any-key", body)
+	nodes.sendWrong(nodes.sent()[0].digests(t)[0], 0)
+
+	_, got, err := getObjV(t, b, "any-key", "")
+
+	require.NoError(t, err, "GetObject")
+	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
+}
+
+func TestGetObjectAnswersServiceUnavailableWhenEveryCopySendsWrongBytes(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	putObjV(t, b, "any-key", testBody(70_000))
+	nodes.sendWrong(nodes.sent()[0].digests(t)[0], 0, 1, 2)
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.Equal(t, errServiceUnavailable, err)
+}
+
+func TestAPieceThatSendsWrongBytesIsCountedAgainstItsNode(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	b, _, nodes := newStripeBackend(t, meteredBackend(reader))
+	_, pieces := codedPieces(t, b, nodes)
+	nodes.sendWrong(pieces[1], 1)
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.NoError(t, err, "GetObject")
+	require.Equal(t, map[string]int64{
+		"ingot.stripes.reads{outcome=degraded}":                                1,
+		"ingot.stripes.piece_failures{node=did:web:node-1,reason=wrong_bytes}": 1,
 	}, collectStripeMetrics(t, reader))
 }

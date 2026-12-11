@@ -204,6 +204,22 @@ func (o *decryptingOpener) prefetch(ctx context.Context, off int64) error {
 }
 
 func (o *decryptingOpener) OpenBlobRange(ctx context.Context, space did.DID, ref msbucket.BlobRef, start, end int64) (io.ReadCloser, error) {
+	if o.stripes == nil {
+		return o.decrypt(ctx, space, ref, start, end, nil, nil)
+	}
+	read, ctx := o.stripes.metrics.startRead(ctx)
+	cur, err := o.decrypt(ctx, space, ref, start, end, nil, read)
+	if err != nil {
+		read.done()
+		return nil, err
+	}
+	return &checkedStripeRange{o: o, ctx: ctx, space: space, ref: ref, pos: start, end: end, cur: cur, read: read}, nil
+}
+
+// decrypt opens the plaintext range [start, end] of a blob, or of a stripe:
+// read without the slots excluded, or those found to send wrong bytes when
+// nil, and counted towards read.
+func (o *decryptingOpener) decrypt(ctx context.Context, space did.DID, ref msbucket.BlobRef, start, end int64, excluded map[int]bool, read *stripeRead) (io.ReadCloser, error) {
 	e, ok := o.enc[string(ref.Digest)]
 	if !ok && ref.End >= o.rangeFrom && ref.Start <= o.rangeTo {
 		if err := o.prefetch(ctx, ref.Start); err != nil {
@@ -248,7 +264,7 @@ func (o *decryptingOpener) OpenBlobRange(ctx context.Context, space did.DID, ref
 	spanStart, spanEnd := rr.CiphertextSpan()
 	var span io.ReadCloser
 	if o.stripes != nil {
-		span, err = o.stripes.open(ctx, o.read, space, ref.Digest, spanStart, spanEnd)
+		span, err = o.stripes.open(ctx, o.read, space, ref.Digest, spanStart, spanEnd, excluded, read)
 	} else {
 		span, err = blockstore.OpenBlobRangeOf(ctx, o.read, space, ref.Digest, spanStart, spanEnd)
 	}
