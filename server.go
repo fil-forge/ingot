@@ -111,8 +111,8 @@ type ServerDeps struct {
 	RegionKeys regionkey.Provider
 	// TenantKeys resolves the requesting tenant's wrap key: the FEE tenant
 	// recipient every write encrypts to. Required; writes fail without it.
-	// The tenantkey.require_hybrid setting is applied only by Module: a host
-	// that needs the policy wraps its source in tenantkey.RequireHybrid.
+	// With ServerConfig.RequireHybridTenantKey set (tenantkey.require_hybrid),
+	// New refuses a key from this source that is not the hybrid one.
 	TenantKeys tenantkey.Source
 
 	// Meta is the persistence backing for log-segment metadata.
@@ -179,6 +179,17 @@ type Server struct {
 	sweepCtx    context.Context
 	sweepCancel context.CancelFunc
 	sweeps      sync.WaitGroup
+}
+
+// tenantKeySource applies the configured wrap-key policy to src: with
+// RequireHybridTenantKey set (tenantkey.require_hybrid), a non-hybrid wrap
+// key is refused. New applies it, so the setting holds for every host,
+// whether it builds the server through Module or calls New itself.
+func tenantKeySource(cfg config.ServerConfig, src tenantkey.Source) tenantkey.Source {
+	if cfg.RequireHybridTenantKey {
+		return tenantkey.RequireHybrid(src)
+	}
+	return src
 }
 
 // New wires a ServerDeps + ServerConfig into a runnable Server. The
@@ -268,7 +279,7 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 		Capturer:     deps.Capturer,
 		EncParams:    deps.EncParams,
 		RegionKeys:   deps.RegionKeys,
-		TenantKeys:   deps.TenantKeys,
+		TenantKeys:   tenantKeySource(cfg, deps.TenantKeys),
 		Claims:       deps.Claims,
 		ReleaseGrace: cfg.ReleaseGrace,
 

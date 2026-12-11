@@ -333,6 +333,8 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 		Region:      c.Region,
 		MaxBlobSize: c.MaxBlobSize,
 
+		RequireHybridTenantKey: c.TenantKey.RequireHybrid,
+
 		MultipartRehashBudget: c.MultipartRehashBudget,
 
 		CORSConfig: corsCfg,

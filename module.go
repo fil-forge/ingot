@@ -395,9 +395,8 @@ func provideRegionKeyProvider(cfg config.Config, logger *zap.Logger) (regionkey.
 
 // provideTenantKeySource builds the tenant wrap-key source (config
 // `tenantkey`): tenant DID documents are resolved from the did:plc directory
-// and cached for tenantkey.cache_ttl. With tenantkey.require_hybrid set, a
-// tenant whose wrap key is not the hybrid MLKEM1024-P384 key fails its writes
-// closed. No network at construction.
+// and cached for tenantkey.cache_ttl. The tenantkey.require_hybrid policy is
+// applied by New, to whichever source reaches it. No network at construction.
 func provideTenantKeySource(cfg config.Config) (tenantkey.Source, error) {
 	endpoint, err := url.Parse(cfg.TenantKey.PLCDirectoryURL)
 	if err != nil {
@@ -411,16 +410,7 @@ func provideTenantKeySource(cfg config.Config) (tenantkey.Source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ingot: tenantkey: %w", err)
 	}
-	return tenantKeyPolicy(cfg.TenantKey, tenantkey.NewRequestSource(res)), nil
-}
-
-// tenantKeyPolicy applies the configured wrap-key policy to src: with
-// tenantkey.require_hybrid set, a non-hybrid wrap key is refused.
-func tenantKeyPolicy(cfg config.TenantKeyConfig, src tenantkey.Source) tenantkey.Source {
-	if cfg.RequireHybrid {
-		return tenantkey.RequireHybrid(src)
-	}
-	return src
+	return tenantkey.NewRequestSource(res), nil
 }
 
 // provideKeyProofs is the per-access-key delegation store registry: the IAM
