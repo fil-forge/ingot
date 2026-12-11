@@ -13,7 +13,7 @@ require (
 	github.com/exaring/otelpgx v0.13.0
 	github.com/fil-forge/hilt v0.0.1-0.20261202181717-c63aff193537
 	github.com/fil-forge/indexing-service v1.13.5-0.20260820151722-9eb620409a4e
-	github.com/fil-forge/libforge v0.0.0-20261205101015-39b7b09d7a70
+	github.com/fil-forge/libforge v0.0.0-20261209111851-3ddc4e33e58e
 	github.com/fil-forge/smelt v0.0.0-20261202143709-25d554cba104
 	github.com/fil-forge/swarf v0.0.1-0.20261201153232-4b46b3dc2949
 	github.com/fil-forge/ucantone v0.0.0-20261123131543-0ef2b25abb66
@@ -157,6 +157,7 @@ require (
 	github.com/jonboulle/clockwork v0.5.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
+	github.com/klauspost/reedsolomon v1.14.2 // indirect
 	github.com/lib/pq v1.10.9 // indirect
 	github.com/libp2p/go-buffer-pool v0.1.0 // indirect
 	github.com/libp2p/go-libp2p v0.49.0 // indirect
