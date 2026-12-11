@@ -3,13 +3,16 @@ package s3frontend
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/fil-forge/versitygw/s3response"
 
@@ -19,6 +22,8 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/fil-forge/ingot/blockstore"
 	msbucket "github.com/fil-forge/ingot/bucket"
@@ -85,22 +90,6 @@ func TestStripeBodyOpenerReadsARangeOfAStripeFromItsNodes(t *testing.T) {
 	}
 }
 
-func TestStripeBodyOpenerFailsTheReadWhenADataPieceCannotBeOpened(t *testing.T) {
-	b, _, nodes := newStripeBackend(t)
-	body := codedBody()
-	refs, records := putStripe(t, b, nodes, body)
-	nodes.lose(nodes.sent()[0].digests(t)[1])
-	ctx, space := context.Background(), bucketSpace(t, b)
-
-	opener, err := b.stripeBodyOpener(ctx, space, refs, records, false, 0, int64(len(body))-1)
-	require.NoError(t, err, "opener")
-	rc := msbucket.OpenBodyRange(ctx, opener, space, refs, 0, int64(len(body))-1)
-	defer rc.Close()
-	_, err = io.ReadAll(rc)
-
-	require.ErrorContains(t, err, "stripe piece 1")
-}
-
 func TestStripeBodyOpenerRefusesAStripeItHasNoRecordOf(t *testing.T) {
 	b, _, nodes := newStripeBackend(t)
 	body := codedBody()
@@ -141,6 +130,39 @@ func TestGetObjectReadsABodyStoredAsStripes(t *testing.T) {
 			require.True(t, bytes.Equal(body[start:end+1], got), "the range read back differs from the bytes stored (%d bytes read, %d wanted)", len(got), end-start+1)
 		})
 	}
+}
+
+// A range inside one data piece opens that piece and reads the others as
+// empty, which the race detector checks while the opens run in parallel.
+func TestGetObjectReadsARangeInsideOneDataPiece(t *testing.T) {
+	for _, plaintext := range []bool{false, true} {
+		t.Run(fmt.Sprintf("plaintext %v", plaintext), func(t *testing.T) {
+			b, _, _ := newStripeBackend(t)
+			if plaintext {
+				setNone(t, b)
+			}
+			body := codedBody()
+			putObjV(t, b, "any-key", body)
+
+			for _, start := range []int{10, len(body) - 100} {
+				got := getRange(t, b, "any-key", fmt.Sprintf("bytes=%d-%d", start, start+20))
+				require.True(t, bytes.Equal(body[start:start+21], got), "bytes=%d-%d differs from the bytes stored", start, start+20)
+			}
+		})
+	}
+}
+
+func TestGetObjectLeavesNoPieceOpenWhenItsHeadersCannotBeRead(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	lockBucket(t, b)
+	putObjV(t, b, "any-key", codedBody())
+	// A stored retention that does not parse fails the object-lock headers.
+	require.NoError(t, b.PutObjectRetention(context.Background(), "bk", "any-key", "", []byte("not json")), "PutObjectRetention")
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.ErrorContains(t, err, "parse stored retention")
+	require.Zero(t, nodes.openReads(), "piece reads left open")
 }
 
 func TestCopyObjectCopiesASourceStoredAsStripes(t *testing.T) {
@@ -243,4 +265,182 @@ func TestAPinnedCopyReadsItsStripeRecordsSeveralAtOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, len(digests))
 	require.Greater(t, cat.max, 1, "records loaded at once")
+}
+
+// codedPieces puts a coded body under any-key and returns it with the
+// digests of its stripe's pieces, data then parity.
+func codedPieces(t *testing.T, b *Backend, nodes *stripeNodes) ([]byte, [][]byte) {
+	t.Helper()
+	body := testBody(5<<20 + 12345)
+	putObjV(t, b, "any-key", body)
+	return body, nodes.sent()[0].digests(t)
+}
+
+func TestGetObjectReadsAroundAPieceThatFails(t *testing.T) {
+	for name, fail := range map[string]func(nodes *stripeNodes, pieces [][]byte){
+		"a data piece lost before the read": func(n *stripeNodes, p [][]byte) { n.lose(p[1]) },
+		"a data piece failing part way":     func(n *stripeNodes, p [][]byte) { n.failAfter(p[0], 1<<20+5, -1) },
+		"a data piece failing once":         func(n *stripeNodes, p [][]byte) { n.failAfter(p[2], 300_000, 1) },
+		"a data piece refusing an open":     func(n *stripeNodes, p [][]byte) { n.refuse(p[2], 1) },
+		"two data pieces lost":              func(n *stripeNodes, p [][]byte) { n.lose(p[0]); n.lose(p[2]) },
+		"a data and a parity piece lost":    func(n *stripeNodes, p [][]byte) { n.lose(p[1]); n.lose(p[anyK]) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, _, nodes := newStripeBackend(t)
+			body, pieces := codedPieces(t, b, nodes)
+			fail(nodes, pieces)
+
+			_, got, err := getObjV(t, b, "any-key", "")
+			require.NoError(t, err, "GetObject")
+			require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored (%d bytes read, %d wanted)", len(got), len(body))
+
+			start, end := len(body)/3, len(body)-3
+			got = getRange(t, b, "any-key", fmt.Sprintf("bytes=%d-%d", start, end))
+			require.True(t, bytes.Equal(body[start:end+1], got), "the range read back differs from the bytes stored")
+		})
+	}
+}
+
+func TestGetObjectDoesNotAskAgainForAPieceTheReadTierGaveUpOn(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	body, pieces := codedPieces(t, b, nodes)
+	nodes.refuse(pieces[2], 1)
+
+	_, got, err := getObjV(t, b, "any-key", "")
+
+	require.NoError(t, err, "GetObject")
+	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
+	require.Equal(t, 1, nodes.opensOf(pieces[2]), "opens of the failed piece")
+}
+
+func TestGetObjectFailsWithThePiecesErrorWhenItIsNotOneTheReadGoesOnFrom(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	_, pieces := codedPieces(t, b, nodes)
+	refusal := errors.New("any refusal every piece would give")
+	nodes.answer(pieces[1], refusal)
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.ErrorIs(t, err, refusal)
+}
+
+func TestGetObjectAnswersServiceUnavailableWhenFewerThanKPiecesOpen(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	_, pieces := codedPieces(t, b, nodes)
+	// anyM+1 pieces lost leaves anyK-1.
+	for _, p := range pieces[:anyM+1] {
+		nodes.lose(p)
+	}
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.Equal(t, errServiceUnavailable, err)
+}
+
+func TestGetObjectAnswersServiceUnavailableWhenNoCopyOfAStripeOfCopiesAnswers(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	putObjV(t, b, "any-key", testBody(70_000))
+	nodes.lose(nodes.sent()[0].digests(t)[0])
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.Equal(t, errServiceUnavailable, err)
+}
+
+func TestGetObjectEndsTheBodyWhenFewerThanKPiecesRemainPartWay(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	body, pieces := codedPieces(t, b, nodes)
+	for _, p := range pieces[:anyM+1] {
+		nodes.failAfter(p, 1<<20+5, -1)
+	}
+	bucket, key := "bk", "any-key"
+
+	out, err := b.GetObject(context.Background(), &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+	require.NoError(t, err, "GetObject answers before the pieces fail")
+	defer out.Body.Close()
+	got, err := io.ReadAll(out.Body)
+
+	require.ErrorIs(t, err, errStripeUnreadable)
+	require.Less(t, len(got), len(body), "bytes read before the body ended")
+}
+
+func TestCopyObjectAnswersServiceUnavailableWhenItsSourceStripeCannotBeRead(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	_, pieces := codedPieces(t, b, nodes)
+	for _, p := range pieces[:anyM+1] {
+		nodes.lose(p)
+	}
+	bucket, src, dst := "bk", "bk/any-key", "any-copy"
+
+	// A copy that re-encrypts its source reads it.
+	_, err := b.CopyObject(context.Background(), s3response.CopyObjectInput{Bucket: &bucket, Key: &dst, CopySource: &src, ChecksumAlgorithm: types.ChecksumAlgorithmSha256})
+
+	require.Equal(t, errServiceUnavailable, err)
+}
+
+func TestUploadPartCopyAnswersServiceUnavailableWhenItsSourceStripeCannotBeRead(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	_, pieces := codedPieces(t, b, nodes)
+	for _, p := range pieces[:anyM+1] {
+		nodes.lose(p)
+	}
+	bucket, key, src := "bk", "any-part-copy", "bk/any-key"
+	up, err := b.CreateMultipartUpload(context.Background(), s3response.CreateMultipartUploadInput{Bucket: &bucket, Key: &key})
+	require.NoError(t, err, "CreateMultipartUpload")
+	part := int32(1)
+
+	_, err = b.UploadPartCopy(context.Background(), &s3.UploadPartCopyInput{Bucket: &bucket, Key: &key, UploadId: &up.UploadId, PartNumber: &part, CopySource: &src})
+
+	require.Equal(t, errServiceUnavailable, err)
+}
+
+// collectStripeMetrics reads the stripe read counters, by name and
+// attributes.
+func collectStripeMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string]int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm), "collect")
+	got := map[string]int64{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			d, ok := m.Data.(metricdata.Sum[int64])
+			if !ok || !strings.HasPrefix(m.Name, "ingot.stripes.") {
+				continue
+			}
+			for _, dp := range d.DataPoints {
+				var attrs []string
+				for _, kv := range dp.Attributes.ToSlice() {
+					attrs = append(attrs, string(kv.Key)+"="+kv.Value.String())
+				}
+				got[m.Name+"{"+strings.Join(attrs, ",")+"}"] = dp.Value
+			}
+		}
+	}
+	return got
+}
+
+func TestStripeReadsAreCountedByOutcomeWithTheirPieceFailures(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	b, _, nodes := newStripeBackend(t, meteredBackend(reader))
+	_, pieces := codedPieces(t, b, nodes)
+	_, _, err := getObjV(t, b, "any-key", "")
+	require.NoError(t, err, "healthy GetObject")
+	nodes.lose(pieces[1])
+	_, _, err = getObjV(t, b, "any-key", "")
+	require.NoError(t, err, "degraded GetObject")
+	nodes.lose(pieces[0])
+	nodes.lose(pieces[2])
+	_, _, err = getObjV(t, b, "any-key", "")
+	require.Equal(t, errServiceUnavailable, err, "unreadable GetObject")
+
+	require.Equal(t, map[string]int64{
+		"ingot.stripes.reads{outcome=healthy}":    1,
+		"ingot.stripes.reads{outcome=degraded}":   1,
+		"ingot.stripes.reads{outcome=unreadable}": 1,
+		// One failure in the degraded read; three before the unreadable one
+		// gave up.
+		"ingot.stripes.piece_failures{node=did:web:node-1,reason=not_allocated}": 2,
+		"ingot.stripes.piece_failures{node=did:web:node-0,reason=not_allocated}": 1,
+		"ingot.stripes.piece_failures{node=did:web:node-2,reason=not_allocated}": 1,
+	}, collectStripeMetrics(t, reader))
 }

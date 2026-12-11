@@ -75,6 +75,9 @@ func mapUploadError(err error, op string) error {
 		partErr   *multipartqueue.PartError
 	)
 	switch {
+	case errors.Is(err, errStripeUnreadable):
+		// A Complete that re-hashes a part reads its stripes.
+		return errServiceUnavailable
 	case errors.Is(err, multipartqueue.ErrNoSuchUpload):
 		return s3err.GetAPIError(s3err.ErrNoSuchUpload)
 	case errors.Is(err, multipartqueue.ErrBusy):

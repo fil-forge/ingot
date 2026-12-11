@@ -82,7 +82,8 @@ A write splits into two paths:
   stored as erasure coding stripes through `/stripe/add`, each stripe chunk of 5 MiB or more coded
   into `stripe_k` data pieces and `stripe_m` parity pieces and a smaller one
   stored as three full copies, and released with `/stripe/remove`. A GET
-  reads such a body from each stripe's data pieces, or from one copy.
+  reads such a body from each stripe's data pieces, or from one copy, and
+  reads around a piece that fails from the others.
 - **The catalog** (the dag-cbor MST nodes and manifests) journals to a local
   per-bucket log, seals into CAR segments by size, block count or age, and
   ships to the bucket's Forge space as a `queue-bucket.ship` task queued when
@@ -250,6 +251,13 @@ as stripes by a `queue-space-stripe.accept` task, which the upload's
 | `ingot.multipart.parked_age` | Seconds the oldest parked part of an open upload has waited for acceptance, read from the part rows when collected; 0 when none waits. Parts are accepted within seconds, so growth means the acceptance queue is stuck |
 | `ingot.multipart.accept_passes` | Part blobs and part stripes concluded, by `outcome`: `accepted` or `failed` (the accept retries; a timed-out conclude included) |
 | `ingot.multipart.complete_deferred` | CompleteMultipartUpload requests answered OperationAborted because the parts' accepts did not finish in time. Botocore clients (the AWS CLI) treat that as a failed upload |
+
+In a region that codes, reads of bodies stored as stripes report:
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.stripes.reads` | Reads of a stripe, by `outcome`: `healthy`, `degraded` (a piece or copy failed and the read went on without it) or `unreadable` (fewer than k pieces, or no copy, could be read: a 503 or a short body). A degraded read succeeds, so request metrics do not show it; until repair exists it is the sign a node's data needs attention |
+| `ingot.stripes.piece_failures` | Pieces or copies of a stripe that failed a read, by `reason` (`no_answer`, `stall`, `not_allocated`, `internal_error`) and `node` |
 
 Upload sizes are histograms, with bucket bounds at powers of 4. Failed
 uploads, CopyObject, UploadPartCopy and a repeated CompleteMultipartUpload

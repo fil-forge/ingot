@@ -85,6 +85,24 @@ records the part carries. A CopyObject that pins a source of stripes lists
 the same stripes, with their records, and its reference to each counts
 while a piece of the stripe is located.
 
+A coded stripe is read from its data pieces, opened in parallel
+(`s3frontend/stripe_read.go`). The read tier tries each of a piece's
+locations once, carrying on from the byte reached, and skips nodes the
+request saw fail (see "the read tier" below). When it gives up on a piece
+(`blockstore.ErrNoLocationAnswered`: every location failed by not
+answering, stalling, or answering `NotAllocated` or `InternalServerError`;
+or the piece has no location) the rest of the stripe is read from k of the
+pieces left, data before parity, and decoded, without asking the failed
+piece again. Any other error fails the read with that error: it would be
+the same at every piece. Fewer than k left ends the read: GetObject opens
+the first stripe of the range before it answers, so that case answers 503
+ServiceUnavailable with no body, and later in the body it ends the
+response short. CopyObject, UploadPartCopy and a Complete that reads a
+part back answer 503 too. A stripe of copies is read through the read tier
+alone, which moves from one copy to the next. Each read of a stripe is
+counted by outcome (`ingot.stripes.reads`), and each piece or copy that
+failed it by reason and node (`ingot.stripes.piece_failures`).
+
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
 need (the release proofs). A Put covers PutObject, CopyObject, CompleteMultipartUpload and
@@ -741,7 +759,8 @@ node it reads from (`blockstore.NodeOf`). Given the stripe's record,
 in the order the layout deals them, opened in parallel, or from one copy
 (`recordsByStripe.open`), and decrypts it with the parameters under S. A
 record read from the catalog must link to S. A piece
-that cannot be opened fails the read: nothing is rebuilt from parity.
+that cannot be read is read around from parity (see "In a region that
+codes" above).
 
 The row the write records takes its references over. A PutObject's or
 CopyObject's commit claims each blob with the add's task ID
