@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/fil-forge/libforge/erasure"
 	"github.com/fil-forge/ucantone/did"
@@ -23,36 +22,48 @@ import (
 
 // This file reads a range of a stripe's stored bytes past the pieces that
 // fail. A coded stripe is read from its data pieces while they answer; when
-// one fails (an error, or a read that stalls) the rest of the range is read
-// from k of the pieces left, data pieces before parity, and the failed
-// piece's cells are decoded from them. A stripe of copies is read from one
-// copy and, when it fails, from the copies again. Either way the read carries
-// on from the first byte it has not returned, so a failure after part of the
+// the read tier gives up on one (every location of the piece failed in one of
+// the ways blockstore.Failure names, or the piece has no location) the rest of
+// the range is read from k of the pieces left, data pieces before parity, and
+// the failed piece's cells are decoded from them. Any other error ends the
+// read: it would be the same for every piece. The read tier itself moves a
+// stripe of copies from one copy to the next. Either way the read carries on
+// from the first byte it has not returned, so a failure after part of the
 // response is sent costs the client nothing.
-
-// pieceStallTimeout is how long a read of a piece may go unanswered before
-// the piece counts as failed.
-// shortcut: one fixed timeout for every piece; make it a setting once reads
-// on real nodes are measured.
-var pieceStallTimeout = 30 * time.Second
 
 // errStripeUnreadable fails a read of a stripe once fewer than k of its
 // pieces can be read.
 var errStripeUnreadable = errors.New("s3frontend: fewer of the stripe's pieces can be read than it needs")
 
-// errServiceUnavailable answers a GetObject whose first stripe cannot be
-// read now: S3 clients retry a 503. versitygw has no ServiceUnavailable
-// error of its own.
+// errServiceUnavailable answers a request whose stripe cannot be read now:
+// S3 clients retry a 503. versitygw has no ServiceUnavailable error of its
+// own.
 var errServiceUnavailable = s3err.APIError{
 	Code:           "ServiceUnavailable",
-	Description:    "Please reduce your request rate.",
+	Description:    "Service is unable to handle request.",
 	HTTPStatusCode: http.StatusServiceUnavailable,
+}
+
+// stripeReadError is the S3 answer to err from a read of a body: 503
+// ServiceUnavailable for a stripe that cannot be read now, and err
+// otherwise.
+func stripeReadError(err error) error {
+	if errors.Is(err, errStripeUnreadable) {
+		return errServiceUnavailable
+	}
+	return err
+}
+
+// pieceUnavailable reports whether err is the read tier giving up on a piece
+// that other pieces can stand in for.
+func pieceUnavailable(err error) bool {
+	return errors.Is(err, blockstore.ErrNoLocationAnswered) || errors.Is(err, blockstore.ErrNotFound)
 }
 
 // codedStripeReader reads stored bytes [off, end) of a coded stripe.
 type codedStripeReader struct {
 	ctx    context.Context
-	read   blockstore.BlobReader
+	blobs  blockstore.BlobReader
 	space  did.DID
 	s      cid.Cid
 	pieces []multihash.Multihash
@@ -60,10 +71,9 @@ type codedStripeReader struct {
 	logger *zap.Logger
 
 	off, end uint64
-	// retried are the pieces asked for again after an open or read of them
-	// failed, and failed those that failed again, which the read does
-	// without.
-	retried, failed map[int]bool
+	// failed are the pieces the read does without.
+	failed map[int]bool
+	read   *stripeRead
 
 	cur  io.Reader
 	open pieceReads
@@ -94,33 +104,24 @@ func (r *codedStripeReader) Read(p []byte) (int, error) {
 }
 
 // fail closes the reads behind a read that failed with err, and marks the
-// piece it names (retry). It returns the error that ends the read when nothing can be read past it.
+// piece it names failed when other pieces can stand in for it. It returns
+// the error that ends the read when nothing can be read past it.
 func (r *codedStripeReader) fail(err error) error {
 	_ = r.closeCur()
 	if r.ctx.Err() != nil {
 		return err
 	}
 	var se *erasure.SlotError
-	if !errors.As(err, &se) {
+	if !errors.As(err, &se) || !pieceUnavailable(err) {
 		return fmt.Errorf("s3frontend: stripe %s: %w", r.s, err)
 	}
-	r.retry(se.Slot, err)
+	r.markFailed(se.Slot, err)
 	return nil
-}
-
-// retry marks a piece whose open or read failed with err: asked for again
-// the first time, done without the next.
-func (r *codedStripeReader) retry(slot int, err error) {
-	if r.retried[slot] {
-		r.markFailed(slot, err)
-		return
-	}
-	r.retried[slot] = true
-	r.logger.Warn("stripe piece read failed; asking for it again", zap.Stringer("stripe", r.s), zap.Int("slot", slot), zap.Error(err))
 }
 
 func (r *codedStripeReader) markFailed(slot int, err error) {
 	r.failed[slot] = true
+	r.read.degraded.Store(true)
 	r.logger.Warn("stripe piece failed; reading around it", zap.Stringer("stripe", r.s), zap.Int("slot", slot), zap.Error(err))
 }
 
@@ -137,6 +138,7 @@ func (r *codedStripeReader) reopen() error {
 			}
 		}
 		if len(avail) < r.layout.K() {
+			r.read.unreadable = true
 			return fmt.Errorf("%w: stripe %s has %d of %d", errStripeUnreadable, r.s, len(avail), r.layout.K())
 		}
 		ranges := make(map[int]erasure.Range)
@@ -167,8 +169,13 @@ func (r *codedStripeReader) reopen() error {
 			if r.ctx.Err() != nil {
 				return r.ctx.Err()
 			}
+			for _, err := range errs {
+				if !pieceUnavailable(err) {
+					return err
+				}
+			}
 			for slot, err := range errs {
-				r.retry(slot, err)
+				r.markFailed(slot, err)
 			}
 			continue
 		}
@@ -205,12 +212,8 @@ func (r *codedStripeReader) openPieces(ranges map[int]erasure.Range) (map[int]io
 			mu.Unlock()
 			continue
 		}
-		attempt := 0
-		if r.retried[slot] {
-			attempt = 1
-		}
 		wg.Go(func() {
-			rc, err := openGuarded(r.ctx, r.read, r.space, r.pieces[slot], int64(rg.Offset), int64(rg.Offset+rg.Length-1), attempt)
+			rc, err := blockstore.OpenBlobRangeOf(r.ctx, r.blobs, r.space, r.pieces[slot], int64(rg.Offset), int64(rg.Offset+rg.Length-1))
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -231,94 +234,59 @@ func (r *codedStripeReader) closeCur() error {
 	return err
 }
 
-func (r *codedStripeReader) Close() error { return r.closeCur() }
+func (r *codedStripeReader) Close() error {
+	r.read.done()
+	return r.closeCur()
+}
 
 // copiesReader reads stored bytes [off, end] of a stripe of copies, all of
-// which have one digest: the read tier tries each copy in turn, and a read
-// that fails or stalls is opened again from where it stopped, from the next
-// copy, once for each copy.
+// which have one digest: the read tier reads it from one copy, and from the
+// next when that one fails. It is opened at the first Read.
 type copiesReader struct {
-	ctx    context.Context
-	read   blockstore.BlobReader
-	space  did.DID
-	digest multihash.Multihash
-	tries  int
-
+	ctx      context.Context
+	blobs    blockstore.BlobReader
+	space    did.DID
+	digest   multihash.Multihash
 	off, end int64 // end inclusive
 	cur      io.ReadCloser
-	// attempt counts the reads that failed, and is the copy the next read
-	// starts at.
-	attempt int
+	read     *stripeRead
 }
 
 func (r *copiesReader) Read(p []byte) (int, error) {
-	for {
-		if r.off > r.end {
-			return 0, io.EOF
-		}
-		n, err := 0, error(nil)
-		if r.cur == nil {
-			r.cur, err = openGuarded(r.ctx, r.read, r.space, r.digest, r.off, r.end, r.attempt)
-		}
-		if err == nil {
-			n, err = r.cur.Read(p)
-			r.off += int64(n)
-			if err == nil || (err == io.EOF && r.off > r.end) {
-				return n, err
-			}
-			_ = r.cur.Close()
+	if r.off > r.end {
+		return 0, io.EOF
+	}
+	var err error
+	if r.cur == nil {
+		if r.cur, err = blockstore.OpenBlobRangeOf(r.ctx, r.blobs, r.space, r.digest, r.off, r.end); err != nil {
 			r.cur = nil
-		}
-		if r.attempt++; r.attempt >= r.tries || r.ctx.Err() != nil {
-			return n, fmt.Errorf("%w: %w", errStripeUnreadable, err)
-		}
-		if n > 0 {
-			return n, nil
+			return 0, r.unreadable(err)
 		}
 	}
+	n, err := r.cur.Read(p)
+	r.off += int64(n)
+	if err != nil && err != io.EOF {
+		err = r.unreadable(err)
+	}
+	return n, err
+}
+
+// unreadable is err from the read tier, marked errStripeUnreadable when the
+// tier ran out of copies.
+func (r *copiesReader) unreadable(err error) error {
+	if !pieceUnavailable(err) {
+		return err
+	}
+	r.read.unreadable = true
+	return fmt.Errorf("%w: %w", errStripeUnreadable, err)
 }
 
 func (r *copiesReader) Close() error {
+	r.read.done()
 	if r.cur == nil {
 		return nil
 	}
 	return r.cur.Close()
-}
-
-// openGuarded opens stored bytes [start, end] of a piece, from its locations
-// starting at the attempt-th, and fails the open or a read of it that goes
-// unanswered for pieceStallTimeout.
-func openGuarded(ctx context.Context, read blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64, attempt int) (io.ReadCloser, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	_ = attempt
-	timer := time.AfterFunc(pieceStallTimeout, cancel)
-	rc, err := blockstore.OpenBlobRangeOf(ctx, read, space, digest, start, end)
-	timer.Stop()
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	return &guardedRead{rc: rc, timer: timer, cancel: cancel}, nil
-}
-
-// guardedRead is a piece's read whose stall cancels it. Only a read waiting
-// on the node counts: a client that pauses between reads stalls nothing.
-type guardedRead struct {
-	rc     io.ReadCloser
-	timer  *time.Timer
-	cancel context.CancelFunc
-}
-
-func (g *guardedRead) Read(p []byte) (int, error) {
-	g.timer.Reset(pieceStallTimeout)
-	defer g.timer.Stop()
-	return g.rc.Read(p)
-}
-
-func (g *guardedRead) Close() error {
-	g.timer.Stop()
-	g.cancel()
-	return g.rc.Close()
 }
 
 // openFirstStripe reads the first byte of a body stored as stripes before the
@@ -329,10 +297,7 @@ func openFirstStripe(body io.ReadCloser) (io.ReadCloser, error) {
 	br := bufio.NewReader(body)
 	if _, err := br.Peek(1); err != nil && err != io.EOF {
 		_ = body.Close()
-		if errors.Is(err, errStripeUnreadable) {
-			return nil, errServiceUnavailable
-		}
-		return nil, err
+		return nil, stripeReadError(err)
 	}
 	return struct {
 		io.Reader

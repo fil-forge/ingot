@@ -252,6 +252,13 @@ as stripes by a `queue-space-stripe.accept` task, which the upload's
 | `ingot.multipart.accept_passes` | Part blobs and part stripes concluded, by `outcome`: `accepted` or `failed` (the accept retries; a timed-out conclude included) |
 | `ingot.multipart.complete_deferred` | CompleteMultipartUpload requests answered OperationAborted because the parts' accepts did not finish in time. Botocore clients (the AWS CLI) treat that as a failed upload |
 
+In a region that codes, reads of bodies stored as stripes report:
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.stripes.reads` | Reads of a stripe, by `outcome`: `healthy`, `degraded` (a piece or copy failed and the read went on without it) or `unreadable` (fewer than k pieces, or no copy, could be read: a 503 or a short body). A degraded read succeeds, so request metrics do not show it; until repair exists it is the sign a node's data needs attention |
+| `ingot.stripes.piece_failures` | Pieces or copies of a stripe that failed a read, by `reason` (`no_answer`, `stall`, `not_allocated`, `internal_error`) and `node` |
+
 Upload sizes are histograms, with bucket bounds at powers of 4. Failed
 uploads, CopyObject, UploadPartCopy and a repeated CompleteMultipartUpload
 record nothing, though an object completed from copied parts is recorded:

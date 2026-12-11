@@ -474,9 +474,10 @@ sequenceDiagram
 - A body stored as stripes is read stripe by stripe: the record, read from
   the catalog under S, gives the stored size and the pieces, and the
   stripe's data pieces (or one copy) are located through `stripe_pieces`
-  and fetched in parallel. A piece that fails or stalls is asked for again,
-  then read around from k of the others (`s3frontend/stripe_read.go`);
-  fewer than k before the first byte is a 503, after it a short body.
+  and fetched in parallel. A piece the read tier gives up on is read around
+  from k of the others, not asked again (`s3frontend/stripe_read.go`); any
+  other error fails the read; fewer than k before the first byte is a 503,
+  after it a short body.
 - Manifest coordinates are plaintext: blob offsets, `Body.Size`, ETag and
   Content-Length never change with encryption. A blob's digest names the
   stored — for an encrypted blob, ciphertext — bytes; only the per-blob open

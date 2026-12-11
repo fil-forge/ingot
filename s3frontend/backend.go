@@ -143,6 +143,7 @@ type Backend struct {
 	tenantKeys tenantkey.Source
 	// recipientWrites counts encrypted body writes by wrap key type.
 	recipientWrites metric.Int64Counter
+	stripeMetrics   *stripeMetrics
 	logger          *zap.Logger
 
 	maxBlobSize int64
@@ -378,6 +379,7 @@ func New(d Deps) (*Backend, error) {
 	b.bucketGauges = newBucketGauges(mp, b, logger)
 	b.catalogGauges = newCatalogUsageGauges(mp, b, logger)
 	b.transferMetrics = newTransferMetrics(mp, logger)
+	b.stripeMetrics = newStripeMetrics(mp, logger)
 	b.recipientWrites = newRecipientWrites(mp, logger)
 	var err error
 	b.shards, err = shardqueue.New(d.Tasks, shardqueue.Deps{Cache: d.Cache, Intents: d.Intents, TTL: d.CacheTTL, Removed: b.cacheRemoved, Logger: logger})

@@ -384,3 +384,14 @@ func TestCompleteMultipartUploadRefusesPartsStoredBothAsBlobsAndAsStripes(t *tes
 
 	require.Equal(t, s3err.GetAPIError(s3err.ErrInvalidPart), err)
 }
+
+func TestCompleteMultipartUploadAnswersServiceUnavailableWhenAPartItReadsBackCannotBeRead(t *testing.T) {
+	// The short last part lands first, so Complete reads it back.
+	b, _, nodes := newStripeBackend(t)
+	uploadID, completed, _ := uploadAll(t, b, "any-key", [][]byte{testBody(5 << 20), testBody(70_000)}, []int32{2, 1})
+	nodes.lose(nodes.sent()[0].digests(t)[0])
+
+	_, err := mpComplete(t, b, "any-key", uploadID, completed, nil)
+
+	require.Equal(t, errServiceUnavailable, err)
+}

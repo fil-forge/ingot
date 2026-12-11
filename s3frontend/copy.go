@@ -212,6 +212,7 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 			}
 			var written writtenBody
 			if written, refs, err = b.ingestBody(ctx, bucketState, hr, srcMf.Body.Size, copyMD5, plaintext); err != nil {
+				err = stripeReadError(err)
 				var apiErr s3err.APIError
 				if errors.As(err, &apiErr) {
 					return s3response.CopyObjectOutput{}, apiErr
@@ -227,14 +228,14 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 			mw := msbucket.NewMD5Writer()
 			defer mw.Sum()
 			if _, err := io.Copy(mw, hr); err != nil {
-				return s3response.CopyObjectOutput{}, fmt.Errorf("s3frontend: copy checksum: %w", err)
+				return s3response.CopyObjectOutput{}, copyChecksumError(err)
 			}
 			etag = hex.EncodeToString(mw.Sum())
 		} else {
 			// A single-part source's ETag already is the md5; only the newly
 			// requested checksum needs the pass.
 			if _, err := io.Copy(io.Discard, hr); err != nil {
-				return s3response.CopyObjectOutput{}, fmt.Errorf("s3frontend: copy checksum: %w", err)
+				return s3response.CopyObjectOutput{}, copyChecksumError(err)
 			}
 		}
 		ckVal, ckType = hr.Sum(), string(types.ChecksumTypeFullObject)
@@ -396,4 +397,13 @@ func (b *Backend) pinBlobs(ctx context.Context, bucket *registry.State, blobs ms
 		refs[k] = ref
 	}
 	return refs, nil
+}
+
+// copyChecksumError is the answer to a CopyObject whose read of its source
+// for a checksum failed with err.
+func copyChecksumError(err error) error {
+	if errors.Is(err, errStripeUnreadable) {
+		return errServiceUnavailable
+	}
+	return fmt.Errorf("s3frontend: copy checksum: %w", err)
 }
