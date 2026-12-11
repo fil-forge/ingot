@@ -801,22 +801,27 @@ func liveRegistry(pool *pgxpool.Pool, tasks *taskrunner.Runner) *registry.Postgr
 		if _, err := tasks.SubmitAllTx(ctx, tx, specs); err != nil {
 			return err
 		}
-		return tasks.CancelTx(ctx, tx, spaceshardqueue.Name, w.Expiries...)
+		if err := tasks.CancelTx(ctx, tx, spaceshardqueue.Name, w.Expiries...); err != nil {
+			return err
+		}
+		return tasks.CancelTx(ctx, tx, spaceshardqueue.StripeName, w.StripeExpiries...)
 	})
 }
 
-// liveUploadTasks returns a migrated runner holding the space-shard queue,
-// for a test registry to queue a commit's tasks on.
+// liveUploadTasks returns a migrated runner holding the space-shard and
+// space-stripe queues, for a test registry to queue a commit's tasks on.
 func liveUploadTasks(t *testing.T, pool *pgxpool.Pool) *taskrunner.Runner {
 	t.Helper()
 	r, err := taskrunner.New(pool, taskrunner.Options{Schema: "ingot", Queues: []taskrunner.QueueOptions{
 		{Name: spaceshardqueue.Name},
+		{Name: spaceshardqueue.StripeName},
 	}})
 	require.NoError(t, err, "task runner")
 	// Submitting a task needs its handler registered, though these tests
 	// never run one.
 	noop := func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) { return nil, nil }
 	require.NoError(t, r.Handle(spaceshardqueue.Name, spaceshardqueue.ReleaseAction, noop), "register release")
+	require.NoError(t, r.Handle(spaceshardqueue.StripeName, spaceshardqueue.ReleaseAction, noop), "register stripe release")
 	require.NoError(t, r.Migrate(context.Background()), "task runner migrate")
 	return r
 }

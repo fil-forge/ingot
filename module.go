@@ -542,8 +542,8 @@ const taskSchema = "ingot"
 const shardWorkers = 4
 
 // releaseWorkers is how many blobs' releases, and multipart part blobs'
-// accepts, one instance runs at once. Each is a round trip to the upload
-// service.
+// accepts, one instance runs at once, and how many stripes' releases. Each
+// is a round trip to the upload service.
 const releaseWorkers = 8
 
 // multipartWorkers is how many multipart uploads' accepts, auto-aborts and
@@ -575,6 +575,7 @@ func taskQueues(cfg config.Config) []taskrunner.QueueOptions {
 		{Name: multipartqueue.Name, Workers: multipartWorkers},
 		{Name: bucketqueue.Name, Workers: cfg.TaskWorkers.BucketWorkers()},
 		{Name: spaceshardqueue.Name, Workers: releaseWorkers},
+		{Name: spaceshardqueue.StripeName, Workers: releaseWorkers},
 		{Name: shardqueue.Name, Workers: shardWorkers},
 	}
 }

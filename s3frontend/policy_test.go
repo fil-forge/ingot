@@ -67,6 +67,7 @@ func policyBackend(t *testing.T, authority bucketauthority.BucketAuthority) *s3f
 			{Name: multipartqueue.Name},
 			{Name: bucketqueue.Name},
 			{Name: spaceshardqueue.Name},
+			{Name: spaceshardqueue.StripeName},
 			{Name: shardqueue.Name},
 		},
 	})

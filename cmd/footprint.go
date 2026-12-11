@@ -259,9 +259,11 @@ func diskUsage(dataDir string) (diskFootprint, error) {
 	return d, nil
 }
 
-// releaseUsage reads the release tasks of the queue-space-shard queue.
+// releaseUsage reads the release tasks of the queue-space-shard and
+// queue-space-stripe queues together.
 func releaseUsage(ctx context.Context, pool *pgxpool.Pool) (releaseFootprint, error) {
-	tasks := taskrunner.TasksTable(ingotSchema, spaceshardqueue.Name)
+	tasks := `(SELECT * FROM ` + taskrunner.TasksTable(ingotSchema, spaceshardqueue.Name) +
+		` UNION ALL SELECT * FROM ` + taskrunner.TasksTable(ingotSchema, spaceshardqueue.StripeName) + `) tasks`
 	var (
 		r         releaseFootprint
 		took, lag [4]*float64

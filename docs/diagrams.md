@@ -325,10 +325,10 @@ sequenceDiagram
     TX->>TX: applyPut: mint versionId ("null" unless versioning Enabled),<br/>manifest into OpStaging, re-check If-Match against the current version,<br/>MST splice (new nodes into staging), advance the working root
     Note over TX: uploader.CaptureShipAuthority: every append captures the request<br/>proof store, if borrowable and it holds a /blob/add chain, as the<br/>space's ship authority, so a write with no body<br/>(a delete, a tag change) leaves one for its segment's ship
     TX->>L: Tx.Append: AppendBatch(catalog blocks, OpRoot) with fsync
-    Q->>R: RootCommitWrites, written with the task's own commit:<br/>the batch's catalog blocks journaled under its segment (catalog_journal,<br/>skipped once the segment has shipped), the root's advance (guarded: it must<br/>find the root it started from), blob_refs gains this version, each claim<br/>taking over the write's pending reference (row deleted, expiry cancelled#59;<br/>an expired one fails the change: SlowDown), superseded version rows removed,<br/>a queue-space-shard.release task, due after the grace, per digest whose<br/>claims reached 0#59;<br/>the bucket's object totals gain this version and lose each discarded one,<br/>and the hour's object_usage row takes the totals
+    Q->>R: RootCommitWrites, written with the task's own commit:<br/>the batch's catalog blocks journaled under its segment (catalog_journal,<br/>skipped once the segment has shipped), the root's advance (guarded: it must<br/>find the root it started from), blob_refs gains this version, each claim<br/>taking over the write's pending reference (row deleted, expiry cancelled#59;<br/>an expired one fails the change: SlowDown), superseded version rows removed,<br/>a queue-space-shard.release task, due after the grace, per digest whose<br/>claims reached 0 (a queue-space-stripe.release for a stripe of a striped body)#59;<br/>the bucket's object totals gain this version and lose each discarded one,<br/>and the hour's object_usage row takes the totals
     Q-->>B: the change's result (version id, seq)
     B-->>C: 200 + ETag (+ x-amz-version-id when versioning is configured)
-    Note over B,U: a task runner worker runs each queue-space-shard.release once its grace passes:<br/>crypto-shred (its blob_encryption_params row deleted), then /blob/remove
+    Note over B,U: a task runner worker runs each queue-space-shard.release once its grace passes:<br/>crypto-shred (its blob_encryption_params row deleted), then /blob/remove#59;<br/>a queue-space-stripe.release does the same for a stripe, with /stripe/remove
 ```
 
 - A streamed blob whose body fails aborts its allocation at once. One a
@@ -724,23 +724,26 @@ flowchart TB
     end
 
     uploading -->|"single-shot write's queue-space-shard.add: conclude, accept,<br/>or a blob_locations hit (dedup, the stream aborted);<br/>an object's local copy is adopted into the cache"| accepted
+    uploading -->|"stripe's queue-space-stripe.add: stripe_pieces rows<br/>written, the pieces' puts concluded (/stripe/accept receipt),<br/>each piece located"| accepted
     uploading -->|"part's queue-space-shard.add (parkBlobs):<br/>the part streamed to its provider;<br/>blob_parks row written"| parked
     parked -->|"queue-space-shard.accept (queued by the upload's accept, in the background<br/>or run by Complete): /ucan/conclude; its commit swaps the blob_parks row for blob_locations"| accepted
-    uploading -->|"queue-space-shard.release, queued by the expiry of a failed add's<br/>pending reference (brought forward by Add): /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit"| gone([deleted])
-    parked -->|"queue-space-shard.release: /blob/abort (cause AddTask),<br/>or /blob/remove if the provider says accepted;<br/>rows deleted in the task's commit"| gone
-    accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
-    published -->|"queue-space-shard.release (committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
+    uploading -->|"stripe's queue-space-stripe.add in part mode (ParkStripe):<br/>nothing concluded; each piece's put state<br/>written to its stripe_pieces row"| parked
+    parked -->|"queue-space-stripe.accept: /ucan/conclude of the stored pieces<br/>(/stripe/accept receipt); its commit locates each piece<br/>and clears the put state"| accepted
+    uploading -->|"queue-space-shard.release, queued by the expiry of a failed add's<br/>pending reference (brought forward by Add): /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove"| gone([deleted])
+    parked -->|"queue-space-shard.release: /blob/abort (cause AddTask),<br/>or /blob/remove if the provider says accepted;<br/>rows deleted in the task's commit;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove,<br/>piece rows deleted with their put state"| gone
+    accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove,<br/>piece rows deleted, no cached copy"| gone
+    published -->|"queue-space-shard.release (committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove,<br/>piece rows deleted, no cached copy"| gone
 
     accepted -->|"queue-bucket.commit: the claim, with the root's advance"| published
 
     accepted -.->|"queue-shard.evict at the TTL,<br/>or SweepLocalBlobs over budget;<br/>state unchanged"| evicted[["cached file evicted"]]
     published -.->|"queue-shard.evict at the TTL,<br/>or SweepLocalBlobs over budget;<br/>state unchanged"| evicted
-    W -->|"each blob's queue-space-shard.add"| pend["blob_pending_refs row<br/>(the write's pending reference, 24 h)"]
+    W -->|"each blob's queue-space-shard.add,<br/>each stripe's queue-space-stripe.add"| pend["blob_pending_refs row<br/>(the write's pending reference, 24 h)"]
     pend -->|"queue-bucket.commit: the claim takes it over<br/>(row deleted, expiry cancelled)"| refs
-    pend -->|"queue-space-shard.expire at the deadline:<br/>row dropped; nothing else referencing<br/>the blob queues its release, due at once"| gone
+    pend -->|"the expire of the add's queue at the deadline:<br/>row dropped; nothing else referencing<br/>the blob or stripe queues its release, due at once"| gone
     published -->|"queue-bucket.commit: the root's advance adds this version's claim"| refs["blob_refs rows<br/>(digest, bucket, key, version_id)"]
     refs -->|"version delete or overwrite removes its row"| zero{"no claim left<br/>for (space, digest)?"}
-    zero -->|yes| rel["queue-space-shard.release queued in the same transaction,<br/>due after release_grace<br/>(the published → deleted edge runs it,<br/>stale if CountReferences finds any reference)"]
+    zero -->|yes| rel["queue-space-shard.release (queue-space-stripe.release for a stripe<br/>of a striped body) queued in the same transaction,<br/>due after release_grace<br/>(the published → deleted edge runs it,<br/>stale if CountReferences finds any reference)"]
     zero -->|no| keep["blob retained<br/>(still referenced)"]
 ```
 
@@ -787,6 +790,19 @@ flowchart TB
   a deleted object's bytes (plaintext bucket) while that object's release is
   within its reader grace keeps the blob: the release finds the reference
   and is stale.
+- A stripe's tasks are on `queue-space-stripe`, on the subject of the space
+  and the multihash of S. Its add writes the intent and the `stripe_pieces`
+  rows with the reference before it concludes the pieces' puts. In part
+  mode (`ParkStripe`) the add concludes nothing and stores each piece's put
+  state on its row, and the stripe's `queue-space-stripe.accept` concludes
+  the stored pieces, locates them and clears the put state; a stripe the
+  upload service does not accept loses its put state and its accept fails
+  for good. Its release sends `/stripe/remove` and deletes the rows and the
+  intent in the task's commit; a stripe has no location or cached copy, and
+  its park is on its piece rows. The manifest says
+  which digests are stripes': a commit that discards a striped body marks
+  the releases it owes, which are queued on the stripe queue, and a claim of
+  a stripe cancels the expiry it takes over there.
 - A same-space copy takes a pending reference to each source blob through a
   copy-mode `queue-space-shard.add`, which fails the copy with NoSuchKey
   unless the space has the blob located; its claims take the references
@@ -804,13 +820,14 @@ Sources: `registry/stores.go` (state consts), `s3frontend/object.go`
 `s3frontend/multipart.go` (parkBlobs),
 `queue/multipartqueue/multipartqueue.go` (sessionReleases),
 `queue/multipartqueue/accept.go`, `registry/accept.go`, `queue/spaceshardqueue/spaceshardqueue.go`
-(runRelease, runAdd, runExpire),
+(runRelease, runAdd, runExpire), `queue/spaceshardqueue/stripe.go`
+(runStripeAdd, runStripeRelease),
 `registry/stores_postgres.go` (CountReferences, PendingRefByExpiry),
 `registry/bucketcommit.go` (claimWrites, dropWrites), `registry/multipartqueue.go`
 (refWrites),
 `registry/release.go` (ReleasedRows, ReleasedIntent, PendingRef),
-`uploader/blob.go` (ConcludeBlobs,
-AbortBlob, RemoveBlob). Review when these change.
+`registry/stripe.go`, `uploader/blob.go` (ConcludeBlobs,
+AbortBlob, RemoveBlob), `uploader/stripe.go`. Review when these change.
 
 ## Per-key version storage: manifest arm, leaf arm, prev tree
 
@@ -1165,8 +1182,8 @@ erDiagram
         text space "claim index (space, digest)"
     }
     blob_pending_refs {
-        uuid add_task PK "the queue-space-shard.add that took it"
-        uuid expire_task UK "the queue-space-shard.expire due at the deadline"
+        uuid add_task PK "the queue-space-shard.add or queue-space-stripe.add that took it"
+        uuid expire_task UK "the expire of the same queue, due at the deadline"
         text space
         bytea digest
         timestamptz deadline "24 h after the add"
@@ -1185,6 +1202,18 @@ erDiagram
         text provider "provider DID"
         text url
         bigint size
+    }
+    stripe_pieces {
+        text space PK
+        bytea stripe PK "multihash of S"
+        int slot PK
+        bytea digest "the piece's multihash"
+        text provider "provider DID, from the /stripe/accept receipt"
+        text url
+        bigint size "put state, while the stripe is parked"
+        bytea add_task "put state: /stripe/add task CID"
+        bytea accept_task "put state: /stripe/accept task CID"
+        bytea put_invocation "put state: sensitive, cleared when the stripe is accepted"
     }
     blob_encryption_params {
         text space PK
@@ -1277,6 +1306,7 @@ erDiagram
     buckets ||..o{ blob_refs : "by bucket name, no FK"
     blob_locations ||..o{ shard_inclusions : "by shard_digest"
     blob_locations ||..o| blob_encryption_params : "by (space, digest), deliberately no FK"
+    upload_intents ||..o{ stripe_pieces : "by (space, stripe = digest)"
     multipart_parts ||..o{ blob_parks : "digests in blob_digests"
 ```
 
@@ -1348,7 +1378,7 @@ sequenceDiagram
     loop each digest
         Q->>U: /blob/remove (release the space's registration)
     end
-    Q->>R: DrainSpace: lend the request's authority for the space, Expedite its pending<br/>queue-space-shard.release tasks (subject space/*) and wait for the workers to run them (/blob/remove each)#59;<br/>a release still waiting fails the delete for the client to retry
+    Q->>R: DrainSpace: lend the request's authority for the space, Expedite its pending<br/>queue-space-shard.release and queue-space-stripe.release tasks (subject space/*) and wait for the workers<br/>to run them (/blob/remove or /stripe/remove each)#59;<br/>a release still waiting fails the delete for the client to retry
     Q->>H: /s3/bucket/delete with the signed S3 request (hilt refuses while registrations remain)#59;<br/>a refusal checkpoints the closing mark cleared, not found finishes the delete,<br/>a failed call leaves the bucket closing for a retry
     Q->>L: RemoveBucketLog, best-effort (directory + segment rows), while the row holds the name:<br/>the log is the name's, and a bucket created under it later runs under its own space
     Q->>R: the task's commit deletes the local row (its catalog_journal rows cascading)

@@ -130,7 +130,7 @@ func (r *Postgres) PartWrites(ctx context.Context, p MultipartPart, tree *PartTr
 		       unaccepted = EXCLUDED.unaccepted`,
 		[]any{p.UploadID, p.PartNumber, p.ETagMD5, p.Size, p.Checksum, p.BlobDigests, p.SpanLengths, pstate, SessionOpen},
 	})
-	if err := r.refWrites(ctx, &w, p.Refs); err != nil {
+	if err := r.refWrites(ctx, &w, p.Refs, false); err != nil {
 		return CommitWrites{}, err
 	}
 	// The tree row follows the part row: a superseding part without a tree
@@ -161,10 +161,12 @@ func (r *Postgres) PartWrites(ctx context.Context, p MultipartPart, tree *PartTr
 }
 
 // refWrites adds the writes that take refs, pending references, over for
-// the row the commit writes: all or none, with their expiries cancelled. A
-// reference already gone is ErrReferenceExpired; one that goes before the
-// writes commit fails their guard.
-func (r *Postgres) refWrites(ctx context.Context, w *CommitWrites, refs []taskrunner.TaskID) error {
+// the row the commit writes: all or none, with their expiries cancelled. The
+// references are to stripes when stripe is set, and to blobs otherwise, which
+// says the queue their expiries are on. A reference already gone is
+// ErrReferenceExpired; one that goes before the writes commit fails their
+// guard.
+func (r *Postgres) refWrites(ctx context.Context, w *CommitWrites, refs []taskrunner.TaskID, stripe bool) error {
 	refs = sortedRefs(refs)
 	if len(refs) == 0 {
 		return nil
@@ -179,6 +181,10 @@ func (r *Postgres) refWrites(ctx context.Context, w *CommitWrites, refs []taskru
 		return ErrReferenceExpired
 	}
 	w.Guards = append(w.Guards, takeoverGuard(refs))
-	w.Expiries = append(w.Expiries, expires...)
+	if stripe {
+		w.StripeExpiries = append(w.StripeExpiries, expires...)
+	} else {
+		w.Expiries = append(w.Expiries, expires...)
+	}
 	return nil
 }

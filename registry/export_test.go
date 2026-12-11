@@ -29,7 +29,7 @@ func WithOwedTasks(r *Postgres, queue OwedTasks) *Postgres {
 
 // queueOwed queues w's tasks in tx through r's OwedTasks.
 func (r *Postgres) queueOwed(ctx context.Context, tx pgx.Tx, w CommitWrites) error {
-	if len(w.Spawns) == 0 && len(w.Releases) == 0 && len(w.Expiries) == 0 {
+	if len(w.Spawns) == 0 && len(w.Releases) == 0 && len(w.Expiries) == 0 && len(w.StripeExpiries) == 0 {
 		return nil
 	}
 	queue, ok := owedTasks.Load(r)

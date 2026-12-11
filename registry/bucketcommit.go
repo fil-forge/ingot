@@ -33,8 +33,11 @@ type CommitWrites struct {
 	// it owes.
 	Releases []BlobRelease
 	// Expiries are the queue-space-shard.expire tasks of the pending
-	// references the commit's claims take over, for it to cancel.
+	// references to blobs the commit's claims take over, for it to cancel.
 	Expiries []taskrunner.TaskID
+	// StripeExpiries are the queue-space-stripe.expire tasks of the pending
+	// references to stripes the commit's claims take over, for it to cancel.
+	StripeExpiries []taskrunner.TaskID
 }
 
 // BlobRelease is a release a commit owes: of Digest in Space, due At.
@@ -45,12 +48,15 @@ type BlobRelease struct {
 	Digest multihash.Multihash
 	// At is when the release is due.
 	At time.Time
+	// Stripe says the digest is a stripe's, the multihash of S, so its
+	// release is a queue-space-stripe task.
+	Stripe bool
 }
 
 // Apply adds w's writes to the commit of the task ex runs: its guards, then
 // its statements (a part's tree row follows the part row its guard writes),
-// and its spawns. Its releases and expiries are queue-space-shard tasks, for
-// the caller to queue and cancel.
+// and its spawns. Its releases and expiries are queue-space-shard and
+// queue-space-stripe tasks, for the caller to queue and cancel.
 func (w CommitWrites) Apply(ctx context.Context, ex *taskrunner.Exec) error {
 	for _, st := range w.Guards {
 		if err := ex.WriteConditional(ctx, st.SQL, st.Args...); err != nil {
@@ -129,7 +135,9 @@ func (r *Postgres) RootCommitWrites(ctx context.Context, name string, expect, ne
 
 // claimWrites adds the writes that record claims: the pending references
 // they take over, all or none, and the claims themselves, which publish the
-// space's intent for each digest (IntentPublished).
+// space's intent for each digest (IntentPublished). The claims of one commit
+// can be of blobs and of stripes, whose references' expiries are on different
+// queues.
 func (r *Postgres) claimWrites(ctx context.Context, w *CommitWrites, claims []BlobClaim) error {
 	if len(claims) == 0 {
 		return nil
@@ -140,14 +148,21 @@ func (r *Postgres) claimWrites(ctx context.Context, w *CommitWrites, claims []Bl
 	buckets := make([]string, n)
 	keys := make([]string, n)
 	versions := make([]string, n)
-	var refs []taskrunner.TaskID
+	var refs, stripeRefs []taskrunner.TaskID
 	for i, c := range claims {
 		digests[i], spaces[i], buckets[i], keys[i], versions[i] = c.Digest, c.Space.String(), c.Bucket, c.ObjectKey, c.VersionID
-		if c.Ref != uuid.Nil {
+		switch {
+		case c.Ref == uuid.Nil:
+		case c.Stripe:
+			stripeRefs = append(stripeRefs, c.Ref)
+		default:
 			refs = append(refs, c.Ref)
 		}
 	}
-	if err := r.refWrites(ctx, w, refs); err != nil {
+	if err := r.refWrites(ctx, w, refs, false); err != nil {
+		return err
+	}
+	if err := r.refWrites(ctx, w, stripeRefs, true); err != nil {
 		return err
 	}
 	w.Statements = append(w.Statements,
@@ -169,7 +184,8 @@ func (r *Postgres) claimWrites(ctx context.Context, w *CommitWrites, claims []Bl
 
 // dropWrites adds the writes that delete c's drops, and queues a release for
 // each dropped digest the space claims nothing else on once the commit lands:
-// no claim outside the drops, and none among c's own claims.
+// no claim outside the drops, and none among c's own claims. The release is
+// of the kind its drop names, a blob's or a stripe's.
 func (r *Postgres) dropWrites(ctx context.Context, w *CommitWrites, c RootCommit) error {
 	if len(c.Drops) == 0 {
 		return nil
@@ -229,7 +245,7 @@ func (r *Postgres) dropWrites(ctx context.Context, w *CommitWrites, c RootCommit
 			continue
 		}
 		seen[k] = true
-		w.Releases = append(w.Releases, BlobRelease{Space: d.Space, Digest: d.Digest, At: due})
+		w.Releases = append(w.Releases, BlobRelease{Space: d.Space, Digest: d.Digest, At: due, Stripe: d.Stripe})
 	}
 	return nil
 }
