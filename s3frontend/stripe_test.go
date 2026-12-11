@@ -1,0 +1,586 @@
+package s3frontend
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	stripecmds "github.com/fil-forge/libforge/commands/stripe"
+	"github.com/fil-forge/libforge/erasure"
+	"github.com/fil-forge/ucantone/did"
+	"github.com/fil-forge/ucantone/ucan"
+	"github.com/fil-forge/versitygw/s3err"
+	"github.com/fil-forge/versitygw/s3response"
+	"github.com/filecoin-project/go-fee"
+	"github.com/ipfs/go-cid"
+	"github.com/multiformats/go-multihash"
+	"github.com/stretchr/testify/require"
+
+	msbucket "github.com/fil-forge/ingot/bucket"
+	"github.com/fil-forge/ingot/internal/testfakes"
+	"github.com/fil-forge/ingot/regionkey"
+	"github.com/fil-forge/ingot/registry"
+	"github.com/fil-forge/ingot/uploader"
+)
+
+// stripeNodes stands in for the upload service and the nodes of a region
+// that codes. It allocates a stripe's slots as the scheme lays them out,
+// keeps the bytes each slot is sent, and accepts a stripe whose pieces were
+// all sent under the digests of those bytes, answering with the S they give.
+type stripeNodes struct {
+	testfakes.NopUploader
+
+	mu      sync.Mutex
+	stripes []*sentStripe
+	slots   map[cid.Cid]*sentSlot
+	// blobAdds counts the blobs added outside a stripe.
+	blobAdds int
+	removed  []cid.Cid
+	// startErr and concludeErr, when set, are the answers to a /stripe/add
+	// and to a conclude.
+	startErr, concludeErr error
+}
+
+// sentStripe is one /stripe/add and the bytes its slots were sent.
+type sentStripe struct {
+	scheme stripecmds.Scheme
+	size   uint64
+	slots  []*sentSlot
+}
+
+type sentSlot struct {
+	stripe *sentStripe
+	data   []byte
+}
+
+func newStripeNodes() *stripeNodes {
+	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}}
+}
+
+func (n *stripeNodes) StartBlob(ctx context.Context, space did.DID, size int64) (uploader.StreamedBlob, error) {
+	n.mu.Lock()
+	n.blobAdds++
+	n.mu.Unlock()
+	return n.NopUploader.StartBlob(ctx, space, size)
+}
+
+func (n *stripeNodes) StartStripe(_ context.Context, _ did.DID, scheme stripecmds.Scheme, size uint64) ([]uploader.StreamedBlob, error) {
+	if n.startErr != nil {
+		return nil, n.startErr
+	}
+	var sizes []uint64
+	if rs := scheme.ReedSolomon; rs != nil {
+		layout, err := erasure.NewLayout(size, rs.K, rs.M, rs.CellSize)
+		if err != nil {
+			return nil, err
+		}
+		for slot := range layout.Slots() {
+			sizes = append(sizes, layout.PieceSize(slot))
+		}
+	} else {
+		for range scheme.Copies.Copies {
+			sizes = append(sizes, size)
+		}
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	st := &sentStripe{scheme: scheme, size: size}
+	n.stripes = append(n.stripes, st)
+	out := make([]uploader.StreamedBlob, len(sizes))
+	for slot, pieceSize := range sizes {
+		sum, err := multihash.Sum(fmt.Appendf(nil, "stripe %d slot %d", len(n.stripes), slot), multihash.SHA2_256, -1)
+		if err != nil {
+			return nil, err
+		}
+		add := cid.NewCidV1(cid.Raw, sum)
+		sl := &sentSlot{stripe: st}
+		st.slots = append(st.slots, sl)
+		n.slots[add] = sl
+		out[slot] = uploader.StreamedBlob{Size: int64(pieceSize), AddTask: add, AcceptTask: add, PutInvocation: []byte("put")}
+	}
+	return out, nil
+}
+
+func (n *stripeNodes) PutBlob(ctx context.Context, blob uploader.StreamedBlob, body io.Reader) error {
+	n.mu.Lock()
+	sl := n.slots[blob.AddTask]
+	n.mu.Unlock()
+	if sl == nil {
+		return n.NopUploader.PutBlob(ctx, blob, body)
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) != blob.Size {
+		return fmt.Errorf("slot was sent %d bytes, allocated %d", len(data), blob.Size)
+	}
+	n.mu.Lock()
+	sl.data = data
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *stripeNodes) ConcludeStripe(_ context.Context, pieces []uploader.UploadedBlob) (cid.Cid, []uploader.BlobLocation, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.concludeErr != nil {
+		return cid.Undef, nil, n.concludeErr
+	}
+	if len(pieces) == 0 {
+		return cid.Undef, nil, errors.New("no pieces concluded")
+	}
+	st := n.slots[pieces[0].AddTask].stripe
+	if len(pieces) != len(st.slots) {
+		return cid.Undef, nil, fmt.Errorf("%d of the stripe's %d pieces concluded", len(pieces), len(st.slots))
+	}
+	digests := make([]multihash.Multihash, len(pieces))
+	locations := make([]uploader.BlobLocation, len(pieces))
+	for slot, p := range pieces {
+		sl := n.slots[p.AddTask]
+		if sl != st.slots[slot] {
+			return cid.Undef, nil, fmt.Errorf("piece %d is not the stripe's slot %d", slot, slot)
+		}
+		sum := sha256.Sum256(sl.data)
+		digest, err := multihash.Encode(sum[:], multihash.SHA2_256)
+		if err != nil {
+			return cid.Undef, nil, err
+		}
+		if !bytes.Equal(digest, p.Digest) {
+			return cid.Undef, nil, fmt.Errorf("piece %d was concluded under a digest its bytes do not have", slot)
+		}
+		digests[slot] = digest
+		locations[slot] = uploader.BlobLocation{Provider: fmt.Sprintf("did:web:node-%d", slot), URL: fmt.Sprintf("https://node-%d.test/%x", slot, digest), Size: p.Size}
+	}
+	rec, err := stripecmds.RecordFor(st.scheme, st.size, digests)
+	if err != nil {
+		return cid.Undef, nil, err
+	}
+	s, err := rec.Link()
+	return s, locations, err
+}
+
+func (n *stripeNodes) RemoveStripe(_ context.Context, _ did.DID, s cid.Cid) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.removed = append(n.removed, s)
+	return nil
+}
+
+func (n *stripeNodes) removedStripes() []cid.Cid {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]cid.Cid(nil), n.removed...)
+}
+
+// sent returns the stripes added so far, in order.
+func (n *stripeNodes) sent() []*sentStripe {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]*sentStripe(nil), n.stripes...)
+}
+
+// envelope is the stripe chunk's stored bytes, as a reader gets them from
+// the nodes: the data pieces dealt back in layout order, or any one copy.
+func (st *sentStripe) envelope(t testing.TB) []byte {
+	t.Helper()
+	rs := st.scheme.ReedSolomon
+	if rs == nil {
+		return st.slots[0].data
+	}
+	layout, err := erasure.NewLayout(st.size, rs.K, rs.M, rs.CellSize)
+	require.NoError(t, err, "layout")
+	pieces := make([]io.Reader, rs.K)
+	for slot := range pieces {
+		pieces[slot] = bytes.NewReader(st.slots[slot].data)
+	}
+	r, err := layout.NewRangeReader(0, st.size, pieces)
+	require.NoError(t, err, "range reader")
+	data, err := io.ReadAll(r)
+	require.NoError(t, err, "read the data pieces")
+	return data
+}
+
+// anyK and anyM are the test region's Reed-Solomon setting.
+const anyK, anyM = 3, 2
+
+// newStripeBackend is a backend whose region codes with anyK data pieces and
+// anyM parity pieces, and the nodes its stripes go to.
+func newStripeBackend(t *testing.T, mods ...func(*Deps)) (*Backend, *testStore, *stripeNodes) {
+	t.Helper()
+	nodes := newStripeNodes()
+	b, mem := newDeferredBackend(t, &parkingUploader{}, append([]func(*Deps){func(d *Deps) {
+		d.Streaming, d.Stripes, d.Pieces = nodes, nodes, d.Registry.(*testStore)
+		d.StripeK, d.StripeM = anyK, anyM
+	}}, mods...)...)
+	return b, mem, nodes
+}
+
+// decryptStripe decrypts a stripe chunk's envelope with the encryption
+// parameters the bucket's space keeps under S.
+func decryptStripe(t *testing.T, b *Backend, s cid.Cid, envelope []byte, n int) []byte {
+	t.Helper()
+	ctx := context.Background()
+	st, err := b.reg.Get(ctx, "bk")
+	require.NoError(t, err, "bucket")
+	p, err := b.encParams.GetEncryptionParams(ctx, st.Space, s.Hash())
+	require.NoError(t, err, "encryption parameters under S")
+	cek, err := b.regionKeys.Unwrap(ctx,
+		regionkey.BindingContext{Space: st.Space, Digest: s.Hash()},
+		regionkey.WrappedKey{Version: regionkey.KeyVersion(p.RegionKeyVersion), Ciphertext: p.RegionWrappedCEK})
+	require.NoError(t, err, "unwrap the CEK")
+	desc := fee.BodyDescriptor{HeaderLen: p.HeaderLen, AAD: p.AAD}
+	rr, err := fee.DecryptRangeWithCEK(bytes.NewReader(envelope), int64(len(envelope)), cek, 0, int64(n)-1, &desc)
+	require.NoError(t, err, "decrypt")
+	defer rr.Close()
+	plain, err := io.ReadAll(rr)
+	require.NoError(t, err, "read plaintext")
+	return plain
+}
+
+// currentBody is the body of the bucket's current version of key.
+func currentBody(t *testing.T, b *Backend, key string) msbucket.Body {
+	t.Helper()
+	rv, err := b.resolveVersion(context.Background(), "bk", key, "")
+	require.NoError(t, err, "resolve %s", key)
+	return rv.mf.Body
+}
+
+// codedBody is a body long enough to be coded.
+func codedBody() []byte { return testBody(5 << 20) }
+
+func TestPutObjectStoresTheBodyAsACodedStripeWhenTheRegionCodes(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	body := codedBody()
+
+	putObjV(t, b, "any-key", body)
+
+	sent := nodes.sent()
+	require.Len(t, sent, 1, "stripes added")
+	require.NotNil(t, sent[0].scheme.ReedSolomon, "scheme: %s", sent[0].scheme.Key())
+	require.Equal(t, [2]uint64{anyK, anyM}, [2]uint64{sent[0].scheme.ReedSolomon.K, sent[0].scheme.ReedSolomon.M}, "k and m")
+	require.Zero(t, nodes.blobAdds, "blobs added outside a stripe")
+
+	stripes := currentBody(t, b, "any-key").Stripes
+	require.NotNil(t, stripes, "the manifest lists no stripes")
+	require.Len(t, stripes.Head, 1, "stripes listed")
+	require.Zero(t, stripes.Head[0].Offset, "offset of the first stripe")
+	require.Equal(t, body, decryptStripe(t, b, stripes.Head[0].Stripe, sent[0].envelope(t), len(body)), "the body read back from the stripe's data pieces")
+}
+
+// bucketSpace is the space of the test bucket.
+func bucketSpace(t *testing.T, b *Backend) did.DID {
+	t.Helper()
+	st, err := b.reg.Get(context.Background(), "bk")
+	require.NoError(t, err, "bucket")
+	return st.Space
+}
+
+// digestsOf are the digests of the bytes each slot of a stripe was sent.
+func (st *sentStripe) digests(t testing.TB) [][]byte {
+	t.Helper()
+	out := make([][]byte, len(st.slots))
+	for slot, sl := range st.slots {
+		sum := sha256.Sum256(sl.data)
+		digest, err := multihash.Encode(sum[:], multihash.SHA2_256)
+		require.NoError(t, err, "digest")
+		out[slot] = digest
+	}
+	return out
+}
+
+func TestPutObjectWritesEachStripeRecordAsACatalogBlockUnderS(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+
+	putObjV(t, b, "any-key", codedBody())
+
+	s := currentBody(t, b, "any-key").Stripes.Head[0].Stripe
+	var rec stripecmds.Record
+	require.NoError(t, b.read.Get(context.Background(), bucketSpace(t, b), s, &rec), "the catalog block under S")
+	require.NotNil(t, rec.ReedSolomon, "the record's scheme")
+	require.Equal(t, nodes.sent()[0].digests(t), rec.ReedSolomon.Pieces, "the record's piece digests, in slot order")
+}
+
+func TestPutObjectRecordsWhereTheReceiptLocatesEachPiece(t *testing.T) {
+	b, mem, nodes := newStripeBackend(t)
+
+	putObjV(t, b, "any-key", codedBody())
+
+	s := currentBody(t, b, "any-key").Stripes.Head[0].Stripe
+	pieces, err := mem.StripePieces(context.Background(), bucketSpace(t, b), s.Hash())
+	require.NoError(t, err, "stripe pieces")
+	var want []registry.StripePiece
+	for slot, digest := range nodes.sent()[0].digests(t) {
+		want = append(want, registry.StripePiece{Slot: slot, Digest: digest, Provider: fmt.Sprintf("did:web:node-%d", slot), URL: fmt.Sprintf("https://node-%d.test/%x", slot, digest)})
+	}
+	require.Equal(t, want, pieces)
+}
+
+func TestPutObjectLeavesNoExpiryOnTheStripeItsClaimTakesOver(t *testing.T) {
+	b, mem, _ := newStripeBackend(t)
+
+	putObjV(t, b, "any-key", codedBody())
+
+	s := currentBody(t, b, "any-key").Stripes.Head[0].Stripe
+	expiries, err := mem.PendingExpiries(context.Background(), bucketSpace(t, b), s.Hash())
+	require.NoError(t, err, "PendingExpiries")
+	require.Empty(t, expiries, "expiries pending on the stripe once the commit lands")
+}
+
+func TestPutObjectStoresABodyUnder5MiBAsThreeCopies(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	body := testBody(5<<20 - 1)
+
+	putObjV(t, b, "any-key", body)
+
+	sent := nodes.sent()
+	require.Len(t, sent, 1, "stripes added")
+	require.NotNil(t, sent[0].scheme.Copies, "scheme: %s", sent[0].scheme.Key())
+	require.EqualValues(t, 3, sent[0].scheme.Copies.Copies, "copies")
+	require.Zero(t, nodes.blobAdds, "blobs added outside a stripe")
+	s := currentBody(t, b, "any-key").Stripes.Head[0].Stripe
+	for slot, sl := range sent[0].slots {
+		require.Equal(t, body, decryptStripe(t, b, s, sl.data, len(body)), "the body read back from copy %d", slot)
+	}
+}
+
+func TestPutObjectListsAStripeForEachChunkOfALongBody(t *testing.T) {
+	// Blobs of at most 4 MiB make a stripe chunk of anyK data pieces at most
+	// 9 MiB: 3 MiB to a piece, which leaves room for a 1 MiB cell.
+	b, _, nodes := newStripeBackend(t, func(d *Deps) { d.MaxBlobSize = 4 << 20 })
+	body := testBody(10 << 20)
+
+	putObjV(t, b, "any-key", body)
+
+	stripes := currentBody(t, b, "any-key").Stripes
+	require.NotNil(t, stripes, "the manifest lists no stripes")
+	sent := nodes.sent()
+	require.Len(t, sent, 2, "stripes added")
+	var offsets []int64
+	var schemes []string
+	var read []byte
+	chunks := [][]byte{body[:9<<20], body[9<<20:]}
+	for i, e := range stripes.Head {
+		offsets = append(offsets, e.Offset)
+		schemes = append(schemes, sent[i].scheme.Key())
+		read = append(read, decryptStripe(t, b, e.Stripe, sent[i].envelope(t), len(chunks[i]))...)
+	}
+	require.Equal(t, []int64{0, 9 << 20}, offsets, "the stripes' offsets")
+	require.Equal(t, []string{stripecmds.ReedSolomon(1, 1, 1).Key(), stripecmds.Copies(1).Key()}, schemes, "the chunks' schemes: the 1 MiB tail is under 5 MiB")
+	require.Equal(t, body, read, "the body read back from its stripes")
+}
+
+func TestDeleteObjectRemovesTheStripesOfTheBodyItRetires(t *testing.T) {
+	b, mem, nodes := newStripeBackend(t)
+	putObjV(t, b, "any-key", codedBody())
+	s := currentBody(t, b, "any-key").Stripes.Head[0].Stripe
+	space := bucketSpace(t, b)
+
+	deleteObj(t, b, "any-key")
+	drainReleases(t, b)
+
+	require.Equal(t, []cid.Cid{s}, nodes.removedStripes(), "stripes removed")
+	_, err := mem.GetEncryptionParams(context.Background(), space, s.Hash())
+	require.ErrorIs(t, err, registry.ErrNotFound, "the encryption parameters under S")
+}
+
+// commandCapturer captures, as a command's authority, the command's name.
+type commandCapturer struct{ uploader.AuthorityCapturer }
+
+func (commandCapturer) CaptureAuthority(_ context.Context, _ did.DID, cmd ucan.Command) ([]byte, error) {
+	return []byte(cmd.String()), nil
+}
+
+func TestAWriteCapturesTheAuthorityToRemoveStripesForItsReleases(t *testing.T) {
+	b, _, _ := newStripeBackend(t, func(d *Deps) { d.Capturer = commandCapturer{d.Capturer} })
+
+	release := b.releaseAuthority(context.Background(), bucketSpace(t, b))
+
+	require.Equal(t, "/stripe/remove", string(release.StripeProofs))
+}
+
+func TestPutObjectOfAStripeThatCannotBeStoredNow(t *testing.T) {
+	bucket := "bk"
+	for _, tc := range []struct {
+		name string
+		fail func(*stripeNodes)
+	}{
+		{"asks the client to retry when no node can take a piece", func(n *stripeNodes) {
+			n.startErr = fmt.Errorf("start stripe: %w", uploader.ErrStripeNoCandidate)
+		}},
+		{"asks the client to retry when the upload service does not accept the stripe", func(n *stripeNodes) {
+			n.concludeErr = fmt.Errorf("conclude stripe: %w", uploader.ErrStripeNotAccepted)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _, nodes := newStripeBackend(t)
+			tc.fail(nodes)
+			body := codedBody()
+
+			_, err := b.PutObject(context.Background(), s3response.PutObjectInput{Bucket: &bucket, Key: aws.String("any-key"), Body: bytes.NewReader(body), ContentLength: byteLen(body)})
+
+			require.Equal(t, s3err.GetAPIError(s3err.ErrSlowDown), err)
+			_, err = b.resolveVersion(context.Background(), "bk", "any-key", "")
+			require.Equal(t, s3err.GetAPIError(s3err.ErrNoSuchKey), err, "the key after the failed write")
+		})
+	}
+}
+
+func TestPutObjectReportsARoutingPolicyThatCannotPlaceAStripe(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	nodes.startErr = fmt.Errorf("start stripe: %w", uploader.ErrStripeUnplaceable)
+	bucket, body := "bk", codedBody()
+
+	_, err := b.PutObject(context.Background(), s3response.PutObjectInput{Bucket: &bucket, Key: aws.String("any-key"), Body: bytes.NewReader(body), ContentLength: byteLen(body)})
+
+	require.ErrorIs(t, err, uploader.ErrStripeUnplaceable)
+	var apiErr s3err.APIError
+	require.False(t, errors.As(err, &apiErr), "a configuration error is not an S3 error the client retries: %v", err)
+}
+
+func TestABodyStoredAsStripesIsNotReadYet(t *testing.T) {
+	b, _, _ := newStripeBackend(t)
+	putObjV(t, b, "any-key", codedBody())
+	bucket, source := "bk", "bk/any-key"
+	ctx := context.Background()
+
+	_, _, getErr := getObjV(t, b, "any-key", "")
+	_, copyErr := b.CopyObject(ctx, s3response.CopyObjectInput{Bucket: &bucket, Key: aws.String("any-copy"), CopySource: &source})
+
+	want := s3err.GetAPIError(s3err.ErrNotImplemented)
+	require.Equal(t, want, getErr, "GetObject")
+	require.Equal(t, want, copyErr, "CopyObject")
+}
+
+func TestPutObjectStoresABodyAsReceivedInAStripeUnderABucketWithoutEncryption(t *testing.T) {
+	b, mem, nodes := newStripeBackend(t)
+	setNone(t, b)
+	body := codedBody()
+
+	putObjV(t, b, "any-key", body)
+
+	sent := nodes.sent()
+	require.Len(t, sent, 1, "stripes added")
+	require.Equal(t, body, sent[0].envelope(t), "the bytes the data pieces hold")
+	s := currentBody(t, b, "any-key").Stripes.Head[0].Stripe
+	_, err := mem.GetEncryptionParams(context.Background(), bucketSpace(t, b), s.Hash())
+	require.ErrorIs(t, err, registry.ErrNotFound, "encryption parameters of a body stored as received")
+}
+
+// failingPiece sends pieces to nodes, except that the PUT of one slot of
+// every stripe fails with err once it has accepted after bytes. It counts the
+// PUTs that returned, so a test sees every piece's goroutine finish.
+type failingPiece struct {
+	*stripeNodes
+	slot  int
+	after int64
+	err   error
+
+	mu       sync.Mutex
+	returned int
+}
+
+func (f *failingPiece) PutBlob(ctx context.Context, blob uploader.StreamedBlob, body io.Reader) error {
+	defer func() {
+		f.mu.Lock()
+		f.returned++
+		f.mu.Unlock()
+	}()
+	f.stripeNodes.mu.Lock()
+	sl := f.stripeNodes.slots[blob.AddTask]
+	f.stripeNodes.mu.Unlock()
+	if sl == nil || sl != sl.stripe.slots[f.slot] {
+		return f.stripeNodes.PutBlob(ctx, blob, body)
+	}
+	if _, err := io.CopyN(io.Discard, body, f.after); err != nil {
+		return err
+	}
+	return f.err
+}
+
+func (f *failingPiece) putsReturned() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.returned
+}
+
+func TestPutObjectFailsWithoutCommittingWhenAPiecePutFails(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		body  []byte
+		after int64
+	}{
+		{"coded stripe, piece fails at once", codedBody(), 0},
+		{"coded stripe, piece fails after accepting bytes", codedBody(), 1000},
+		{"copies stripe, piece fails at once", testBody(64 << 10), 0},
+		{"copies stripe, piece fails after accepting bytes", testBody(64 << 10), 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pieceErr := errors.New("any piece failure")
+			var puts *failingPiece
+			b, _, nodes := newStripeBackend(t, func(d *Deps) {
+				puts = &failingPiece{stripeNodes: d.Stripes.(*stripeNodes), slot: 1, after: tc.after, err: pieceErr}
+				d.Streaming = puts
+			})
+			bucket := "bk"
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := b.PutObject(context.Background(), s3response.PutObjectInput{Bucket: &bucket, Key: aws.String("any-key"), Body: bytes.NewReader(tc.body), ContentLength: byteLen(tc.body)})
+				done <- err
+			}()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "PutObject hangs after a piece's PUT failed")
+			}
+
+			require.ErrorIs(t, err, pieceErr)
+			sent := nodes.sent()
+			require.Len(t, sent, 1, "stripes added")
+			require.Equal(t, len(sent[0].slots), puts.putsReturned(), "piece PUTs that returned")
+			_, err = b.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: &bucket, Key: aws.String("any-key")})
+			require.Equal(t, s3err.GetAPIError(s3err.ErrNoSuchKey), err, "the key after the failed write")
+		})
+	}
+}
+
+// putStripeThenStopCoding writes any-key as a stripe, then turns coding off
+// on the backend, and returns the stripe's S.
+func putStripeThenStopCoding(t *testing.T, b *Backend) cid.Cid {
+	t.Helper()
+	putObjV(t, b, "any-key", codedBody())
+	s := currentBody(t, b, "any-key").Stripes.Head[0].Stripe
+	b.stripeK, b.stripeM = 0, 0
+	return s
+}
+
+func TestDeleteObjectRemovesAStripeWrittenBeforeTheRegionStoppedCoding(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	s := putStripeThenStopCoding(t, b)
+
+	deleteObj(t, b, "any-key")
+	drainReleases(t, b)
+
+	require.Equal(t, []cid.Cid{s}, nodes.removedStripes(), "stripes removed")
+}
+
+func TestPutObjectRemovesTheStripeItOverwritesWithABlobAfterTheRegionStoppedCoding(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	s := putStripeThenStopCoding(t, b)
+
+	putObjV(t, b, "any-key", testBody(64<<10))
+	drainReleases(t, b)
+
+	require.Nil(t, currentBody(t, b, "any-key").Stripes, "the new body's stripes")
+	require.Equal(t, []cid.Cid{s}, nodes.removedStripes(), "stripes removed")
+}

@@ -59,6 +59,27 @@ queued in the same transaction and due after the release grace. The full
 trace is the
 [PutObject diagram](./docs/diagrams.md#putobject-stream-and-upload-in-the-request-commit-on-the-bucket-queue).
 
+**In a region that codes** (the scheme setting, `stripe_k` and `stripe_m`)
+a PutObject or CopyObject body is stored as erasure coding stripes
+(`s3frontend/stripe.go`), and none of its bytes go through `/blob/add`. The
+split's pieces are stripe chunks of at most `stripe_k` blobs less a cell
+each, so that every piece fits a blob. A chunk is sealed as a blob is, into
+its envelope or as received, and `/stripe/add` allocates a slot on a node
+for each piece: a chunk of 5 MiB or more is coded with Reed-Solomon as it
+arrives, and a smaller one goes whole to each of three slots. Each piece is
+hashed on its way to its node, the digests give the stripe's record, and the
+link of that record is S. The chunk's encryption parameters are keyed by
+the multihash of S, and its `queue-space-stripe.add` concludes the pieces'
+puts (see "References"). A `/stripe/add` refused because no node can take a
+piece now, and a stripe the upload service does not accept, answer SlowDown,
+so the client sends the body again. One refused because the space's routing
+policy cannot place it (`NoRoutingPolicy`, `InsufficientFailureDomains`) is
+a setup error: the write fails as an internal error and the log says so.
+The commit writes each stripe's record as a catalog block, whose CID is S,
+beside the manifest, whose body lists the stripes (`Body.Stripes`). A body
+of stripes is written and not yet read: GetObject, CopyObject and
+UploadPartCopy answer NotImplemented for one.
+
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
 need (the release proofs). A Put covers PutObject, CopyObject, CompleteMultipartUpload and

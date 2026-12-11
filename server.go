@@ -69,6 +69,11 @@ type ServerDeps struct {
 	Streaming uploader.StreamingBodyUploader
 	Deferred  uploader.DeferredBodyUploader
 	Remover   uploader.BlobRemover
+	// Stripes adds, concludes and removes erasure coding stripes, and Pieces
+	// reads where their pieces are. Required when the config's scheme
+	// setting is set (StripeK, StripeM).
+	Stripes uploader.StripeUploader
+	Pieces  registry.StripeStore
 
 	// Capturer captures the authority the tasks a request queues run with
 	// later, such as a blob's release.
@@ -291,6 +296,10 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 		DropAcceptedBodies: cfg.DropAcceptedBodies,
 
 		MaxBlobSize:         cfg.MaxBlobSize,
+		StripeK:             cfg.StripeK,
+		StripeM:             cfg.StripeM,
+		Stripes:             deps.Stripes,
+		Pieces:              deps.Pieces,
 		RehashBudget:        cfg.MultipartRehashBudget,
 		CORS:                cfg.CORSConfig,
 		AllowNoneEncryption: cfg.AllowNoneEncryption,
@@ -350,6 +359,8 @@ func (s *Server) Start(ctx context.Context) error {
 		zap.String("region", s.cfg.Region),
 		zap.String("data_dir", s.cfg.DataDir),
 		zap.Int64("max_blob_size", s.cfg.MaxBlobSize),
+		zap.Int("stripe_k", s.cfg.StripeK),
+		zap.Int("stripe_m", s.cfg.StripeM),
 	)
 	go s.serve()
 	s.sweepCtx, s.sweepCancel = context.WithCancel(context.Background())

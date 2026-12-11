@@ -12,6 +12,7 @@ import (
 	"time"
 
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
+	"github.com/fil-forge/libforge/erasure"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/filecoin-project/go-fee/aesstream"
 	"github.com/spf13/viper"
@@ -38,6 +39,14 @@ type Config struct {
 	// coarsely split into ≤ max blobs. Validate rejects values whose envelope
 	// a default-configured piri would refuse, and values under MinMaxBlobSize.
 	MaxBlobSize int64 `mapstructure:"max_blob_size" yaml:"max_blob_size"`
+	// StripeK and StripeM are the region's scheme setting: the Reed-Solomon
+	// data and parity piece counts. Set, the region codes: it stores bodies
+	// as erasure coding stripes through /stripe/add in place of /blob/add,
+	// coded when a stripe chunk is 5 MiB or more and as three full copies
+	// otherwise. Both 0 (the default), bodies are stored as blobs. Validate wants both or neither, at most 256 pieces,
+	// and a max_blob_size of 5 MiB or more, so that a copy fits one blob.
+	StripeK int `mapstructure:"stripe_k" yaml:"stripe_k"`
+	StripeM int `mapstructure:"stripe_m" yaml:"stripe_m"`
 
 	// MultipartRehashBudget bounds the bytes CompleteMultipartUpload re-reads
 	// to hash non-final parts that were hashed at a wrong assumed offset
@@ -332,6 +341,8 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 		DataDir:     c.DataDir,
 		Region:      c.Region,
 		MaxBlobSize: c.MaxBlobSize,
+		StripeK:     c.StripeK,
+		StripeM:     c.StripeM,
 
 		RequireHybridTenantKey: c.TenantKey.RequireHybrid,
 
@@ -616,6 +627,11 @@ func setDefaults(v *viper.Viper) {
 // instead, before any blob is accepted.
 const MinMaxBlobSize = 1 << 10
 
+// MinCodingMaxBlobSize is the smallest max_blob_size Validate accepts in a
+// region that codes. A stripe chunk under 5 MiB is stored as whole copies,
+// and each copy is one blob on its node.
+const MinCodingMaxBlobSize = 5 << 20
+
 func (c *Config) Validate() error {
 	var errs error
 
@@ -638,6 +654,13 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxBlobSize > 0 && c.MaxBlobSize < MinMaxBlobSize {
 		errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: below the %d-byte minimum, a single 5 GiB PUT or copy could split into more blobs than one manifest lists", c.MaxBlobSize, MinMaxBlobSize))
+	}
+	switch {
+	case c.StripeK == 0 && c.StripeM == 0:
+	case c.StripeK < 1 || c.StripeM < 1 || c.StripeK+c.StripeM > erasure.MaxSlots:
+		errs = multierr.Append(errs, fmt.Errorf("stripe_k %d and stripe_m %d: set both to at least 1 and to at most %d pieces together, or neither", c.StripeK, c.StripeM, erasure.MaxSlots))
+	case c.MaxBlobSize > 0 && c.MaxBlobSize < MinCodingMaxBlobSize:
+		errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: below the %d bytes a region that codes needs (stripe_k, stripe_m), a body under 5 MiB is stored as whole copies", c.MaxBlobSize, MinCodingMaxBlobSize))
 	}
 	if c.MaxBlobSize > 0 {
 		// What ships to piri is the FEE envelope, not the plaintext: per-chunk

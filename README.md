@@ -77,6 +77,13 @@ A write splits into two paths:
   Identical bytes dedup by digest; a reference index (`blob_refs`) counts
   which versions still claim each blob and releases it (`/blob/remove`) when
   the count reaches zero.
+  With the scheme setting set (`stripe_k` and `stripe_m`, off by default) the
+  region codes: a PutObject or CopyObject body is stored as erasure coding
+  stripes through `/stripe/add`, each stripe chunk of 5 MiB or more coded
+  into `stripe_k` data pieces and `stripe_m` parity pieces and a smaller one
+  stored as three full copies, and released with `/stripe/remove`. Such a
+  body is written and not yet read: a GET or a copy of it answers
+  NotImplemented.
 - **The catalog** (the dag-cbor MST nodes and manifests) journals to a local
   per-bucket log, seals into CAR segments by size, block count or age, and
   ships to the bucket's Forge space as a `queue-bucket.ship` task queued when

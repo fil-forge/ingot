@@ -352,7 +352,7 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 	}
 	// A part keeps no local copy: nothing reads it before Complete, and
 	// Complete's object reads go to the provider.
-	written, err := b.splitBody(ctx, space, bodyReader, size, md5Src, sess.Plaintext, false, msbucket.WithoutTree())
+	written, err := b.splitBody(ctx, space, bodyReader, size, md5Src, sess.Plaintext, false, false, msbucket.WithoutTree())
 	if err != nil {
 		var apiErr s3err.APIError
 		if errors.As(err, &apiErr) {

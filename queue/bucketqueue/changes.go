@@ -55,6 +55,11 @@ type PutChange struct {
 	// Refs are the write's pending references to the blobs, which the
 	// commit's claims take over: at most one per blob.
 	Refs []BlobRefTask `cborgen:"maxlen=8389632"`
+	// StripeRecords says Blobs names stripes, each by the multihash of its
+	// S, and holds the encoded record of each one. The commit writes each
+	// record as a catalog block, whose CID is the stripe's S, and the list
+	// as the manifest's stripe list.
+	StripeRecords [][]byte `cborgen:"maxlen=8389632"`
 	// InitState is the version's creation-time state (lock and tags), or
 	// nil.
 	InitState *msbucket.VersionState
