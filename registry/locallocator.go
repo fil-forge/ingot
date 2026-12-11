@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"net/url"
-	"slices"
 
 	"github.com/fil-forge/libforge/blobindex"
 	"github.com/fil-forge/libforge/commands"
@@ -33,12 +32,6 @@ type PieceReader interface {
 	// bytes, so any one of them answers: every copy of a stripe of copies
 	// has one. Each location's size is pieceSizeUnknown.
 	PieceLocations(ctx context.Context, space did.DID, digest mh.Multihash) ([]BlobLocation, error)
-}
-
-// PieceLocationInvalidator invalidates a node's location of a piece once the
-// node has answered that it does not hold it. *Postgres satisfies it.
-type PieceLocationInvalidator interface {
-	InvalidatePieceLocation(ctx context.Context, space did.DID, digest mh.Multihash, provider string) error
 }
 
 // pieceSizeUnknown is the size of a piece's location: a piece's row holds
@@ -79,10 +72,7 @@ func NewLocalLocator(locations LocationReader, inclusions InclusionReader, piece
 	return &LocalLocator{locations: locations, inclusions: inclusions, pieces: pieces}
 }
 
-var (
-	_ locator.Locator             = (*LocalLocator)(nil)
-	_ locator.LocationInvalidator = (*LocalLocator)(nil)
-)
+var _ locator.Locator = (*LocalLocator)(nil)
 
 // Locate returns the recorded location(s) of digest across the given spaces,
 // or a locator.NotFoundError if none is recorded. Whole blobs (bodies, shipped
@@ -107,12 +97,14 @@ func (l *LocalLocator) Locate(ctx context.Context, spaces []did.DID, digest mh.M
 }
 
 // locateIn resolves digest within one space: whole-blob row first, then the
-// inclusion → shard-location path, then a stripe's piece. Returns ErrNotFound
-// when none exists.
+// inclusion → shard-location path, then a stripe's pieces. A catalog segment
+// stored as a stripe of copies has no whole-blob row: its copies are the
+// pieces of its stripe. Returns ErrNotFound when none exists.
 func (l *LocalLocator) locateIn(ctx context.Context, space did.DID, digest mh.Multihash) ([]locator.Location, error) {
 	bl, err := l.locations.GetLocation(ctx, space, digest)
 	if err == nil {
-		return l.withCopies(ctx, space, bl)
+		loc, err := blobLocationToLocation(space, digest, bl)
+		return []locator.Location{loc}, err
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return nil, fmt.Errorf("local locator: get location: %w", err)
@@ -120,42 +112,36 @@ func (l *LocalLocator) locateIn(ctx context.Context, space did.DID, digest mh.Mu
 
 	inc, err := l.inclusions.GetInclusion(ctx, space, digest)
 	if errors.Is(err, ErrNotFound) {
-		pieces, err := l.pieces.PieceLocations(ctx, space, digest)
-		if err != nil {
-			return nil, fmt.Errorf("local locator: get piece locations: %w", err)
-		}
-		if len(pieces) == 0 {
-			return nil, ErrNotFound
-		}
-		out := make([]locator.Location, 0, len(pieces))
-		for _, piece := range pieces {
-			loc, err := blobLocationToLocation(space, digest, &piece)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, loc)
-		}
-		return out, nil
+		return l.pieceLocations(ctx, space, digest)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("local locator: get inclusion: %w", err)
 	}
+	// The commitment names the SHARD (that is the blob /content/retrieve
+	// reads from); the range selects the inner block's bytes out of it —
+	// the same shape IndexLocator emits for an inclusion hit.
+	var locs []locator.Location
 	shardLoc, err := l.locations.GetLocation(ctx, space, inc.ShardDigest)
-	if err != nil {
+	switch {
+	case err == nil:
+		loc, err := blobLocationToLocation(space, inc.ShardDigest, shardLoc)
+		if err != nil {
+			return nil, err
+		}
+		locs = []locator.Location{loc}
+	case errors.Is(err, ErrNotFound):
+		locs, err = l.pieceLocations(ctx, space, inc.ShardDigest)
 		if errors.Is(err, ErrNotFound) {
 			// An inclusion row with no shard location is a write-path
 			// invariant violation (the flush records the location first),
 			// not absent data — surface it.
 			return nil, fmt.Errorf("local locator: block %s: shard %x has an inclusion but no location", digest.B58String(), inc.ShardDigest)
 		}
+		if err != nil {
+			return nil, err
+		}
+	default:
 		return nil, fmt.Errorf("local locator: get shard location: %w", err)
-	}
-	// The commitment names the SHARD (that is the blob /content/retrieve
-	// reads from); the range selects the inner block's bytes out of it —
-	// the same shape IndexLocator emits for an inclusion hit.
-	locs, err := l.withCopies(ctx, space, shardLoc)
-	if err != nil {
-		return nil, err
 	}
 	for i := range locs {
 		locs[i].Range = blobindex.Range{Start: inc.RangeStart, End: inc.RangeEnd}
@@ -163,47 +149,25 @@ func (l *LocalLocator) locateIn(ctx context.Context, space did.DID, digest mh.Mu
 	return locs, nil
 }
 
-// withCopies is a whole blob's location followed by those of its other
-// copies, which a blob stored as a stripe of copies has as pieces. The
-// copies take the blob's size, which their rows do not hold. When the blob
-// has copies and none is at the blob's own location, that copy was
-// invalidated (InvalidateLocation keeps the blob's row for its size), so it is left out.
-func (l *LocalLocator) withCopies(ctx context.Context, space did.DID, bl *BlobLocation) ([]locator.Location, error) {
-	copies, err := l.pieces.PieceLocations(ctx, space, bl.Digest)
+// pieceLocations is every location of the located pieces with digest in
+// space, or ErrNotFound when there are none.
+func (l *LocalLocator) pieceLocations(ctx context.Context, space did.DID, digest mh.Multihash) ([]locator.Location, error) {
+	pieces, err := l.pieces.PieceLocations(ctx, space, digest)
 	if err != nil {
-		return nil, fmt.Errorf("local locator: get copy locations: %w", err)
+		return nil, fmt.Errorf("local locator: get piece locations: %w", err)
 	}
-	var out []locator.Location
-	if len(copies) == 0 || slices.ContainsFunc(copies, func(c BlobLocation) bool { return c.URL == bl.URL }) {
-		first, err := blobLocationToLocation(space, bl.Digest, bl)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, first)
+	if len(pieces) == 0 {
+		return nil, ErrNotFound
 	}
-	for _, c := range copies {
-		if c.URL == bl.URL {
-			continue
-		}
-		c.Size = bl.Size
-		loc, err := blobLocationToLocation(space, bl.Digest, &c)
+	out := make([]locator.Location, 0, len(pieces))
+	for _, piece := range pieces {
+		loc, err := blobLocationToLocation(space, digest, &piece)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, loc)
 	}
 	return out, nil
-}
-
-// InvalidateLocation invalidates node's location of digest in space, when the
-// locator was built with a PieceLocationInvalidator. Only a piece's location
-// is invalidated: a whole blob's row also holds its size, which later reads and DeleteBucket need.
-func (l *LocalLocator) InvalidateLocation(ctx context.Context, space did.DID, digest mh.Multihash, node did.DID) error {
-	f, ok := l.pieces.(PieceLocationInvalidator)
-	if !ok {
-		return nil
-	}
-	return f.InvalidatePieceLocation(ctx, space, digest, node.String())
 }
 
 // LocateMany resolves several digests; digests with no recorded location are

@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/fil-forge/libforge/blobindex"
 	commands "github.com/fil-forge/libforge/commands"
@@ -88,12 +91,8 @@ func TestForgeRetrieveWithoutAuthority(t *testing.T) {
 	})
 }
 
-// copiesLocator locates a digest at one node for each URL, and records the
-// nodes InvalidateLocation is told of.
-type copiesLocator struct {
-	locs        []locator.Location
-	invalidated []did.DID
-}
+// copiesLocator locates a digest at one node for each URL.
+type copiesLocator struct{ locs []locator.Location }
 
 func (c *copiesLocator) Locate(context.Context, []did.DID, mh.Multihash) ([]locator.Location, error) {
 	return c.locs, nil
@@ -103,93 +102,254 @@ func (c *copiesLocator) LocateMany(context.Context, []did.DID, []mh.Multihash) (
 	return nil, nil
 }
 
-func (c *copiesLocator) InvalidateLocation(_ context.Context, _ did.DID, _ mh.Multihash, node did.DID) error {
-	c.invalidated = append(c.invalidated, node)
-	return nil
+// fetched is one fetch a copies Forge was asked for.
+type fetched struct {
+	url   string
+	start int64
 }
 
-// newCopiesForge is a Forge over a blob stored at one node for each of urls,
-// whose fetch from a URL answers with answers[url]: an error, or the bytes.
-func newCopiesForge(t *testing.T, answers map[string]any, urls ...string) (*Forge, *copiesLocator, []did.DID) {
+// copiesForge is a Forge over a blob stored at one node for each URL, in
+// that order, whose fetch from a URL answers with answers[url]: an error, the
+// bytes as a string, a reader, or a func that blocks until the fetch is
+// cancelled.
+type copiesForge struct {
+	*Forge
+	nodes   []did.DID
+	mu      sync.Mutex
+	fetches []fetched
+}
+
+func newCopiesForge(t *testing.T, answers map[string]any, urls ...string) *copiesForge {
 	t.Helper()
 	signer, err := ed25519.GenerateIssuer()
 	require.NoError(t, err, "generate signer")
 	loc := &copiesLocator{}
-	var nodes []did.DID
+	cf := &copiesForge{}
 	for _, u := range urls {
 		target, err := url.Parse(u)
 		require.NoError(t, err)
 		node := testutil.RandomDID(t)
-		nodes = append(nodes, node)
+		cf.nodes = append(cf.nodes, node)
 		loc.locs = append(loc.locs, locator.Location{
 			Commitment: locator.Commitment{Node: node, Location: []commands.CborURL{commands.CborURL(*target)}},
-			Range:      blobindex.Range{Start: 0, End: 3},
+			Range:      blobindex.Range{Start: 0, End: 99},
 		})
 	}
-	f, err := NewForge(ForgeConfig{Locator: loc, Signer: signer})
+	cf.Forge, err = NewForge(ForgeConfig{Locator: loc, Signer: signer, FirstByteTimeout: 50 * time.Millisecond, StallTimeout: 50 * time.Millisecond})
 	require.NoError(t, err, "NewForge")
-	f.fetch = func(_ context.Context, _ did.DID, _ mh.Multihash, _ locator.Location, target commands.CborURL, _, _ int64) (io.ReadCloser, int64, error) {
-		switch a := answers[target.URL().String()].(type) {
+	cf.shuffle = func([]locator.Location) {}
+	cf.authorize = func(context.Context, did.DID) (retrievalAuthority, error) { return retrievalAuthority{}, nil }
+	cf.fetch = func(ctx context.Context, _ retrievalAuthority, loc locator.Location, target commands.CborURL) (io.ReadCloser, error) {
+		u := target.URL().String()
+		cf.mu.Lock()
+		cf.fetches = append(cf.fetches, fetched{u, loc.Range.Start})
+		cf.mu.Unlock()
+		switch a := answers[u].(type) {
 		case error:
-			return nil, 0, a
+			return nil, a
 		case string:
-			return io.NopCloser(strings.NewReader(a)), int64(len(a)), nil
+			return io.NopCloser(strings.NewReader(a[loc.Range.Start:])), nil
+		case io.Reader:
+			return io.NopCloser(a), nil
+		case func(context.Context) error:
+			return nil, a(ctx)
 		}
-		return nil, 0, fmt.Errorf("no answer for %s", target.URL())
+		return nil, fmt.Errorf("no answer for %s", u)
 	}
-	return f, loc, nodes
+	return cf
 }
 
-func TestForgeReadsTheNextCopyWhenANodeFails(t *testing.T) {
-	f, _, _ := newCopiesForge(t, map[string]any{
-		"http://node-a/blob": errors.New("connection refused"),
-		"http://node-b/blob": "blob",
-	}, "http://node-a/blob", "http://node-b/blob")
+func (cf *copiesForge) urls() []fetched {
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	return slices.Clone(cf.fetches)
+}
+
+// noAnswer is a node the client could not reach.
+func noAnswer(u string) error {
+	return &url.Error{Op: "Get", URL: u, Err: errors.New("connection refused")}
+}
+
+// answered is a failure the node answered with, named name.
+func answered(name string) error {
+	return fmt.Errorf("forge: retrieve: %w", edm.ErrorModel{ErrorName: name, Message: "any message"})
+}
+
+// hang blocks a fetch until it is cancelled.
+func hang(ctx context.Context) error {
+	<-ctx.Done()
+	return &url.Error{Op: "Get", URL: "http://any", Err: ctx.Err()}
+}
+
+// breakingReader sends data, then fails as a connection that drops.
+type breakingReader struct{ data string }
+
+func (b *breakingReader) Read(p []byte) (int, error) {
+	if b.data == "" {
+		return 0, io.ErrUnexpectedEOF
+	}
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+// stallingReader sends data, then waits on ctx forever.
+type stallingReader struct {
+	ctx  context.Context
+	data string
+}
+
+func (s *stallingReader) Read(p []byte) (int, error) {
+	if s.data == "" {
+		<-s.ctx.Done()
+		return 0, s.ctx.Err()
+	}
+	n := copy(p, s.data)
+	s.data = s.data[n:]
+	return n, nil
+}
+
+func readAll(t *testing.T, ctx context.Context, f *copiesForge) (string, error) {
+	t.Helper()
+	rc, err := f.OpenBlob(ctx, testutil.RandomDID(t), mh.Multihash("any"))
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	return string(got), err
+}
+
+func TestForgeReadsTheNextLocationWhenANodeFailsInAWayItMovesOnFrom(t *testing.T) {
+	for name, failure := range map[string]any{
+		"does not answer":                               noAnswer("http://node-a/blob"),
+		"answers NotAllocated":                          answered("NotAllocated"),
+		"answers InternalServerError":                   answered("InternalServerError"),
+		"does not answer before the first-byte timeout": hang,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCopiesForge(t, map[string]any{"http://node-a/blob": failure, "http://node-b/blob": "blob"}, "http://node-a/blob", "http://node-b/blob")
+
+			got, err := readAll(t, t.Context(), f)
+
+			require.NoError(t, err)
+			require.Equal(t, "blob", got)
+		})
+	}
+}
+
+func TestForgeFailsAtOnceOnAnErrorEveryLocationWouldGive(t *testing.T) {
+	for name, failure := range map[string]error{
+		"a failure name it does not know": answered("Unauthorized"),
+		"an error of its own":             errors.New("any local error"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCopiesForge(t, map[string]any{"http://node-a/blob": failure, "http://node-b/blob": "blob"}, "http://node-a/blob", "http://node-b/blob")
+
+			_, err := readAll(t, t.Context(), f)
+
+			require.ErrorIs(t, err, failure)
+			require.Equal(t, []fetched{{"http://node-a/blob", 0}}, f.urls())
+		})
+	}
+}
+
+func TestForgeCarriesOnFromTheByteReachedAtTheNextLocation(t *testing.T) {
+	for name, first := range map[string]func(context.Context) io.Reader{
+		"the node breaks off": func(context.Context) io.Reader { return &breakingReader{data: "par"} },
+		"the node stalls":     func(ctx context.Context) io.Reader { return &stallingReader{ctx: ctx, data: "par"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCopiesForge(t, map[string]any{"http://node-b/blob": "part of the blob"}, "http://node-a/blob", "http://node-b/blob")
+			fetch := f.fetch
+			f.fetch = func(ctx context.Context, a retrievalAuthority, loc locator.Location, target commands.CborURL) (io.ReadCloser, error) {
+				if target.URL().String() == "http://node-a/blob" {
+					f.mu.Lock()
+					f.fetches = append(f.fetches, fetched{"http://node-a/blob", loc.Range.Start})
+					f.mu.Unlock()
+					return io.NopCloser(first(ctx)), nil
+				}
+				return fetch(ctx, a, loc, target)
+			}
+
+			got, err := readAll(t, t.Context(), f)
+
+			require.NoError(t, err)
+			require.Equal(t, "part of the blob", got)
+			require.Equal(t, []fetched{{"http://node-a/blob", 0}, {"http://node-b/blob", 3}}, f.urls())
+		})
+	}
+}
+
+func TestForgeSkipsANodeThatFailedEarlierInTheRequest(t *testing.T) {
+	f := newCopiesForge(t, map[string]any{"http://node-a/blob": noAnswer("http://node-a/blob"), "http://node-b/blob": "blob"}, "http://node-a/blob", "http://node-b/blob")
+	ctx := WithNodeMemory(t.Context())
+	_, err := readAll(t, ctx, f)
+	require.NoError(t, err)
+
+	_, err = readAll(t, ctx, f)
+
+	require.NoError(t, err)
+	require.Equal(t, []fetched{{"http://node-a/blob", 0}, {"http://node-b/blob", 0}, {"http://node-b/blob", 0}}, f.urls())
+}
+
+func TestForgeKeepsAskingANodeThatAnsweredItDoesNotHoldABlob(t *testing.T) {
+	f := newCopiesForge(t, map[string]any{"http://node-a/blob": answered("NotAllocated"), "http://node-b/blob": "blob"}, "http://node-a/blob", "http://node-b/blob")
+	ctx := WithNodeMemory(t.Context())
+
+	_, err := readAll(t, ctx, f)
+
+	require.NoError(t, err)
+	require.False(t, NodeMemoryOf(ctx).Excluded(f.nodes[0]))
+}
+
+func TestForgeSkipsANodeTheCallerExcluded(t *testing.T) {
+	f := newCopiesForge(t, map[string]any{"http://node-a/blob": "copy a", "http://node-b/blob": "copy b"}, "http://node-a/blob", "http://node-b/blob")
+	ctx := WithNodeMemory(t.Context())
+	NodeMemoryOf(ctx).Exclude(f.nodes[0])
+
+	got, err := readAll(t, ctx, f)
+
+	require.NoError(t, err)
+	require.Equal(t, "copy b", got)
+}
+
+func TestForgeReportsTheNodeItReadsFrom(t *testing.T) {
+	f := newCopiesForge(t, map[string]any{"http://node-a/blob": noAnswer("http://node-a/blob"), "http://node-b/blob": "blob"}, "http://node-a/blob", "http://node-b/blob")
 
 	rc, err := f.OpenBlob(t.Context(), testutil.RandomDID(t), mh.Multihash("any"))
 	require.NoError(t, err)
-	got, err := io.ReadAll(rc)
-	require.NoError(t, err)
-	require.Equal(t, "blob", string(got))
+	defer rc.Close()
+
+	node, ok := NodeOf(rc)
+	require.True(t, ok)
+	require.Equal(t, f.nodes[1], node)
 }
 
-func TestForgeStartsAtTheLocationTheOffsetNames(t *testing.T) {
-	for offset, want := range map[int]string{0: "copy a", 1: "copy b", 2: "copy a", 3: "copy b", -1: "copy b"} {
-		t.Run(fmt.Sprintf("offset %d", offset), func(t *testing.T) {
-			f, _, _ := newCopiesForge(t, map[string]any{
-				"http://node-a/blob": "copy a",
-				"http://node-b/blob": "copy b",
-			}, "http://node-a/blob", "http://node-b/blob")
-
-			rc, err := f.OpenBlob(WithLocationOffset(t.Context(), offset), testutil.RandomDID(t), mh.Multihash("any"))
-			require.NoError(t, err)
-			got, err := io.ReadAll(rc)
-			require.NoError(t, err)
-			require.Equal(t, want, string(got))
-		})
-	}
-}
-
-func TestForgeInvalidatesANodeThatNoLongerHoldsTheBlob(t *testing.T) {
-	notAllocated := fmt.Errorf("forge: retrieve: %w", edm.ErrorModel{ErrorName: "NotAllocated", Message: "no allocation"})
-	f, loc, nodes := newCopiesForge(t, map[string]any{
-		"http://node-a/blob": notAllocated,
-		"http://node-b/blob": errors.New("connection refused"),
-		"http://node-c/blob": "blob",
-	}, "http://node-a/blob", "http://node-b/blob", "http://node-c/blob")
-
-	_, err := f.OpenBlob(t.Context(), testutil.RandomDID(t), mh.Multihash("any"))
-	require.NoError(t, err)
-	require.Equal(t, []did.DID{nodes[0]}, loc.invalidated)
-}
-
-func TestForgeFailsWithEveryNodesErrorWhenNoCopyAnswers(t *testing.T) {
-	f, _, _ := newCopiesForge(t, map[string]any{
-		"http://node-a/blob": errors.New("node a is down"),
-		"http://node-b/blob": errors.New("node b is down"),
+func TestForgeFailsWithEveryNodesErrorWhenNoLocationAnswers(t *testing.T) {
+	f := newCopiesForge(t, map[string]any{
+		"http://node-a/blob": noAnswer("http://node-a/blob"),
+		"http://node-b/blob": answered("InternalServerError"),
 	}, "http://node-a/blob", "http://node-b/blob")
 
-	_, err := f.OpenBlob(t.Context(), testutil.RandomDID(t), mh.Multihash("any"))
-	require.ErrorContains(t, err, "node a is down")
-	require.ErrorContains(t, err, "node b is down")
+	_, err := readAll(t, t.Context(), f)
+
+	require.ErrorIs(t, err, ErrNoLocationAnswered)
+	require.ErrorContains(t, err, "node-a")
+	require.ErrorContains(t, err, "any message")
+}
+
+func TestForgeStartsEachReadAtARandomLocation(t *testing.T) {
+	answers := map[string]any{"http://node-a/blob": "copy a", "http://node-b/blob": "copy b", "http://node-c/blob": "copy c"}
+	f := newCopiesForge(t, answers, "http://node-a/blob", "http://node-b/blob", "http://node-c/blob")
+	f.shuffle = shuffleLocations
+
+	seen := map[string]bool{}
+	for range 100 {
+		got, err := readAll(t, t.Context(), f)
+		require.NoError(t, err)
+		seen[got] = true
+	}
+
+	require.Equal(t, map[string]bool{"copy a": true, "copy b": true, "copy c": true}, seen)
 }

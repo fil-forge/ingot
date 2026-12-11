@@ -46,6 +46,9 @@ type StripeStore interface {
 	ParkedStripe(ctx context.Context, space did.DID, stripe multihash.Multihash) ([]StripePark, error)
 	// PieceReader locates a piece by its own digest, for a read.
 	PieceReader
+	// DeleteStripePieces forgets the pieces of a stripe removed outside a
+	// task.
+	DeleteStripePieces(ctx context.Context, space did.DID, stripe multihash.Multihash) error
 }
 
 func (r *Postgres) StripePieces(ctx context.Context, space did.DID, stripe multihash.Multihash) ([]StripePiece, error) {
@@ -121,16 +124,12 @@ func (r *Postgres) PutStripePieces(ctx context.Context, space did.DID, stripe mu
 	return nil
 }
 
-// InvalidatePieceLocation records that provider no longer holds the pieces of space with
-// digest, after the node answered that it does not. A read then tries the
-// other locations first and finds none of them on that node.
-func (r *Postgres) InvalidatePieceLocation(ctx context.Context, space did.DID, digest multihash.Multihash, provider string) error {
-	_, err := r.pool.Exec(ctx,
-		`UPDATE ingot.stripe_pieces SET provider = '', url = ''
-		  WHERE space = $1 AND digest = $2 AND provider = $3`,
-		space, []byte(digest), provider)
-	if err != nil {
-		return fmt.Errorf("registry: invalidate piece location: %w", err)
+// DeleteStripePieces forgets the pieces of stripe in space, once the upload
+// service has removed the stripe outside a task: a catalog segment's.
+func (r *Postgres) DeleteStripePieces(ctx context.Context, space did.DID, stripe multihash.Multihash) error {
+	st := ReleasedStripe(space, stripe)
+	if _, err := r.pool.Exec(ctx, st.SQL, st.Args...); err != nil {
+		return fmt.Errorf("registry: delete stripe pieces: %w", err)
 	}
 	return nil
 }
