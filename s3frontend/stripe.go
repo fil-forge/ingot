@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"sync"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
@@ -201,6 +202,69 @@ type recordsByStripe struct {
 	space   did.DID
 	logger  *zap.Logger
 	metrics *stripeMetrics
+
+	mu sync.Mutex
+	// wrong are the slots of each stripe found to send wrong bytes, read
+	// around for the rest of the body, and nodes the node each slot of a
+	// stripe was last read from (copySlot for a stripe of copies), by digest.
+	wrong map[string]map[int]bool
+	nodes map[string]map[int]did.DID
+}
+
+// copySlot stands for the copy being read of a stripe of copies.
+const copySlot = -1
+
+// readFrom records that the stripe's piece in slot is being read from node.
+func (recs *recordsByStripe) readFrom(digest multihash.Multihash, slot int, node did.DID) {
+	recs.mu.Lock()
+	defer recs.mu.Unlock()
+	if recs.nodes == nil {
+		recs.nodes = map[string]map[int]did.DID{}
+	}
+	if recs.nodes[string(digest)] == nil {
+		recs.nodes[string(digest)] = map[int]did.DID{}
+	}
+	recs.nodes[string(digest)][slot] = node
+}
+
+// wrongSlots is a copy of the slots of the stripe found to send wrong bytes.
+func (recs *recordsByStripe) wrongSlots(digest multihash.Multihash) map[int]bool {
+	recs.mu.Lock()
+	defer recs.mu.Unlock()
+	return maps.Clone(recs.wrong[string(digest)])
+}
+
+// markWrong has the rest of the body read without the stripe's piece in slot,
+// which sent wrong bytes: around the slot of a coded stripe, and, for either
+// scheme, skipping its node for the rest of the request. It reports false
+// when it does not know the node a stripe of copies was read from.
+func (recs *recordsByStripe) markWrong(ctx context.Context, digest multihash.Multihash, slot int, read *stripeRead) bool {
+	recs.mu.Lock()
+	node, known := recs.nodes[string(digest)][slot]
+	if slot != copySlot {
+		if recs.wrong == nil {
+			recs.wrong = map[string]map[int]bool{}
+		}
+		if recs.wrong[string(digest)] == nil {
+			recs.wrong[string(digest)] = map[int]bool{}
+		}
+		recs.wrong[string(digest)][slot] = true
+	}
+	recs.mu.Unlock()
+	// A copy whose node is excluded already would be read again.
+	if slot == copySlot && (!known || blockstore.NodeMemoryOf(ctx).Excluded(node)) {
+		return false
+	}
+	read.degraded.Store(true)
+	read.pieceFailure("wrong_bytes", node)
+	if known {
+		blockstore.NodeMemoryOf(ctx).Exclude(node)
+	}
+	if recs.logger != nil {
+		recs.logger.Warn("stripe piece sent wrong bytes; reading without it",
+			zap.Stringer("stripe", msbucket.StripeLink(digest)), zap.Int("slot", slot), zap.Stringer("node", node))
+	}
+	return true
 }
 
 // catalogRecords reads the records of space's stripes from the catalog.
@@ -338,16 +402,21 @@ func (b *Backend) stripeBodyOpener(ctx context.Context, space did.DID, stripes m
 // when it is closed. Each piece is read by its own
 // digest, which the read tier locates at the node that holds it. Nothing is
 // fetched until the first Read.
-func (recs *recordsByStripe) open(ctx context.Context, read blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64) (io.ReadCloser, error) {
+//
+// excluded, when not nil, are the slots of a coded stripe read around in
+// place of those found to send wrong bytes. read is the read of the stripe
+// this open counts towards, ctx carrying its node memory and failure report
+// (stripeMetrics.startRead).
+func (recs *recordsByStripe) open(ctx context.Context, blobs blockstore.BlobReader, space did.DID, digest multihash.Multihash, start, end int64, excluded map[int]bool, read *stripeRead) (io.ReadCloser, error) {
 	st, err := recs.get(ctx, digest)
 	if err != nil {
 		return nil, err
 	}
 	s := msbucket.StripeLink(digest)
-	sr, ctx := recs.metrics.startRead(ctx)
 	rs := st.ReedSolomon
 	if rs == nil {
-		return &copiesReader{ctx: ctx, blobs: read, space: space, digest: st.Copies.Digest, off: start, end: end, read: sr}, nil
+		return &copiesReader{ctx: ctx, blobs: blobs, space: space, digest: st.Copies.Digest, off: start, end: end, read: read,
+			readFrom: func(node did.DID) { recs.readFrom(digest, copySlot, node) }}, nil
 	}
 	if uint64(len(rs.Pieces)) < rs.K {
 		return nil, fmt.Errorf("s3frontend: stripe %s records %d pieces for %d data pieces", s, len(rs.Pieces), rs.K)
@@ -364,10 +433,18 @@ func (recs *recordsByStripe) open(ctx context.Context, read blockstore.BlobReade
 	if logger == nil {
 		logger = zap.NewNop()
 	}
+	if excluded == nil {
+		excluded = recs.wrongSlots(digest)
+	}
+	failed := maps.Clone(excluded)
+	if failed == nil {
+		failed = map[int]bool{}
+	}
 	return &codedStripeReader{
-		ctx: ctx, blobs: read, space: space, s: s, pieces: pieces, layout: layout, logger: logger,
+		ctx: ctx, blobs: blobs, space: space, s: s, pieces: pieces, layout: layout, logger: logger,
 		off: uint64(start), end: uint64(end) + 1,
-		failed: map[int]bool{}, read: sr,
+		failed: failed, read: read,
+		readFrom: func(slot int, node did.DID) { recs.readFrom(digest, slot, node) },
 	}, nil
 }
 
@@ -390,5 +467,21 @@ type plainStripeOpener struct {
 }
 
 func (o plainStripeOpener) OpenBlobRange(ctx context.Context, space did.DID, ref msbucket.BlobRef, start, end int64) (io.ReadCloser, error) {
-	return o.stripes.open(ctx, o.read, space, ref.Digest, start, end)
+	read, ctx := o.stripes.metrics.startRead(ctx)
+	rc, err := o.stripes.open(ctx, o.read, space, ref.Digest, start, end, nil, read)
+	if err != nil {
+		return nil, err
+	}
+	return countedStripeRange{ReadCloser: rc, read: read}, nil
+}
+
+// countedStripeRange is a read of a stripe counted when it is closed.
+type countedStripeRange struct {
+	io.ReadCloser
+	read *stripeRead
+}
+
+func (c countedStripeRange) Close() error {
+	c.read.done()
+	return c.ReadCloser.Close()
 }
