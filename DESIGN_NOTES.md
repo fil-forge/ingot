@@ -103,6 +103,23 @@ alone, which moves from one copy to the next. Each read of a stripe is
 counted by outcome (`ingot.stripes.reads`), and each piece or copy that
 failed it by reason and node (`ingot.stripes.piece_failures`).
 
+A piece that sends wrong bytes is found by the chunk that fails
+authentication (`s3frontend/stripe_check.go`). In a coded stripe the chunk
+is decrypted again with each piece left out in turn; the piece whose
+leaving out makes it decrypt is read around for the rest of the body. Only
+a failed tag counts against a candidate: a piece the read tier gives up on
+is read around as any failed piece is, and any other error ends the search
+and fails the read with that error. When no single piece explains the
+chunk (two wrong pieces, or a stripe stored wrong) the read fails with the
+tag error, as a blob that sends wrong bytes does, and the stripe is logged
+at error as needing repair. Whole pieces are never hashed on the read path:
+that is repair's job. In a stripe of copies the copy that was being read
+is the wrong one, and the read goes on from another copy. In either scheme
+the node that sent the wrong bytes is excluded for the rest of the request
+(`blockstore.NodeMemory.Exclude`), and counted with reason `wrong_bytes`.
+Ranges of pieces have no check of their own, so a body stored as received
+that sends wrong bytes is served as sent.
+
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
 need (the release proofs). A Put covers PutObject, CopyObject, CompleteMultipartUpload and

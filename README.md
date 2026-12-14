@@ -83,7 +83,8 @@ A write splits into two paths:
   into `stripe_k` data pieces and `stripe_m` parity pieces and a smaller one
   stored as three full copies, and released with `/stripe/remove`. A GET
   reads such a body from each stripe's data pieces, or from one copy, and
-  reads around a piece that fails from the others.
+  reads around a piece that fails, or that sends wrong bytes, from the
+  others.
 - **The catalog** (the dag-cbor MST nodes and manifests) journals to a local
   per-bucket log, seals into CAR segments by size, block count or age, and
   ships to the bucket's Forge space as a `queue-bucket.ship` task queued when
@@ -256,8 +257,8 @@ In a region that codes, reads of bodies stored as stripes report:
 
 | Metric | Meaning |
 | -- | -- |
-| `ingot.stripes.reads` | Reads of a stripe, by `outcome`: `healthy`, `degraded` (a piece or copy failed and the read went on without it) or `unreadable` (fewer than k pieces, or no copy, could be read: a 503 or a short body). A degraded read succeeds, so request metrics do not show it; until repair exists it is the sign a node's data needs attention |
-| `ingot.stripes.piece_failures` | Pieces or copies of a stripe that failed a read, by `reason` (`no_answer`, `stall`, `not_allocated`, `internal_error`) and `node` |
+| `ingot.stripes.reads` | Reads of a stripe, by `outcome`: `healthy`, `degraded` (a piece or copy failed and the read went on without it) or `unreadable` (fewer than k pieces, or no copy, could be read: a 503 or a short body; or no single piece explains a chunk that fails authentication). A degraded read succeeds, so request metrics do not show it; until repair exists it is the sign a node's data needs attention |
+| `ingot.stripes.piece_failures` | Pieces or copies of a stripe that failed a read, by `reason` (`no_answer`, `stall`, `not_allocated`, `internal_error`, `wrong_bytes`) and `node` |
 
 Upload sizes are histograms, with bucket bounds at powers of 4. Failed
 uploads, CopyObject, UploadPartCopy and a repeated CompleteMultipartUpload

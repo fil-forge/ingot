@@ -38,7 +38,7 @@ func newStripeMetrics(mp metric.MeterProvider, logger *zap.Logger) *stripeMetric
 		reads: counter("ingot.stripes.reads", "{read}",
 			"Reads of a stripe, by outcome: healthy, degraded (a piece or copy failed and the read went on without it) or unreadable"),
 		pieceFailures: counter("ingot.stripes.piece_failures", "{failure}",
-			"Pieces or copies of a stripe that failed a read, by reason (no_answer, stall, not_allocated, internal_error) and node"),
+			"Pieces or copies of a stripe that failed a read, by reason (no_answer, stall, not_allocated, internal_error, wrong_bytes) and node"),
 	}
 }
 
