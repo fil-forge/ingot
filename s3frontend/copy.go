@@ -110,6 +110,11 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 		return s3response.CopyObjectOutput{}, err
 	}
 	srcMf := srcRv.mf
+	// A copy that pins its source's body reads none of it, and is refused
+	// with the copies that do.
+	if err := readableBody(srcMf.Body); err != nil {
+		return s3response.CopyObjectOutput{}, err
+	}
 	if srcMf.DeleteMarker {
 		if srcVersionID == "" {
 			return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
@@ -180,6 +185,7 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 	// The commit writes the copy's blob list into the destination's catalog,
 	// so a pinned body's blobs are read from the source's.
 	var blobs msbucket.BlobRefs
+	var stripeRecords [][]byte
 	var refs map[string]taskrunner.TaskID
 	// A source without any checksum (a manifest from before every object
 	// carried one) also takes the pass, so the copy gets the default.
@@ -209,13 +215,15 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 			if !multipartSrc && len(srcMf.Body.MD5) == md5.Size {
 				copyMD5 = knownMD5(srcMf.Body.MD5)
 			}
-			if body, blobs, refs, err = b.ingestBody(ctx, bucketState, hr, srcMf.Body.Size, copyMD5, plaintext); err != nil {
+			var written writtenBody
+			if written, refs, err = b.ingestBody(ctx, bucketState, hr, srcMf.Body.Size, copyMD5, plaintext); err != nil {
 				var apiErr s3err.APIError
 				if errors.As(err, &apiErr) {
 					return s3response.CopyObjectOutput{}, apiErr
 				}
 				return s3response.CopyObjectOutput{}, fmt.Errorf("s3frontend: copy ingest: %w", err)
 			}
+			body, blobs, stripeRecords = written.Body, written.Blobs, written.stripeRecords()
 			etag = hex.EncodeToString(body.MD5)
 		} else if multipartSrc {
 			// The pinned body keeps its bytes; only the md5 the source never
@@ -293,7 +301,7 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 			return s3response.CopyObjectOutput{}, err
 		}
 	}
-	put := &bucketqueue.PutChange{Manifest: dstMf, HasBlobs: blobs != nil, Blobs: blobs, Refs: blobRefTasks(refs), InitState: applyTagsIfPresent(initState, dstTags)}
+	put := &bucketqueue.PutChange{Manifest: dstMf, HasBlobs: blobs != nil, Blobs: blobs, StripeRecords: stripeRecords, Refs: blobRefTasks(refs), InitState: applyTagsIfPresent(initState, dstTags)}
 	node, effState, err := b.commitOne(ctx, bucketState, bucketqueue.KeyChange{Key: dstKey, Put: put}, "commit version")
 	if err != nil {
 		return s3response.CopyObjectOutput{}, err

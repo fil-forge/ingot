@@ -474,3 +474,35 @@ func TestValidate_PprofAddr(t *testing.T) {
 		})
 	}
 }
+
+func TestValidate_SchemeSetting(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		k, m        int
+		maxBlobSize int64
+		wantErr     string // empty: valid
+	}{
+		{name: "accepts no setting, which stores blobs"},
+		{name: "accepts both piece counts", k: 8, m: 4},
+		{name: "accepts the most pieces a stripe has", k: 250, m: 6},
+		{name: "refuses data pieces without parity pieces", k: 8, wantErr: "stripe_k 8 and stripe_m 0"},
+		{name: "refuses parity pieces without data pieces", m: 4, wantErr: "stripe_k 0 and stripe_m 4"},
+		{name: "refuses a negative piece count", k: 8, m: -1, wantErr: "stripe_k 8 and stripe_m -1"},
+		{name: "refuses more pieces than a stripe has", k: 250, m: 7, wantErr: "stripe_k 250 and stripe_m 7"},
+		{name: "refuses blobs too small for a copy of a body that is not coded", k: 8, m: 4, maxBlobSize: MinCodingMaxBlobSize - 1, wantErr: "a region that codes needs"},
+		{name: "accepts the smallest blobs that hold such a copy", k: 8, m: 4, maxBlobSize: MinCodingMaxBlobSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig(t)
+			cfg.StripeK, cfg.StripeM, cfg.MaxBlobSize = tc.k, tc.m, tc.maxBlobSize
+
+			err := cfg.Validate()
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}

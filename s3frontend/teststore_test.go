@@ -319,10 +319,64 @@ func (s *testStore) queued(ctx context.Context, queue string) ([]taskrunnertest.
 	return taskrunnertest.Tasks(ctx, s.pool, "ingot", queue)
 }
 
+// spaceQueues are the queues of a space's blobs and of its stripes.
+var spaceQueues = []string{spaceshardqueue.Name, spacestripequeue.Name}
+
+// spaceTask is a task on one of spaceQueues, with the queue it is on.
+type spaceTask struct {
+	Queue string
+	taskrunnertest.QueuedTask
+}
+
+// queuedSpace lists the store's tasks on spaceQueues.
+func (s *testStore) queuedSpace(ctx context.Context) ([]spaceTask, error) {
+	var out []spaceTask
+	for _, queue := range spaceQueues {
+		tasks, err := s.queued(ctx, queue)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range tasks {
+			out = append(out, spaceTask{Queue: queue, QueuedTask: t})
+		}
+	}
+	return out, nil
+}
+
+// flushSpace runs the no-op of each of spaceQueues on subject, which runs
+// what is due there. A release that failed waits to retry holding its
+// subject, so the no-op behind it cannot start: its flush expires, which is
+// not the caller's failure.
+func flushSpace(ctx context.Context, b *Backend, subject string) error {
+	for _, flush := range []func(context.Context, string, time.Time) error{b.blobs.Flush, b.stripes.Flush} {
+		err := flush(ctx, subject, time.Now().Add(2*time.Second))
+		if err != nil && !errors.Is(err, taskrunner.ErrExpired) && !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+	}
+	return nil
+}
+
+// pendingOnSpace returns the tasks of action pending on each of subjects,
+// on spaceQueues.
+func (s *testStore) pendingOnSpace(ctx context.Context, subjects []string, action string) (map[string][]taskrunner.TaskID, error) {
+	out := map[string][]taskrunner.TaskID{}
+	for _, queue := range spaceQueues {
+		pending, err := s.tasks.Pending(ctx, queue, subjects, taskrunner.WithActions(action))
+		if err != nil {
+			return nil, err
+		}
+		for subject, ids := range pending {
+			out[subject] = append(out[subject], ids...)
+		}
+	}
+	return out, nil
+}
+
 // ListReleasesBySpace returns the space's pending releases, due or not,
 // oldest first.
 func (s *testStore) ListReleasesBySpace(ctx context.Context, space did.DID) ([]pendingRelease, error) {
-	tasks, err := s.queued(ctx, spaceshardqueue.Name)
+	tasks, err := s.queuedSpace(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +419,7 @@ func (s *testStore) ReleasingDigests(ctx context.Context, space did.DID, digests
 	for i, d := range digests {
 		subjects[i] = spacequeuelib.Subject(space, d)
 	}
-	pending, err := s.tasks.Pending(ctx, spaceshardqueue.Name, subjects, taskrunner.WithActions(spacequeuelib.ReleaseAction))
+	pending, err := s.pendingOnSpace(ctx, subjects, spacequeuelib.ReleaseAction)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +446,7 @@ func (b *Backend) SweepPendingReleases(ctx context.Context) (int, error) {
 	if err := s.runDueExpiries(ctx, b); err != nil {
 		return 0, err
 	}
-	tasks, err := s.queued(ctx, spaceshardqueue.Name)
+	tasks, err := s.queuedSpace(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -409,21 +463,17 @@ func (b *Backend) SweepPendingReleases(ctx context.Context) (int, error) {
 			subjects = append(subjects, t.Subject)
 		}
 		if t.Attempts > 0 {
-			if _, err := storeFor(b).tasks.Expedite(ctx, spaceshardqueue.Name, t.Subject, spacequeuelib.ReleaseAction); err != nil {
+			if _, err := storeFor(b).tasks.Expedite(ctx, t.Queue, t.Subject, spacequeuelib.ReleaseAction); err != nil {
 				return 0, err
 			}
 		}
 	}
-	// A release that fails waits to retry holding its subject, so the
-	// no-op behind it cannot start: its flush expires, which is not the
-	// sweep's failure.
 	for _, subject := range subjects {
-		err := b.blobs.Flush(ctx, subject, time.Now().Add(2*time.Second))
-		if err != nil && !errors.Is(err, taskrunner.ErrExpired) && !errors.Is(err, context.DeadlineExceeded) {
+		if err := flushSpace(ctx, b, subject); err != nil {
 			return 0, err
 		}
 	}
-	if tasks, err = s.queued(ctx, spaceshardqueue.Name); err != nil {
+	if tasks, err = s.queuedSpace(ctx); err != nil {
 		return 0, err
 	}
 	n := 0
@@ -435,10 +485,10 @@ func (b *Backend) SweepPendingReleases(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// runDueExpiries runs, in this goroutine, every queue-space-shard.expire
-// that is due: the queue's no-op on each subject with one pending runs it.
+// runDueExpiries runs, in this goroutine, every expire on spaceQueues that
+// is due: the queues' no-op on each subject with one pending runs it.
 func (s *testStore) runDueExpiries(ctx context.Context, b *Backend) error {
-	tasks, err := s.queued(ctx, spaceshardqueue.Name)
+	tasks, err := s.queuedSpace(ctx)
 	if err != nil {
 		return err
 	}
@@ -452,19 +502,19 @@ func (s *testStore) runDueExpiries(ctx context.Context, b *Backend) error {
 			continue
 		}
 		seen[t.Subject] = true
-		err := b.blobs.Flush(ctx, t.Subject, time.Now().Add(2*time.Second))
-		if err != nil && !errors.Is(err, taskrunner.ErrExpired) && !errors.Is(err, context.DeadlineExceeded) {
+		if err := flushSpace(ctx, b, t.Subject); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// PendingExpiries returns the queue-space-shard.expire tasks pending on
-// digest in space: the expiries of the pending references writes hold on it.
+// PendingExpiries returns the expire tasks pending on digest in space, a
+// blob's or a stripe's: the expiries of the pending references writes hold
+// on it.
 func (s *testStore) PendingExpiries(ctx context.Context, space did.DID, digest multihash.Multihash) ([]taskrunner.TaskID, error) {
 	subject := spacequeuelib.Subject(space, digest)
-	pending, err := s.tasks.Pending(ctx, spaceshardqueue.Name, []string{subject}, taskrunner.WithActions(spacequeuelib.ExpireAction))
+	pending, err := s.pendingOnSpace(ctx, []string{subject}, spacequeuelib.ExpireAction)
 	if err != nil {
 		return nil, err
 	}

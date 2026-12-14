@@ -50,11 +50,12 @@ func claimVersionID(versionID string, seq uint64) string {
 // blob, from refs by string(digest), so a release of the blob, which counts
 // the reference or the claim, never finds neither. A digest with no
 // reference is a Complete's, whose session's parts reference it until the
-// teardown that follows the commit.
-func (q *Queue) addClaims(tx *bucketop.Tx, st *registry.State, key, claimID string, digests []multihash.Multihash, refs map[string]taskrunner.TaskID) {
+// teardown that follows the commit. striped says the generation's body is
+// stored as stripes, so its references are on the stripe queue.
+func (q *Queue) addClaims(tx *bucketop.Tx, st *registry.State, key, claimID string, digests []multihash.Multihash, refs map[string]taskrunner.TaskID, striped bool) {
 	var claims []registry.BlobClaim
 	for k, d := range digestSet(digests) {
-		claims = append(claims, registry.BlobClaim{Digest: d, Bucket: st.Name, ObjectKey: key, VersionID: claimID, Space: st.Space, Ref: refs[k]})
+		claims = append(claims, registry.BlobClaim{Digest: d, Bucket: st.Name, ObjectKey: key, VersionID: claimID, Space: st.Space, Ref: refs[k], Stripe: striped})
 	}
 	tx.ClaimBlobs(claims)
 }
