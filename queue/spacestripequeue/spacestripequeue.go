@@ -32,6 +32,10 @@ import (
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
+// ErrStripeGone fails a same-space copy whose source stripe the space no
+// longer holds.
+var ErrStripeGone = errors.New("spacestripequeue: the space no longer holds the stripe")
+
 // Deps is what the queue's handlers need.
 type Deps struct {
 	Intents registry.IntentStore

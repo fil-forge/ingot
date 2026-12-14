@@ -62,9 +62,20 @@ func (b *Backend) bodyOpener(ctx context.Context, space did.DID, blobs msbucket.
 	return b.rangeOpener(ctx, space, blobs, nil, plaintext, start, end)
 }
 
+// storedBodyOpener is bodyOpener for a stored object's body, blobs being
+// body's index: a body stored as stripes has their records read from the
+// catalog.
+func (b *Backend) storedBodyOpener(ctx context.Context, space did.DID, body msbucket.Body, blobs msbucket.BlobIndex, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
+	var stripes *recordsByStripe
+	if body.Striped() {
+		stripes = catalogRecords(b.read, space)
+	}
+	return b.rangeOpener(ctx, space, blobs, stripes, plaintext, start, end)
+}
+
 // rangeOpener is bodyOpener for a body of blobs (stripes nil) or of the
 // stripes whose records stripes holds.
-func (b *Backend) rangeOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, stripes recordsByStripe, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
+func (b *Backend) rangeOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, stripes *recordsByStripe, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
 	if b.regionKeys == nil || b.encParams == nil {
 		return nil, errors.New("s3frontend: encryption dependencies not configured (EncParams, RegionKeys)")
 	}
@@ -111,7 +122,7 @@ type decryptingOpener struct {
 	// stripes, when set, says the body's blobs are stripes, and holds their
 	// records: a stripe's stored size is its record's, and its stored bytes
 	// are read from its data pieces.
-	stripes recordsByStripe
+	stripes *recordsByStripe
 
 	b                  *Backend
 	space              did.DID
@@ -156,6 +167,8 @@ func (o *decryptingOpener) prefetch(ctx context.Context, off int64) error {
 		if locs, err = o.b.locations.GetLocations(ctx, o.space, covered); err != nil {
 			return fmt.Errorf("s3frontend: encrypted blob locations: %w", err)
 		}
+	} else if err := o.stripes.load(ctx, covered); err != nil {
+		return err
 	}
 	for _, d := range covered {
 		p, ok := params[string(d)]
@@ -167,9 +180,9 @@ func (o *decryptingOpener) prefetch(ctx context.Context, off int64) error {
 		}
 		loc, ok := locs[string(d)]
 		if o.stripes != nil {
-			rec, striped := o.stripes[string(d)]
-			if !striped {
-				return fmt.Errorf("s3frontend: stripe %s has no record; refusing to read it", msbucket.StripeLink(d))
+			rec, err := o.stripes.get(ctx, d)
+			if err != nil {
+				return err
 			}
 			loc.Size, ok = stripeSize(rec), true
 		}

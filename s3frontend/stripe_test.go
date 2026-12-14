@@ -28,7 +28,6 @@ import (
 	"github.com/fil-forge/ingot/blockstore"
 	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/internal/testfakes"
-	"github.com/fil-forge/ingot/queue/spaceshardqueue"
 	"github.com/fil-forge/ingot/regionkey"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/uploader"
@@ -523,38 +522,6 @@ func TestPutObjectReportsARoutingPolicyThatCannotPlaceAStripe(t *testing.T) {
 	require.ErrorIs(t, err, uploader.ErrStripeUnplaceable)
 	var apiErr s3err.APIError
 	require.False(t, errors.As(err, &apiErr), "a configuration error is not an S3 error the client retries: %v", err)
-}
-
-func TestABodyStoredAsStripesIsNotReadYet(t *testing.T) {
-	b, _, _ := newStripeBackend(t)
-	putObjV(t, b, "any-key", codedBody())
-	bucket, source := "bk", "bk/any-key"
-	ctx := context.Background()
-
-	_, _, getErr := getObjV(t, b, "any-key", "")
-	_, copyErr := b.CopyObject(ctx, s3response.CopyObjectInput{Bucket: &bucket, Key: aws.String("any-copy"), CopySource: &source})
-
-	want := s3err.GetAPIError(s3err.ErrNotImplemented)
-	require.Equal(t, want, getErr, "GetObject")
-	require.Equal(t, want, copyErr, "CopyObject")
-}
-
-func TestCopyObjectOfABodyStoredAsStripesIsRefusedBeforeItTakesAReference(t *testing.T) {
-	b, mem, _ := newStripeBackend(t)
-	putObjV(t, b, "any-key", codedBody())
-	bucket, source := "bk", "bk/any-key"
-	ctx := context.Background()
-
-	// Same bucket, encryption and checksum algorithm: the copy that pins
-	// its source's digests instead of reading the body.
-	_, err := b.CopyObject(ctx, s3response.CopyObjectInput{Bucket: &bucket, Key: aws.String("any-copy"), CopySource: &source})
-
-	require.Equal(t, s3err.GetAPIError(s3err.ErrNotImplemented), err)
-	onBlobQueue, err := mem.queued(ctx, spaceshardqueue.Name)
-	require.NoError(t, err, "tasks on the blob queue")
-	require.Empty(t, onBlobQueue, "tasks on the blob queue")
-	_, err = b.resolveVersion(ctx, "bk", "any-copy", "")
-	require.Equal(t, s3err.GetAPIError(s3err.ErrNoSuchKey), err, "the copy's key")
 }
 
 func TestPutObjectStoresABodyAsReceivedInAStripeUnderABucketWithoutEncryption(t *testing.T) {
