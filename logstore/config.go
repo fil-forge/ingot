@@ -64,6 +64,12 @@ type PlaneConfig struct {
 	// keeps the segment unshipped, and fails the Ship that tried it.
 	Flush FlushFunc
 
+	// Stripes, when set, returns the stripes Flush stores seg's CAR and its
+	// index blob as, or none when Flush stores blobs or nothing. A ship
+	// records them on the segment's row before each Flush, so that what a
+	// ship stores is named before any of it is sent.
+	Stripes func(seg *Segment) (car, index multihash.Multihash, err error)
+
 	// OnSealed is told when the plane has sealed segments to ship: after a
 	// seal, and at open when recovery finds one unshipped. One call can
 	// stand for several seals, and always follows the latest of them, so the

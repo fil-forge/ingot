@@ -50,6 +50,9 @@ func (f *fakeMeta) MarkSegmentShipped(_ context.Context, _ blockstore.Writes, pl
 	}
 	return nil
 }
+func (f *fakeMeta) MarkSegmentStripes(context.Context, blockstore.Plane, uint64, multihash.Multihash, multihash.Multihash) error {
+	return nil
+}
 func (f *fakeMeta) DeleteSegment(_ context.Context, plane blockstore.Plane, seq uint64) error {
 	delete(f.rows, seq)
 	return nil
