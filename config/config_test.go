@@ -475,6 +475,41 @@ func TestValidate_PprofAddr(t *testing.T) {
 	}
 }
 
+func TestValidate_StripeCellCap(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cellCap int64
+		wantErr string // empty: valid
+	}{
+		{name: "accepts no cap, which is the default"},
+		{name: "accepts a 4 MiB cap", cellCap: 4 << 20},
+		{name: "refuses a negative cap", cellCap: -1, wantErr: "stripe_cell_cap -1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig(t)
+			cfg.StripeK, cfg.StripeM, cfg.StripeCellCap = 8, 4, tc.cellCap
+
+			err := cfg.Validate()
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestServerConfig_StripeCellCap(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.StripeCellCap = 4 << 20
+
+	sc, err := cfg.ServerConfig()
+
+	require.NoError(t, err)
+	require.Equal(t, int64(4<<20), sc.StripeCellCap)
+}
+
 func TestValidate_SchemeSetting(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

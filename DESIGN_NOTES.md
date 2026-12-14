@@ -67,7 +67,7 @@ split's pieces are stripe chunks of at most `stripe_k` blobs less a cell
 each, so that every piece fits a blob. A chunk is sealed as a blob is, into
 its envelope or as received, and `/stripe/add` allocates a slot on a node
 for each piece: a chunk of 5 MiB or more is coded with Reed-Solomon as it
-arrives, and a smaller one goes whole to each of three slots. Each piece is
+arrives, in cells of at most `stripe_cell_cap` (1 MiB by default), and a smaller one goes whole to each of three slots. Each piece is
 hashed on its way to its node, the digests give the stripe's record, and the
 link of that record is S. The chunk's encryption parameters are keyed by
 the multihash of S, and its `queue-space-stripe.add` concludes the pieces'

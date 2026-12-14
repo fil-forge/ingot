@@ -520,6 +520,30 @@ func TestPutObjectStoresTheBodyAsACodedStripeWhenTheRegionCodes(t *testing.T) {
 	require.Equal(t, body, decryptStripe(t, b, stripes.Head[0].Stripe, sent[0].envelope(t), len(body)), "the body read back from the stripe's data pieces")
 }
 
+func TestPutObjectCodesInCellsOfTheRegionsCellCap(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cellCap  int64
+		wantCell uint64
+	}{
+		{name: "the default cap when none is set", wantCell: erasure.DefaultCellCap},
+		{name: "the set cap", cellCap: 64 << 10, wantCell: 64 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _, nodes := newStripeBackend(t, func(d *Deps) { d.StripeCellCap = tc.cellCap })
+			body := codedBody()
+
+			putObjV(t, b, "any-key", body)
+
+			sent := nodes.sent()
+			require.Len(t, sent, 1, "stripes added")
+			require.Equal(t, tc.wantCell, sent[0].scheme.ReedSolomon.CellSize, "cell size")
+			stripes := currentBody(t, b, "any-key").Stripes
+			require.Equal(t, body, decryptStripe(t, b, stripes.Head[0].Stripe, sent[0].envelope(t), len(body)), "the body read back from the stripe's data pieces")
+		})
+	}
+}
+
 // bucketSpace is the space of the test bucket.
 func bucketSpace(t *testing.T, b *Backend) did.DID {
 	t.Helper()

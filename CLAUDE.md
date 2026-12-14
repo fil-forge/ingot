@@ -448,7 +448,8 @@ field, so each has a variable whether or not the YAML names it). Key fields:
 `us-east-1`), `MaxBlobSize` (0 → `bucket.DefaultMaxBlobSize`; at least
 1 KiB, and its encrypted envelope must fit piri's blob ceiling),
 `StripeK` and `StripeM` (the scheme setting, both 0 by default; set, the
-region codes and stores bodies as erasure coding stripes),
+region codes and stores bodies as erasure coding stripes), `StripeCellCap`
+(0 → 1 MiB: the largest cell a coded stripe chunk is dealt out in),
 `MultipartRehashBudget` (0 → 5 GiB; the re-read Complete allows for non-final
 parts hashed at a wrong assumed offset, past which Complete is refused with
 InvalidPartLayout; the final part is always re-hashed),
