@@ -118,7 +118,7 @@ func (b *Backend) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 	// part) with no value to validate, so it is computed over the copied bytes.
 	rec, err := b.ingestPart(ctx, sess, int(*input.PartNumber), rc, end-start+1, types.ChecksumAlgorithm(sess.ChecksumAlgorithm), "", md5Src)
 	if err != nil {
-		return s3response.CopyPartResult{}, err
+		return s3response.CopyPartResult{}, stripeReadError(err)
 	}
 
 	result := s3response.CopyPartResult{ETag: &rec.etag, LastModified: time.Now().UTC(), ServerSideEncryption: encryptionFor(sess.Plaintext)}

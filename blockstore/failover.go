@@ -113,6 +113,21 @@ func WithNodeMemory(ctx context.Context) context.Context {
 	return context.WithValue(ctx, nodeMemoryKey{}, NewNodeMemory())
 }
 
+type failureReportKey struct{}
+
+// WithFailureReport returns ctx whose reads through the read tier call report
+// for each location that fails them in a way they move on from.
+func WithFailureReport(ctx context.Context, report func(node did.DID, f Failure)) context.Context {
+	return context.WithValue(ctx, failureReportKey{}, report)
+}
+
+// ReportFailure calls the report ctx carries (WithFailureReport), if any.
+func ReportFailure(ctx context.Context, node did.DID, f Failure) {
+	if report, ok := ctx.Value(failureReportKey{}).(func(did.DID, Failure)); ok {
+		report(node, f)
+	}
+}
+
 // NodeOf is the node a reader the read tier opened is reading from, when r
 // is one.
 func NodeOf(r io.Reader) (did.DID, bool) {
@@ -190,6 +205,7 @@ func (r *locationRead) failed(node did.DID, failure Failure, err error) {
 	if failure != FailureNotAllocated {
 		r.nodes.Exclude(node)
 	}
+	ReportFailure(r.ctx, node, failure)
 	r.f.logger.Warn("forge: a location failed a read; trying the next",
 		zap.Stringer("space", r.space), zap.String("digest", digestutil.Format(r.digest)),
 		zap.Stringer("node", node), zap.String("failure", string(failure)), zap.Error(err))
