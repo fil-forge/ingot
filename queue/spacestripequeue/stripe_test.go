@@ -1063,3 +1063,28 @@ func TestDrainSpaceLeavesAnotherSpacesStripeReleasePending(t *testing.T) {
 	require.Equal(t, []queued{{spacequeuelib.ReleaseAction, spacequeuelib.Subject(other, s.Hash()), "pending"}}, f.queuedOn(t, spacestripequeue.Name))
 	require.Empty(t, f.service.removedStripes())
 }
+
+func TestPinTakesAReferenceOnTheStripeQueueToAStripeTheSpaceHolds(t *testing.T) {
+	f := newStripeFixture(t)
+	pieces := sentPieces(t, "any")
+	s := stripeOf(pieces)
+	_, err := f.add(t, pieces)
+	require.NoError(t, err)
+
+	_, err = f.q.Pin(t.Context(), f.space, "any-bucket", s, spacestripequeue.ReleaseTask{})
+
+	require.NoError(t, err)
+	require.Equal(t, 2, f.references(t, s))
+	require.Equal(t, [][]uploader.UploadedBlob{pieces}, f.service.concluded, "a pin concludes nothing")
+	require.Empty(t, f.ended(t, spaceshardqueue.Name, spacequeuelib.AddAction), "adds on the blob queue")
+}
+
+func TestPinFailsForAStripeTheSpaceDoesNotHold(t *testing.T) {
+	f := newStripeFixture(t)
+	s := stripeOf(sentPieces(t, "any"))
+
+	_, err := f.q.Pin(t.Context(), f.space, "any-bucket", s, spacestripequeue.ReleaseTask{})
+
+	require.ErrorIs(t, err, spacestripequeue.ErrStripeGone)
+	require.Zero(t, f.references(t, s))
+}

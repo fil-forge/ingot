@@ -57,6 +57,16 @@ func (q *Queue) Park(ctx context.Context, space did.DID, bucket string, s cid.Ci
 	return q.add(ctx, space, s.Hash(), pieces, AddTask{Park: true, Bucket: bucket, Size: size, Release: release})
 }
 
+// Pin runs a queue-space-stripe.add for a same-space copy of a body that
+// lists the stripe s, written to bucket in space, and returns the reference
+// it took. The copy sends nothing: the add takes the reference while the
+// stripe's pieces are located, and fails with ErrStripeGone when they are
+// not. It runs on the stripe's subject, so a release of s either runs first,
+// and the copy finds it gone, or finds the copy's reference and leaves it.
+func (q *Queue) Pin(ctx context.Context, space did.DID, bucket string, s cid.Cid, release ReleaseTask) (taskrunner.TaskID, error) {
+	return q.add(ctx, space, s.Hash(), nil, AddTask{Pin: true, Bucket: bucket, Release: release})
+}
+
 // add runs the add task args of the stripe whose record's multihash is
 // digest, and returns the reference the add took, which is its task's ID. An
 // add that waited spacequeuelib.DefaultAddWait for a release of the stripe
@@ -94,7 +104,8 @@ func (q *Queue) add(ctx context.Context, space did.DID, digest multihash.Multiha
 // failed add removes the stripe. A stripe the space holds already is
 // concluded all the same: the upload service accepts none of the new pieces
 // and the receipt locates the ones it holds. An add that parks takes the
-// reference and parks the stripe instead (park).
+// reference and parks the stripe instead (park), and one that pins takes it
+// on a stripe the space holds (Pin).
 func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) (_ []byte, err error) {
 	space, digest, err := spacequeuelib.ParseSubject(t.Subject)
 	if err != nil {
@@ -103,6 +114,9 @@ func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Ta
 	var args AddTask
 	if err := args.UnmarshalCBOR(bytes.NewReader(t.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decode add: %w", err))
+	}
+	if args.Pin {
+		return nil, q.pin(ctx, ex, t, space, digest, args)
 	}
 	pieces, _ := ctx.Value(addPiecesKey{}).([]uploader.UploadedBlob)
 	if len(pieces) == 0 {
@@ -311,6 +325,18 @@ func (q *Queue) park(ctx context.Context, ex *taskrunner.Exec, space did.DID, di
 		}
 	}
 	return spacequeuelib.Write(ctx, ex, registry.StripeParked(spacequeuelib.Intent(space, digest, args.Bucket, args.Size, registry.IntentParked), parks)...)
+}
+
+// pin takes the pending reference of the pin t to a stripe the space holds.
+func (q *Queue) pin(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task, space did.DID, digest multihash.Multihash, args AddTask) error {
+	pieces, err := q.pieces.StripePieces(ctx, space, digest)
+	if err != nil {
+		return fmt.Errorf("lookup stripe pieces: %w", err)
+	}
+	if !stripeLocated(pieces) {
+		return ErrStripeGone
+	}
+	return spacequeuelib.TakePendingRef(ctx, ex, t, space, digest, &args.Release)
 }
 
 // stripeLocated reports whether a stripe's piece rows say the space holds

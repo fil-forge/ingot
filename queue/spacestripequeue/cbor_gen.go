@@ -26,7 +26,23 @@ func (t *AddTask) MarshalCBOR(w io.Writer) error {
 
 	cw := cbg.NewCborWriter(w)
 
-	if _, err := cw.Write([]byte{164}); err != nil {
+	if _, err := cw.Write([]byte{165}); err != nil {
+		return err
+	}
+
+	// t.Pin (bool) (bool)
+	if len("Pin") > 1000000 {
+		return xerrors.Errorf("Value in field \"Pin\" was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("Pin"))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string("Pin")); err != nil {
+		return err
+	}
+
+	if err := cbg.WriteBool(w, t.Pin); err != nil {
 		return err
 	}
 
@@ -150,7 +166,25 @@ func (t *AddTask) UnmarshalCBOR(r io.Reader) (err error) {
 		}
 
 		switch string(nameBuf[:nameLen]) {
-		// t.Park (bool) (bool)
+		// t.Pin (bool) (bool)
+		case "Pin":
+
+			maj, extra, err = cr.ReadHeader()
+			if err != nil {
+				return err
+			}
+			if maj != cbg.MajOther {
+				return fmt.Errorf("booleans must be major type 7")
+			}
+			switch extra {
+			case 20:
+				t.Pin = false
+			case 21:
+				t.Pin = true
+			default:
+				return fmt.Errorf("booleans are either major type 7, value 20 or 21 (got %d)", extra)
+			}
+			// t.Park (bool) (bool)
 		case "Park":
 
 			maj, extra, err = cr.ReadHeader()

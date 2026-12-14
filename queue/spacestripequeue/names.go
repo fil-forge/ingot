@@ -27,6 +27,9 @@ type AddTask struct {
 	// Park leaves the stripe's pieces parked, for the stripe's accept to
 	// conclude, as the write of a multipart part does.
 	Park bool
+	// Pin takes the reference of a same-space copy to a stripe the space
+	// holds, sending nothing.
+	Pin bool
 	// Bucket is the bucket the write is to, recorded with the stripe's
 	// intent.
 	Bucket string
