@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fil-forge/ingot/queue/multipartqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/uploader"
@@ -78,7 +79,7 @@ func runAccepts(t *testing.T, b *Backend, uploadID string) error {
 	expires := time.Now().Add(10 * time.Second)
 	for _, p := range parts {
 		for _, d := range p.BlobDigests {
-			subject := spaceshardqueue.Subject(sess.Space, d)
+			subject := spacequeuelib.Subject(sess.Space, d)
 			if len(due[subject]) == 0 {
 				continue
 			}
@@ -994,10 +995,10 @@ func blobAccept(t *testing.T, mem *testStore, d multihash.Multihash) taskrunnert
 	t.Helper()
 	tasks, err := mem.queued(context.Background(), spaceshardqueue.Name)
 	require.NoError(t, err, "queued blob accepts")
-	subject := spaceshardqueue.Subject(mem.bk(), d)
+	subject := spacequeuelib.Subject(mem.bk(), d)
 	var found []taskrunnertest.QueuedTask
 	for _, task := range tasks {
-		if task.Subject == subject && task.Action == spaceshardqueue.AcceptAction {
+		if task.Subject == subject && task.Action == spacequeuelib.AcceptAction {
 			found = append(found, task)
 		}
 	}

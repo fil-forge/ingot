@@ -2,6 +2,7 @@ package bucketqueue
 
 import (
 	"bytes"
+	"encoding/hex"
 	"reflect"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	msbucket "github.com/fil-forge/ingot/bucket"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 )
 
 // A change carries a body of more blobs than the codec's default cap, such as
@@ -46,4 +48,18 @@ func TestPutChangeCapsMatchTheBodyCapacity(t *testing.T) {
 		}
 		assert.Equal(t, msbucket.MaxBodyBlobs, max, "%s maxlen", name)
 	}
+}
+
+func TestBucketCommitTaskEncodesTheAuthorityItCarriesToTheBytesQueuedTasksHold(t *testing.T) {
+	// A queue-bucket.commit task's arguments as a task already in the queue
+	// holds them.
+	const stored = "a3664275636b65746a616e792d6275636b6574674368616e676573806752656c65617365a36b41626f727450726f6f66734b61626f727420636861696e6c52656d6f766550726f6f66734c72656d6f766520636861696e6c53747269706550726f6f66734c73747269706520636861696e"
+	task := BucketCommitTask{Bucket: "any-bucket", Release: spacequeuelib.Authority{
+		RemoveProofs: []byte("remove chain"), AbortProofs: []byte("abort chain"), StripeProofs: []byte("stripe chain"),
+	}}
+
+	var buf bytes.Buffer
+	require.NoError(t, task.MarshalCBOR(&buf))
+
+	require.Equal(t, stored, hex.EncodeToString(buf.Bytes()))
 }

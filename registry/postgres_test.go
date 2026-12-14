@@ -18,7 +18,9 @@ import (
 	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/internal/pgtest"
 	"github.com/fil-forge/ingot/logstore"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/libforge/testutil"
@@ -194,7 +196,7 @@ func TestPostgresStores(t *testing.T) {
 			specs := make([]taskrunner.Spec, len(digests))
 			for i, d := range digests {
 				var err error
-				specs[i], err = (spaceshardqueue.ReleaseTask{}).Spec(space, d, at)
+				specs[i], err = spaceshardqueue.ReleaseSpec(space, d, at, spaceshardqueue.ReleaseTask{})
 				require.NoError(t, err)
 			}
 			_, err := tasks.SubmitAll(ctx, specs)
@@ -794,29 +796,45 @@ func TestCommitRootOnASingleConnection(t *testing.T) {
 // the tasks a commit's writes owe on tasks, carrying no authority.
 func liveRegistry(pool *pgxpool.Pool, tasks *taskrunner.Runner) *registry.Postgres {
 	return registry.WithOwedTasks(registry.NewPostgres(pool), func(ctx context.Context, tx pgx.Tx, w registry.CommitWrites) error {
-		specs, err := spaceshardqueue.OwedSpecs(w, spaceshardqueue.ReleaseTask{})
-		if err != nil {
-			return err
+		specs := slices.Clone(w.Spawns)
+		for _, r := range w.Releases {
+			spec, err := spaceshardqueue.ReleaseSpec(r.Space, r.Digest, r.At, spaceshardqueue.ReleaseTask{})
+			if err != nil {
+				return err
+			}
+			specs = append(specs, spec)
+		}
+		for _, r := range w.StripeReleases {
+			spec, err := spacestripequeue.ReleaseSpec(r.Space, r.Digest, r.At, spacestripequeue.ReleaseTask{})
+			if err != nil {
+				return err
+			}
+			specs = append(specs, spec)
 		}
 		if _, err := tasks.SubmitAllTx(ctx, tx, specs); err != nil {
 			return err
 		}
-		return tasks.CancelTx(ctx, tx, spaceshardqueue.Name, w.Expiries...)
+		if err := tasks.CancelTx(ctx, tx, spaceshardqueue.Name, w.Expiries...); err != nil {
+			return err
+		}
+		return tasks.CancelTx(ctx, tx, spacestripequeue.Name, w.StripeExpiries...)
 	})
 }
 
-// liveUploadTasks returns a migrated runner holding the space-shard queue,
-// for a test registry to queue a commit's tasks on.
+// liveUploadTasks returns a migrated runner holding the space-shard and
+// space-stripe queues, for a test registry to queue a commit's tasks on.
 func liveUploadTasks(t *testing.T, pool *pgxpool.Pool) *taskrunner.Runner {
 	t.Helper()
 	r, err := taskrunner.New(pool, taskrunner.Options{Schema: "ingot", Queues: []taskrunner.QueueOptions{
 		{Name: spaceshardqueue.Name},
+		{Name: spacestripequeue.Name},
 	}})
 	require.NoError(t, err, "task runner")
 	// Submitting a task needs its handler registered, though these tests
 	// never run one.
 	noop := func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) { return nil, nil }
-	require.NoError(t, r.Handle(spaceshardqueue.Name, spaceshardqueue.ReleaseAction, noop), "register release")
+	require.NoError(t, r.Handle(spaceshardqueue.Name, spacequeuelib.ReleaseAction, noop), "register release")
+	require.NoError(t, r.Handle(spacestripequeue.Name, spacequeuelib.ReleaseAction, noop), "register stripe release")
 	require.NoError(t, r.Migrate(context.Background()), "task runner migrate")
 	return r
 }

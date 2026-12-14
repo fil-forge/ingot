@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fil-forge/ingot/internal/testfakes"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/libforge/taskrunner/taskrunnertest"
@@ -145,7 +146,7 @@ func TestCommitCancelsItsReferencesExpiries(t *testing.T) {
 	require.NoError(t, err)
 	expiries := 0
 	for _, q := range tasks {
-		if q.Action != spaceshardqueue.ExpireAction {
+		if q.Action != spacequeuelib.ExpireAction {
 			continue
 		}
 		expiries++
@@ -159,7 +160,7 @@ func TestCommitCancelsItsReferencesExpiries(t *testing.T) {
 func expireRefsTo(t *testing.T, b *Backend, space did.DID, digest multihash.Multihash) {
 	t.Helper()
 	ctx := context.Background()
-	_, err := storeFor(b).tasks.Expedite(ctx, spaceshardqueue.Name, spaceshardqueue.Subject(space, digest), spaceshardqueue.ExpireAction)
+	_, err := storeFor(b).tasks.Expedite(ctx, spaceshardqueue.Name, spacequeuelib.Subject(space, digest), spacequeuelib.ExpireAction)
 	require.NoError(t, err, "expedite the expiries")
 	b.blobs.ReleaseNow(ctx, space, []multihash.Multihash{digest})
 	b.blobs.ReleaseNow(ctx, space, []multihash.Multihash{digest})

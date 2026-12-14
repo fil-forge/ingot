@@ -141,8 +141,8 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 			}
 		}
 
-		// Deleted objects' blobs may still be registered in the space: their
-		// releases sit in the deferred queue behind the reader grace, and
+		// Deleted objects' blobs and stripes may still be registered in the
+		// space: their releases sit in their queues behind the reader grace, and
 		// hilt refuses to delete a space that still holds registrations.
 		// The bucket is provably empty here and its deletion explicit, so
 		// no grace is owed — execute the space's pending releases now. The
@@ -150,6 +150,9 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 		// space while it waits: what the tasks captured may have lapsed.
 		defer q.proofs.Lend(ctx, st.Space)()
 		if err := q.blobs.DrainSpace(ctx, st.Space); err != nil {
+			return fmt.Errorf("delete bucket: %w", err)
+		}
+		if err := q.stripes.DrainSpace(ctx, st.Space); err != nil {
 			return fmt.Errorf("delete bucket: %w", err)
 		}
 

@@ -7,7 +7,7 @@ import (
 	"github.com/google/uuid"
 
 	msbucket "github.com/fil-forge/ingot/bucket"
-	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
@@ -20,8 +20,8 @@ type BucketCommitTask struct {
 	// Changes are applied in order, each to the root the one before left.
 	Changes []KeyChange
 	// Release is the authority the releases of dropped claims remove their
-	// blobs with.
-	Release spaceshardqueue.ReleaseTask
+	// blobs and stripes with.
+	Release spacequeuelib.Authority
 }
 
 // KeyChange is one change to one key: exactly one of Put, Delete and

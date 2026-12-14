@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -14,13 +15,18 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/config"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
 // stalledPage is how many stalled intents one query lists.
 const stalledPage = 500
+
+// releaseQueues are the queues a release runs on: a blob's, and a stripe's.
+var releaseQueues = []string{spaceshardqueue.Name, spacestripequeue.Name}
 
 func newReleaseStalledCmd() *cobra.Command {
 	var olderThan, wait time.Duration
@@ -42,9 +48,11 @@ this command clears the ones that already have.
 For each intent still uploading since longer than --older-than ago, it queues
 a release of the blob from the bucket's space, unless one is pending already,
 then waits up to --wait for the releases to finish and prints a line for each:
-released, or failed with the reason, or still pending. The releases run in the
-serving daemon, which must be up; this command only queues them and watches.
-The intents are taken oldest first, up to --limit of them.
+released, or failed with the reason, or still pending. An intent with piece
+rows is an erasure coding stripe's, and its release is a stripe's. The
+releases run in the serving daemon, which must be up; this command only
+queues them and watches. The intents are taken oldest first, up to --limit of
+them.
 
 A release carries the authority the write captured for it, taken from the
 failed add that stranded the upload while that task is still in the queue:
@@ -111,24 +119,30 @@ type stalledRelease struct {
 // releaseStalled queues a release for each upload stalled since before,
 // oldest first up to limit, waits up to wait for the releases to finish, and
 // writes a line for each to out. The releases run in the serving daemon; the
-// runner here is never started, and registers the release action only so it
-// may submit it.
+// runner here is never started, and registers the release action of each
+// queue only so it may submit it.
+//
+// A stalled upload has no manifest to say whether it is a blob or a stripe,
+// so its piece rows do: a stripe's add writes them with its intent, before
+// it concludes. That decides the queue its release is built for.
 func releaseStalled(ctx context.Context, pool *pgxpool.Pool, before time.Time, limit int, wait time.Duration, out io.Writer) (stalledSummary, error) {
 	var sum stalledSummary
 	reg := registry.NewPostgres(pool)
 	r, err := taskrunner.New(pool, taskrunner.Options{
 		Schema: ingotSchema,
-		Queues: []taskrunner.QueueOptions{{Name: spaceshardqueue.Name}},
+		Queues: []taskrunner.QueueOptions{{Name: spaceshardqueue.Name}, {Name: spacestripequeue.Name}},
 		Logger: zap.NewNop(),
 	})
 	if err != nil {
 		return sum, err
 	}
-	err = r.Handle(spaceshardqueue.Name, spaceshardqueue.ReleaseAction, func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) {
-		return nil, errors.New("the release runs in the serving daemon")
-	})
-	if err != nil {
-		return sum, err
+	for _, queue := range releaseQueues {
+		err = r.Handle(queue, spacequeuelib.ReleaseAction, func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) {
+			return nil, errors.New("the release runs in the serving daemon")
+		})
+		if err != nil {
+			return sum, err
+		}
 	}
 
 	stalled, err := listStalled(ctx, reg, before, limit)
@@ -140,12 +154,27 @@ func releaseStalled(ctx context.Context, pool *pgxpool.Pool, before time.Time, l
 		return sum, nil
 	}
 	subjects := make([]string, len(stalled))
+	queues := make([]string, len(stalled))
+	onQueue := map[string][]string{}
 	for i, in := range stalled {
-		subjects[i] = spaceshardqueue.Subject(in.Space, in.Digest)
+		subjects[i] = spacequeuelib.Subject(in.Space, in.Digest)
+		pieces, err := reg.StripePieces(ctx, in.Space, in.Digest)
+		if err != nil {
+			return sum, fmt.Errorf("stripe pieces of %s: %w", subjects[i], err)
+		}
+		queues[i] = spaceshardqueue.Name
+		if len(pieces) > 0 {
+			queues[i] = spacestripequeue.Name
+		}
+		onQueue[queues[i]] = append(onQueue[queues[i]], subjects[i])
 	}
-	pending, err := r.Pending(ctx, spaceshardqueue.Name, subjects, taskrunner.WithActions(spaceshardqueue.ReleaseAction))
-	if err != nil {
-		return sum, fmt.Errorf("pending releases: %w", err)
+	pending := map[string][]taskrunner.TaskID{}
+	for _, queue := range releaseQueues {
+		found, err := r.Pending(ctx, queue, onQueue[queue], taskrunner.WithActions(spacequeuelib.ReleaseAction))
+		if err != nil {
+			return sum, fmt.Errorf("pending releases: %w", err)
+		}
+		maps.Copy(pending, found)
 	}
 	releases := make([]stalledRelease, 0, len(stalled))
 	var specs []taskrunner.Spec
@@ -158,16 +187,16 @@ func releaseStalled(ctx context.Context, pool *pgxpool.Pool, before time.Time, l
 			sum.Pending++
 			continue
 		}
-		release, own, err := writeAuthority(ctx, r, subjects[i])
+		build := blobRelease
+		if queues[i] == spacestripequeue.Name {
+			build = stripeRelease
+		}
+		spec, own, err := build(ctx, r, in)
 		if err != nil {
 			return sum, err
 		}
 		if own {
 			sum.WithAuthority++
-		}
-		spec, err := release.Spec(in.Space, in.Digest, registry.DueNow())
-		if err != nil {
-			return sum, err
 		}
 		specs = append(specs, spec)
 		toQueue = append(toQueue, len(releases))
@@ -208,33 +237,65 @@ func releaseStalled(ctx context.Context, pool *pgxpool.Pool, before time.Time, l
 	return sum, nil
 }
 
-// writeAuthority returns the release authority the write of the upload on
-// subject captured, from the latest failed add there that carries any, and
-// whether one was found. A release with none runs with the space's captured
-// authority.
-func writeAuthority(ctx context.Context, r *taskrunner.Runner, subject string) (spaceshardqueue.ReleaseTask, bool, error) {
-	var found spaceshardqueue.ReleaseTask
-	var ok bool
+// blobRelease returns the release, due now, of the stalled blob in, and
+// whether it carries the authority the blob's write captured: that of the
+// latest failed add of the blob that carries any. A release with none runs
+// with the space's captured authority.
+func blobRelease(ctx context.Context, r *taskrunner.Runner, in registry.UploadIntent) (taskrunner.Spec, bool, error) {
+	var release spaceshardqueue.ReleaseTask
+	var own bool
+	err := failedAdds(ctx, r, spaceshardqueue.Name, spacequeuelib.Subject(in.Space, in.Digest), func(args []byte) {
+		var add spaceshardqueue.AddTask
+		if err := add.UnmarshalCBOR(bytes.NewReader(args)); err != nil {
+			return
+		}
+		if len(add.Release.RemoveProofs) > 0 || len(add.Release.AbortProofs) > 0 {
+			release, own = add.Release, true // the latest wins
+		}
+	})
+	if err != nil {
+		return taskrunner.Spec{}, false, err
+	}
+	spec, err := spaceshardqueue.ReleaseSpec(in.Space, in.Digest, registry.DueNow(), release)
+	return spec, own, err
+}
+
+// stripeRelease is blobRelease for the stalled stripe in.
+func stripeRelease(ctx context.Context, r *taskrunner.Runner, in registry.UploadIntent) (taskrunner.Spec, bool, error) {
+	var release spacestripequeue.ReleaseTask
+	var own bool
+	err := failedAdds(ctx, r, spacestripequeue.Name, spacequeuelib.Subject(in.Space, in.Digest), func(args []byte) {
+		var add spacestripequeue.AddTask
+		if err := add.UnmarshalCBOR(bytes.NewReader(args)); err != nil {
+			return
+		}
+		if len(add.Release.Proofs) > 0 {
+			release, own = add.Release, true // the latest wins
+		}
+	})
+	if err != nil {
+		return taskrunner.Spec{}, false, err
+	}
+	spec, err := spacestripequeue.ReleaseSpec(in.Space, in.Digest, registry.DueNow(), release)
+	return spec, own, err
+}
+
+// failedAdds calls each with the arguments of every failed add on queue and
+// subject that has any, oldest first.
+func failedAdds(ctx context.Context, r *taskrunner.Runner, queue, subject string, each func(args []byte)) error {
 	var after taskrunner.TaskID
 	for {
-		failed, err := r.ListFailed(ctx, spaceshardqueue.Name, subject, after, stalledPage)
+		failed, err := r.ListFailed(ctx, queue, subject, after, stalledPage)
 		if err != nil {
-			return found, false, fmt.Errorf("failed adds of %s: %w", subject, err)
+			return fmt.Errorf("failed adds of %s: %w", subject, err)
 		}
 		for _, f := range failed {
-			if f.Task.Action != spaceshardqueue.AddAction || len(f.Task.Args) == 0 {
-				continue
-			}
-			var add spaceshardqueue.AddTask
-			if err := add.UnmarshalCBOR(bytes.NewReader(f.Task.Args)); err != nil {
-				continue
-			}
-			if len(add.Release.RemoveProofs) > 0 || len(add.Release.AbortProofs) > 0 {
-				found, ok = add.Release, true // the latest wins
+			if f.Task.Action == spacequeuelib.AddAction && len(f.Task.Args) > 0 {
+				each(f.Task.Args)
 			}
 		}
 		if len(failed) < stalledPage {
-			return found, ok, nil
+			return nil
 		}
 		after = failed[len(failed)-1].Task.ID
 	}
@@ -274,7 +335,7 @@ func (o releaseOutcome) word() string {
 	switch {
 	case o.gone:
 		return "gone"
-	case o.state == "succeeded" && string(o.result) == spaceshardqueue.ReleasedResult:
+	case o.state == "succeeded" && string(o.result) == spacequeuelib.ReleasedResult:
 		return "released"
 	case o.state == "succeeded":
 		return "done"
@@ -288,7 +349,7 @@ func (o releaseOutcome) detail() string {
 	switch {
 	case o.gone:
 		return "no task row: replaced by a later release, or finished and past retention"
-	case o.state == "succeeded" && string(o.result) != spaceshardqueue.ReleasedResult:
+	case o.state == "succeeded" && string(o.result) != spacequeuelib.ReleasedResult:
 		return "nothing to release: " + string(o.result)
 	case o.state == "failed" && o.err != nil:
 		return *o.err
@@ -328,25 +389,31 @@ func awaitReleases(ctx context.Context, pool *pgxpool.Pool, releases []stalledRe
 	}
 }
 
-// readReleases reads the rows of the release tasks ids. A task without a
-// row is reported gone.
+// readReleases reads the rows of the release tasks ids, each from the queue
+// that holds it. A task without a row is reported gone.
 func readReleases(ctx context.Context, pool *pgxpool.Pool, ids []taskrunner.TaskID) (map[taskrunner.TaskID]releaseOutcome, error) {
 	out := make(map[taskrunner.TaskID]releaseOutcome, len(ids))
 	for _, id := range ids {
 		out[id] = releaseOutcome{gone: true}
 	}
-	rows, err := pool.Query(ctx, `SELECT id, state, result, error, attempts FROM `+taskrunner.TasksTable(ingotSchema, spaceshardqueue.Name)+` WHERE id = ANY($1)`, ids)
-	if err != nil {
-		return nil, fmt.Errorf("read releases: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id taskrunner.TaskID
-		var o releaseOutcome
-		if err := rows.Scan(&id, &o.state, &o.result, &o.err, &o.attempts); err != nil {
+	for _, queue := range releaseQueues {
+		rows, err := pool.Query(ctx, `SELECT id, state, result, error, attempts FROM `+taskrunner.TasksTable(ingotSchema, queue)+` WHERE id = ANY($1)`, ids)
+		if err != nil {
 			return nil, fmt.Errorf("read releases: %w", err)
 		}
-		out[id] = o
+		for rows.Next() {
+			var id taskrunner.TaskID
+			var o releaseOutcome
+			if err := rows.Scan(&id, &o.state, &o.result, &o.err, &o.attempts); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("read releases: %w", err)
+			}
+			out[id] = o
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
-	return out, rows.Err()
+	return out, nil
 }

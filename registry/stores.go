@@ -79,6 +79,9 @@ type BlobClaim struct {
 	// the queue-space-shard.add that took it. Not stored; zero for a claim
 	// that takes none over (see RootCommit.Claims).
 	Ref taskrunner.TaskID
+	// Stripe says the digest is a stripe's, so Ref is the ID of a
+	// queue-space-stripe.add. Not stored.
+	Stripe bool
 }
 
 // UploadIntent is one row of ingot.upload_intents: a blob Ingot wrote, with
@@ -309,11 +312,13 @@ type BlobRefStore interface {
 	// released.
 	CountReferences(ctx context.Context, space did.DID, digest multihash.Multihash, except taskrunner.TaskID) (int, error)
 	// PendingRefByExpiry returns the add task ID of the pending reference
-	// whose queue-space-shard.expire is expire, or ErrNotFound once nothing
+	// whose expiry task is expire, or ErrNotFound once nothing
 	// holds it: a claim or a part row took it over, or it was dropped.
 	PendingRefByExpiry(ctx context.Context, expire taskrunner.TaskID) (taskrunner.TaskID, error)
-	// ExpiriesOf returns the queue-space-shard.expire task of each of refs
-	// that is still a pending reference, in no particular order.
+	// ExpiriesOf returns the expiry task of each of refs that is still a
+	// pending reference, in no particular order: a queue-space-shard.expire
+	// for a reference to a blob, a queue-space-stripe.expire for one to a
+	// stripe.
 	ExpiriesOf(ctx context.Context, refs []taskrunner.TaskID) ([]taskrunner.TaskID, error)
 }
 
