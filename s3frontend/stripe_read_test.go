@@ -313,6 +313,27 @@ func TestGetObjectDoesNotAskAgainForAPieceTheReadTierGaveUpOn(t *testing.T) {
 	require.Equal(t, 1, nodes.opensOf(pieces[2]), "opens of the failed piece")
 }
 
+func TestGetObjectSkipsOnLaterStripesANodeThatFailedOnAnEarlierOne(t *testing.T) {
+	// Blobs of at most 4 MiB make Reed-Solomon stripes of 9 MiB, so the body
+	// is two of them, and every stripe's slot 1 is on the same node.
+	b, _, nodes := newStripeBackend(t, func(d *Deps) { d.MaxBlobSize = 4 << 20 })
+	body := testBody(18 << 20)
+	putObjV(t, b, "any-key", body)
+	nodes.takeDown(pieceNode(1))
+	bucket, key := "bk", "any-key"
+
+	// The memory of failed nodes the auth layer puts on each request.
+	out, err := b.GetObject(blockstore.WithNodeMemory(context.Background()), &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+	require.NoError(t, err, "GetObject")
+	defer out.Body.Close()
+	got, err := io.ReadAll(out.Body)
+
+	require.NoError(t, err, "read the body")
+	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
+	require.Len(t, nodes.sent(), 2, "stripes")
+	require.Equal(t, 1, nodes.asksOf(pieceNode(1)), "opens sent to the node that is down")
+}
+
 func TestGetObjectFailsWithThePiecesErrorWhenItIsNotOneTheReadGoesOnFrom(t *testing.T) {
 	b, _, nodes := newStripeBackend(t)
 	_, pieces := codedPieces(t, b, nodes)

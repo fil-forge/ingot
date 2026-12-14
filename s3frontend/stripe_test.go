@@ -58,6 +58,11 @@ type stripeNodes struct {
 	answers map[string]error
 	// opens counts the opens of each piece, by digest.
 	opens map[string]int
+	// down are the nodes that answer nothing, as the read tier finds them:
+	// it asks one once and excludes it from the request's reads.
+	down map[string]bool
+	// asks counts the opens sent to each node that is down, by DID.
+	asks map[string]int
 	// open counts the piece reads opened and not yet closed.
 	open int
 	// startErr and concludeErr, when set, are the answers to a /stripe/add
@@ -85,7 +90,7 @@ type sentSlot struct {
 }
 
 func newStripeNodes() *stripeNodes {
-	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, refused: map[string]int{}, answers: map[string]error{}, opens: map[string]int{}}
+	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, refused: map[string]int{}, answers: map[string]error{}, opens: map[string]int{}, down: map[string]bool{}, asks: map[string]int{}}
 }
 
 func (n *stripeNodes) StartBlob(ctx context.Context, space did.DID, size int64) (uploader.StreamedBlob, error) {
@@ -269,6 +274,12 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 			if blockstore.NodeMemoryOf(ctx).Excluded(node) {
 				continue
 			}
+			if n.down[node.String()] {
+				n.asks[node.String()]++
+				blockstore.ReportFailure(ctx, node, blockstore.FailureNoAnswer)
+				blockstore.NodeMemoryOf(ctx).Exclude(node)
+				continue
+			}
 			var r io.Reader = bytes.NewReader(sl.data)
 			if f := n.failing[string(digest)]; f != nil && f.times != 0 {
 				f.times--
@@ -329,6 +340,20 @@ func (n *stripeNodes) refuse(digest []byte, times int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.refused[string(digest)] = times
+}
+
+// takeDown has node answer nothing from now on.
+func (n *stripeNodes) takeDown(node did.DID) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.down[node.String()] = true
+}
+
+// asksOf is the number of opens sent to node, a node that is down.
+func (n *stripeNodes) asksOf(node did.DID) int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.asks[node.String()]
 }
 
 // opensOf counts the opens of the piece with the given digest.
