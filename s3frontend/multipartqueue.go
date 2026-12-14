@@ -19,13 +19,15 @@ import (
 )
 
 // abortUpload runs sess's queue-multipart-upload.abort for a request and
-// then the releases it queued, within releaseNow's budget.
+// then the releases it queued, of blobs and of stripes, each within its
+// queue's ReleaseNow budget.
 func (b *Backend) abortUpload(ctx context.Context, sess registry.MultipartSession) error {
-	released, err := b.uploads.Abort(ctx, sess)
+	blobs, stripes, err := b.uploads.Abort(ctx, sess)
 	if err != nil {
 		return mapUploadError(err, "abort multipart upload")
 	}
-	b.blobs.ReleaseNow(ctx, sess.Space, released)
+	b.blobs.ReleaseNow(ctx, sess.Space, blobs)
+	b.stripes.ReleaseNow(ctx, sess.Space, stripes)
 	return nil
 }
 
@@ -87,7 +89,7 @@ func mapUploadError(err error, op string) error {
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
 	case errors.Is(err, multipartqueue.ErrPreconditionFailed):
 		return s3err.GetAPIError(s3err.ErrPreconditionFailed)
-	case errors.Is(err, multipartqueue.ErrInvalidPart):
+	case errors.Is(err, multipartqueue.ErrInvalidPart), errors.Is(err, multipartqueue.ErrMixedParts):
 		return s3err.GetAPIError(s3err.ErrInvalidPart)
 	case errors.Is(err, multipartqueue.ErrMalformedPartList):
 		return s3err.GetAPIError(s3err.ErrMalformedXML)
@@ -150,7 +152,10 @@ func partError(e *multipartqueue.PartError) error {
 // Complete hashes again.
 type uploadBodies struct{ b *Backend }
 
-func (u uploadBodies) BodyOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
+func (u uploadBodies) BodyOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, stripes [][]byte, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error) {
+	if len(stripes) > 0 {
+		return u.b.stripeBodyOpener(ctx, space, blobs, stripes, plaintext, start, end)
+	}
 	return u.b.bodyOpener(ctx, space, blobs, plaintext, start, end)
 }
 

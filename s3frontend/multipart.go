@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/fil-forge/versitygw/s3err"
 	"github.com/fil-forge/versitygw/s3response"
 	"github.com/google/uuid"
+	"github.com/multiformats/go-multihash"
 
 	"github.com/fil-forge/ingot/blake3tree"
 	msbucket "github.com/fil-forge/ingot/bucket"
@@ -352,7 +354,7 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 	}
 	// A part keeps no local copy: nothing reads it before Complete, and
 	// Complete's object reads go to the provider.
-	written, err := b.splitBody(ctx, space, bodyReader, size, md5Src, sess.Plaintext, false, false, msbucket.WithoutTree())
+	written, err := b.splitBody(ctx, space, bodyReader, size, md5Src, sess.Plaintext, false, msbucket.WithoutTree())
 	if err != nil {
 		var apiErr s3err.APIError
 		if errors.As(err, &apiErr) {
@@ -364,8 +366,10 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 	// Park the part's blobs on their providers before returning 200 — the
 	// part is durable on the network as soon as the client sees success.
 	// Each blob's add records its park and takes the write's reference to
-	// it, which the part row takes over.
-	refs, err := b.parkBlobs(ctx, sess.Bucket, space, written)
+	// it, which the part row takes over. A part stored as stripes parks
+	// each stripe the same way, and its row carries the stripes' records,
+	// which say its digests name stripes.
+	blobs, stripes, err := b.parkBlobs(ctx, sess.Bucket, space, written)
 	if err != nil {
 		var apiErr s3err.APIError
 		if errors.As(err, &apiErr) {
@@ -375,15 +379,16 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 	}
 	rec := written.Body
 	part := registry.MultipartPart{
-		UploadID:    uploadID,
-		PartNumber:  partNumber,
-		ETagMD5:     rec.MD5,
-		Size:        rec.Size,
-		Checksum:    hr.Sum(),
-		BlobDigests: written.Blobs.DigestList(),
-		SpanLengths: spanLengths(written.Blobs),
-		State:       registry.PartParked,
-		Refs:        refs,
+		UploadID:      uploadID,
+		PartNumber:    partNumber,
+		ETagMD5:       rec.MD5,
+		Size:          rec.Size,
+		Checksum:      hr.Sum(),
+		BlobDigests:   written.Blobs.DigestList(),
+		SpanLengths:   spanLengths(written.Blobs),
+		StripeRecords: written.stripeRecords(),
+		State:         registry.PartParked,
+		Refs:          slices.Concat(blobs.refs, stripes.refs),
 	}
 	var partTree *registry.PartTree
 	if tree != nil {
@@ -401,7 +406,7 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 	// Skipping it would race a concurrent re-upload of the sibling, each
 	// seeing the other's old part and neither queueing the release. The
 	// same write queues the upload's accept.
-	superseding, err := b.uploads.AddPart(ctx, part, partTree, b.releaseAuthority(ctx, space))
+	supersededBlobs, supersededStripes, err := b.uploads.AddPart(ctx, part, partTree, b.releaseAuthority(ctx, space))
 	if err != nil {
 		// No part row points at the written blobs now, whatever went wrong:
 		// the upload was completed or aborted after this one was admitted
@@ -409,11 +414,14 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 		// write's references to them expire here, before the error, and
 		// release the blobs nothing else references. Should the row in fact
 		// have landed and only its result been lost, it took the references
-		// over, and the upload's teardown releases its blobs.
-		b.blobs.DropRefsNow(ctx, space, refs, written.Blobs.DigestList())
+		// over, and the upload's teardown releases its blobs. A part's
+		// stripes go the same way on their own queue.
+		b.blobs.DropRefsNow(ctx, space, blobs.refs, blobs.digests)
+		b.stripes.DropRefsNow(ctx, space, stripes.refs, stripes.digests)
 		return nil, mapUploadError(err, "record part")
 	}
-	b.blobs.ReleaseNow(ctx, space, superseding)
+	b.blobs.ReleaseNow(ctx, space, supersededBlobs)
+	b.stripes.ReleaseNow(ctx, space, supersededStripes)
 	out := &ingestedPart{etag: `"` + hex.EncodeToString(rec.MD5) + `"`, size: rec.Size}
 	switch {
 	case sessAlgo != "":
@@ -480,6 +488,7 @@ func (b *Backend) CompleteMultipartUploadReportingHeaders(ctx context.Context, i
 	// The parts the Complete left out are released now rather than when a
 	// worker reaches them.
 	b.blobs.ReleaseNow(ctx, res.Space, res.Orphans)
+	b.stripes.ReleaseNow(ctx, res.Space, res.StripeOrphans)
 	etag := `"` + res.ETag + `"`
 	out := s3response.CompleteMultipartUploadResult{Bucket: &bucket, Key: &key, ETag: &etag, ServerSideEncryption: encryptionFor(res.Plaintext)}
 	setCompleteResultChecksum(&out, res.ChecksumAlgorithm, res.Checksum, res.ChecksumType)
@@ -510,15 +519,25 @@ func (b *Backend) AbortMultipartUpload(ctx context.Context, input *s3.AbortMulti
 	return b.abortUpload(ctx, *sess)
 }
 
+// parked are the pending references a part's adds took on one queue, and
+// the digests they are to.
+type parked struct {
+	refs    []taskrunner.TaskID
+	digests []multihash.Multihash
+}
+
 // parkBlobs runs the queue-space-shard.add of each of a part's blobs, which
 // records the park its stream left on its provider, and returns the
 // references the adds took. A blob the space has parked or accepted already
 // is reused, and its stream's allocation given up. Every part blob streams:
 // a blob that did not (its PUT failed, or the upload service could not add it
 // by digest code) fails the part, and the client uploads it again.
-func (b *Backend) parkBlobs(ctx context.Context, bucket string, space did.DID, body writtenBody) ([]taskrunner.TaskID, error) {
+// A stripe's add that parks stores its pieces' put state for the stripe's
+// accept to conclude (parkStripe). The references to blobs and the
+// references to stripes are returned apart, each with its digests: their
+// expiries are on different queues.
+func (b *Backend) parkBlobs(ctx context.Context, bucket string, space did.DID, body writtenBody) (blobs, stripes parked, err error) {
 	release := b.releaseAuthority(ctx, space)
-	var refs []taskrunner.TaskID
 	// Each digest once: a part stored as received can hold the same bytes
 	// twice, and the provider needs them once.
 	seen := make(map[string]bool, len(body.Blobs))
@@ -528,17 +547,25 @@ func (b *Backend) parkBlobs(ctx context.Context, bucket string, space did.DID, b
 			continue
 		}
 		seen[k] = true
+		if st := body.stripes[k]; st != nil {
+			ref, err := b.parkStripe(ctx, space, bucket, blob.Digest, body.sizes[k], st.pieces, release)
+			if err != nil {
+				return blobs, stripes, err
+			}
+			stripes.refs, stripes.digests = append(stripes.refs, ref), append(stripes.digests, blob.Digest)
+			continue
+		}
 		sb, ok := body.streamed[k]
 		if !ok {
-			return nil, fmt.Errorf("part blob %x did not stream to its provider", blob.Digest)
+			return blobs, stripes, fmt.Errorf("part blob %x did not stream to its provider", blob.Digest)
 		}
 		ref, err := b.addBlob(ctx, space, bucket, blob.Digest, body.sizes[k], spaceshardqueue.Part, &sb, release)
 		if err != nil {
-			return nil, err
+			return blobs, stripes, err
 		}
-		refs = append(refs, ref)
+		blobs.refs, blobs.digests = append(blobs.refs, ref), append(blobs.digests, blob.Digest)
 	}
-	return refs, nil
+	return blobs, stripes, nil
 }
 
 // ListParts returns the recorded parts of an in-flight upload, paginated by

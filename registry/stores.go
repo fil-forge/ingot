@@ -53,15 +53,17 @@ const (
 )
 
 // multipart_parts.state values (§7.2). The part rows are the upload's
-// acceptance queue: the queue-space-shard.accept of each of their blobs,
+// acceptance queue: the queue-space-shard.accept of each of their blobs, or
+// the queue-space-stripe.accept of each stripe of a part stored as stripes,
 // queued by queue-multipart-upload.accept, concludes 'parked' parts while the
 // upload is open, and Complete requires every part it names
 // to be 'accepted'.
 const (
-	// PartParked: every blob has a park (or a location), ready to conclude.
-	// A part is recorded parked: its blobs were parked before its row.
+	// PartParked: every blob has a park (or a location), and every stripe
+	// its pieces' put state, ready to conclude. A part is recorded parked:
+	// its blobs or stripes were parked before its row.
 	PartParked = "parked"
-	// PartAccepted: every blob is accepted on Forge.
+	// PartAccepted: every blob or stripe is accepted on Forge.
 	PartAccepted = "accepted"
 )
 
@@ -250,6 +252,10 @@ type MultipartPart struct {
 	// larger by the envelope. Nil on a row recorded before the lengths
 	// were kept; the reader then derives them per blob.
 	SpanLengths []int64
+	// StripeRecords says BlobDigests names stripes, each by the multihash of
+	// S, and holds the encoded record of each, once. Complete commits them
+	// with the object. Nil for a part stored as blobs.
+	StripeRecords [][]byte
 	// State is one of the Part* values; PutPart records PartParked.
 	State     string
 	CreatedAt time.Time

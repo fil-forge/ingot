@@ -536,11 +536,18 @@ func (s *testStore) PutPart(ctx context.Context, p registry.MultipartPart, tree 
 	if err != nil {
 		return nil, err
 	}
-	// A part's blobs are blobs, so what its writes owe is all on the blob
-	// queue.
+	// The writes list what they owe by kind, and each kind's releases go on
+	// its own queue.
 	specs := slices.Clone(w.Spawns)
 	for _, r := range w.Releases {
 		spec, err := spaceshardqueue.ReleaseSpec(r.Space, r.Digest, r.At, spaceshardqueue.ReleaseTask{})
+		if err != nil {
+			return nil, err
+		}
+		specs = append(specs, spec)
+	}
+	for _, r := range w.StripeReleases {
+		spec, err := spacestripequeue.ReleaseSpec(r.Space, r.Digest, r.At, spacestripequeue.ReleaseTask{})
 		if err != nil {
 			return nil, err
 		}
@@ -560,6 +567,9 @@ func (s *testStore) PutPart(ctx context.Context, p registry.MultipartPart, tree 
 		return nil, err
 	}
 	if err := s.tasks.CancelTx(ctx, tx, spaceshardqueue.Name, w.Expiries...); err != nil {
+		return nil, err
+	}
+	if err := s.tasks.CancelTx(ctx, tx, spacestripequeue.Name, w.StripeExpiries...); err != nil {
 		return nil, err
 	}
 	var released []multihash.Multihash
@@ -611,11 +621,12 @@ func sweepUploads(ctx context.Context, b *Backend) (int, error) {
 		if err != nil {
 			return n, err
 		}
-		released, err := b.uploads.Abort(ctx, registry.MultipartSession{UploadID: u.id, Space: space})
+		blobs, stripes, err := b.uploads.Abort(ctx, registry.MultipartSession{UploadID: u.id, Space: space})
 		if err != nil {
 			return n, err
 		}
-		b.blobs.ReleaseNow(ctx, space, released)
+		b.blobs.ReleaseNow(ctx, space, blobs)
+		b.stripes.ReleaseNow(ctx, space, stripes)
 		n++
 	}
 	return n, nil
