@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
+	"github.com/fil-forge/libforge/digestutil"
 	"github.com/fil-forge/libforge/erasure"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/versitygw/s3err"
@@ -235,10 +236,10 @@ func (recs *recordsByStripe) wrongSlots(digest multihash.Multihash) map[int]bool
 }
 
 // markWrong has the rest of the body read without the stripe's piece in slot,
-// which sent wrong bytes: around the slot of a coded stripe, and, for either
+// whose digest is piece, which sent wrong bytes: around the slot of a coded stripe, and, for either
 // scheme, skipping its node for the rest of the request. It reports false
 // when it does not know the node a stripe of copies was read from.
-func (recs *recordsByStripe) markWrong(ctx context.Context, digest multihash.Multihash, slot int, read *stripeRead) bool {
+func (recs *recordsByStripe) markWrong(ctx context.Context, digest multihash.Multihash, slot int, piece multihash.Multihash, read *stripeRead) bool {
 	recs.mu.Lock()
 	node, known := recs.nodes[string(digest)][slot]
 	if slot != copySlot {
@@ -262,7 +263,8 @@ func (recs *recordsByStripe) markWrong(ctx context.Context, digest multihash.Mul
 	}
 	if recs.logger != nil {
 		recs.logger.Warn("stripe piece sent wrong bytes; reading without it",
-			zap.Stringer("stripe", msbucket.StripeLink(digest)), zap.Int("slot", slot), zap.Stringer("node", node))
+			zap.Stringer("stripe", msbucket.StripeLink(digest)), zap.Int("slot", slot),
+			zap.String("piece", digestutil.Format(piece)), zap.Stringer("node", node))
 	}
 	return true
 }

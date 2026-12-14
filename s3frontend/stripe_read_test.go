@@ -18,6 +18,7 @@ import (
 	"github.com/filecoin-project/go-fee/aesstream"
 
 	stripecmds "github.com/fil-forge/libforge/commands/stripe"
+	"github.com/fil-forge/libforge/digestutil"
 	"github.com/fil-forge/libforge/testutil"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/ipfs/go-cid"
@@ -25,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/fil-forge/ingot/blockstore"
 	msbucket "github.com/fil-forge/ingot/bucket"
@@ -560,4 +563,21 @@ func TestAPieceThatSendsWrongBytesIsCountedAgainstItsNode(t *testing.T) {
 		"ingot.stripes.reads{outcome=degraded}":                                1,
 		"ingot.stripes.piece_failures{node=did:web:node-1,reason=wrong_bytes}": 1,
 	}, collectStripeMetrics(t, reader))
+}
+
+func TestAPieceThatSendsWrongBytesIsLoggedWithItsDigestAndNode(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	b, _, nodes := newStripeBackend(t, func(d *Deps) { d.Logger = zap.New(core) })
+	_, pieces := codedPieces(t, b, nodes)
+	nodes.sendWrong(pieces[1], 1)
+
+	_, _, err := getObjV(t, b, "any-key", "")
+
+	require.NoError(t, err, "GetObject")
+	var got []map[string]any
+	for _, e := range logs.FilterMessage("stripe piece sent wrong bytes; reading without it").All() {
+		f := e.ContextMap()
+		got = append(got, map[string]any{"slot": f["slot"], "piece": f["piece"], "node": f["node"]})
+	}
+	require.Equal(t, []map[string]any{{"slot": int64(1), "piece": digestutil.Format(pieces[1]), "node": "did:web:node-1"}}, got)
 }

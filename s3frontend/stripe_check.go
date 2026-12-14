@@ -8,6 +8,7 @@ import (
 
 	"github.com/fil-forge/ucantone/did"
 	"github.com/filecoin-project/go-fee/aesstream"
+	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 
 	msbucket "github.com/fil-forge/ingot/bucket"
@@ -83,7 +84,7 @@ func (o *decryptingOpener) findWrongPiece(ctx context.Context, space did.DID, re
 	}
 	rs := rec.ReedSolomon
 	if rs == nil {
-		return o.stripes.markWrong(ctx, ref.Digest, copySlot, read), nil
+		return o.stripes.markWrong(ctx, ref.Digest, copySlot, rec.Copies.Digest, read), nil
 	}
 	wrong := o.stripes.wrongSlots(ref.Digest)
 	for slot := range rs.Pieces {
@@ -97,7 +98,7 @@ func (o *decryptingOpener) findWrongPiece(ctx context.Context, space did.DID, re
 			return false, err
 		}
 		if ok {
-			o.stripes.markWrong(ctx, ref.Digest, slot, read)
+			o.stripes.markWrong(ctx, ref.Digest, slot, multihash.Multihash(rs.Pieces[slot]), read)
 			return true, nil
 		}
 	}
