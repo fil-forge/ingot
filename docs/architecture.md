@@ -123,7 +123,8 @@ non-obvious parts:
 **Versioned storage (the per-key version tree).** The full design is
 **[`s3-versioning.md`](./s3-versioning.md)**. In brief: the top MST is keyed by the **plain object
 key**, and every value block is a keyed union naming its own format. A single-version key's value
-is its manifest under `"/objectmanifest/1"`; a superseded key's is an `ObjectLeaf`
+is its manifest under `"/objectmanifest/1"` (`"/objectmanifest/2"` when its body is stored as
+erasure coding stripes); a superseded key's is an `ObjectLeaf`
 `{current, prev, nullSeq}` under `"/objectleaf/0"`, where `current` is the head version
 (single-seek reads) and `prev` is a per-key sub-MST of noncurrent versions keyed newest-first by
 the inverted per-bucket ordinal (`seq`, from `buckets.next_version_seq`). `seq` (ordering,
