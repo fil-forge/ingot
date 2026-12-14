@@ -55,7 +55,7 @@ flowchart LR
 
     client -->|"S3 REST"| ingot
     ingot -->|"/s3/request/authorize (every request on a local-cache miss)<br/>/s3/bucket/create, delete, list<br/>/s3/bucket/policy (?policy, the signed request)<br/>/s3/usage/report (egress counts, on ingot's own authority)"| hilt
-    ingot -->|"/blob/add, /ucan/conclude, GET /receipt/:task<br/>/blob/abort, /blob/remove, /index/add"| sprue
+    ingot -->|"/blob/add, /ucan/conclude, GET /receipt/:task<br/>/blob/abort, /blob/remove, /index/add<br/>/stripe/add, /stripe/remove (the conclude returns the /stripe/accept receipt)"| sprue
     ingot -->|"HTTP PUT blob bytes (allocated URL)"| piri
     ingot -->|"content/retrieve (UCAN, on read miss)"| piri
     ingot -->|"pgx + goose migrations"| pg
