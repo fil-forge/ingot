@@ -366,6 +366,9 @@ type LocationStore interface {
 	// map; that is not an error.
 	GetLocations(ctx context.Context, space did.DID, digests []multihash.Multihash) (map[string]BlobLocation, error)
 	DeleteLocation(ctx context.Context, space did.DID, digest multihash.Multihash) error
+	// PutStripePieces records where each piece of a stripe stored outside a
+	// task is: the copies of a catalog segment or of its index.
+	PutStripePieces(ctx context.Context, space did.DID, stripe multihash.Multihash, pieces []StripePiece) error
 }
 
 // EncryptionParamsStore is the per-blob FEE encryption-parameter table

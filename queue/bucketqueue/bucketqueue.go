@@ -62,6 +62,9 @@ type Deps struct {
 	// coded name stripes. Nil fails the delete of a bucket whose rows name
 	// any.
 	CatalogStripes uploader.StripeUploader
+	// CatalogPieces forgets the pieces of a catalog stripe once it is
+	// removed. Optional.
+	CatalogPieces registry.StripeStore
 	// Buckets deletes a bucket's space.
 	Buckets bucketauthority.BucketAuthority
 	// Authority lends a delete's request authority to the tasks it drains.
@@ -101,6 +104,7 @@ type Queue struct {
 	sessions       SessionLister
 	remover        uploader.BlobRemover
 	catalogStripes uploader.StripeUploader
+	catalogPieces  registry.StripeStore
 	buckets        bucketauthority.BucketAuthority
 	proofs         *authority.Resolver
 	blobs          *spaceshardqueue.Queue
@@ -126,6 +130,7 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		sessions:       d.Sessions,
 		remover:        d.Remover,
 		catalogStripes: d.CatalogStripes,
+		catalogPieces:  d.CatalogPieces,
 		buckets:        d.Buckets,
 		proofs:         d.Authority,
 		blobs:          d.Blobs,
