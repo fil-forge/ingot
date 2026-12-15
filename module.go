@@ -49,6 +49,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"net/url"
 
 	"github.com/fil-forge/libforge/identity"
@@ -68,6 +69,7 @@ import (
 	"github.com/fil-forge/ingot/config"
 	"github.com/fil-forge/ingot/forgeclient"
 	"github.com/fil-forge/ingot/iam"
+	"github.com/fil-forge/ingot/internal/blobhttp"
 	"github.com/fil-forge/ingot/internal/tracing"
 	"github.com/fil-forge/ingot/logstore"
 	"github.com/fil-forge/ingot/migrations"
@@ -75,6 +77,7 @@ import (
 	"github.com/fil-forge/ingot/queue/multipartqueue"
 	"github.com/fil-forge/ingot/queue/shardqueue"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/regionkey"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/revocation"
@@ -111,6 +114,7 @@ func Module(cfg config.Config) fx.Option {
 		fx.Provide(
 			provideRegistry,
 			provideTaskRunner,
+			provideBlobHTTPClient,
 			provideForgeReader,
 			provideTokenStore,
 			provideForgeClient,
@@ -179,6 +183,10 @@ type serverParams struct {
 	// CatalogUsage feeds the catalog usage gauges; without it they are not
 	// reported (see ServerDeps.CatalogUsage).
 	CatalogUsage registry.CatalogUsageStore `optional:"true"`
+	// Stripes and Pieces are needed only by a region that codes, which a
+	// harness's fakes need not serve.
+	Stripes uploader.StripeUploader `optional:"true"`
+	Pieces  registry.StripeStore    `optional:"true"`
 	// Usage and UsageReporter turn on usage reporting when both are
 	// provided (see ServerDeps.Usage).
 	Usage         registry.UsageStore `optional:"true"`
@@ -236,6 +244,8 @@ func registerServerLifecycle(lc fx.Lifecycle, p serverParams) {
 				Registry:        p.Registry,
 				Intents:         p.Intents,
 				Locations:       p.Locations,
+				Stripes:         p.Stripes,
+				Pieces:          p.Pieces,
 				Inclusions:      p.Inclusions,
 				Multipart:       p.Multipart,
 				Parks:           p.Parks,
@@ -390,14 +400,10 @@ func provideRegionKeyProvider(cfg config.Config, logger *zap.Logger) (regionkey.
 	}
 }
 
-// provideKeyProofs is the per-access-key delegation store registry: the IAM
-// service deposits each key's Hilt-issued chains into its own store and
-// stashes that store on the request context, from which the network read
-// tier resolves per-space /content/retrieve proof chains scoped to the
-// requesting key.
 // provideTenantKeySource builds the tenant wrap-key source (config
 // `tenantkey`): tenant DID documents are resolved from the did:plc directory
-// and cached for tenantkey.cache_ttl. No network at construction.
+// and cached for tenantkey.cache_ttl. The tenantkey.require_hybrid policy is
+// applied by New, to whichever source reaches it. No network at construction.
 func provideTenantKeySource(cfg config.Config) (tenantkey.Source, error) {
 	endpoint, err := url.Parse(cfg.TenantKey.PLCDirectoryURL)
 	if err != nil {
@@ -414,6 +420,11 @@ func provideTenantKeySource(cfg config.Config) (tenantkey.Source, error) {
 	return tenantkey.NewRequestSource(res), nil
 }
 
+// provideKeyProofs is the per-access-key delegation store registry: the IAM
+// service deposits each key's Hilt-issued chains into its own store and
+// stashes that store on the request context, from which the network read
+// tier resolves per-space /content/retrieve proof chains scoped to the
+// requesting key.
 func provideKeyProofs() *iam.KeyProofs {
 	return iam.NewKeyProofs()
 }
@@ -505,6 +516,7 @@ type registryResult struct {
 	Registry          registry.Registry
 	Intents           registry.IntentStore
 	Locations         registry.LocationStore
+	Pieces            registry.StripeStore
 	Inclusions        registry.InclusionStore
 	Multipart         registry.MultipartStore
 	Parks             registry.ParkStore
@@ -519,14 +531,15 @@ type registryResult struct {
 // provideRegistry wraps the host's pool in the postgres-backed registry and
 // exposes it under every interface ServerModule consumes. One *registry.Postgres
 // satisfies bucket state (Registry), the upload intents (IntentStore),
-// blob locations (LocationStore), the reference index (BlobRefStore), the
+// blob locations (LocationStore), stripe pieces (StripeStore), the
+// reference index (BlobRefStore), the
 // catalog usage sums (CatalogUsageStore), and
 // segment metadata (Meta). The hilt client is required: bucket
 // create/delete/list are forwarded to Hilt, so forge mode needs
 // hilt_url/hilt_did configured.
 func provideRegistry(pool *pgxpool.Pool, tasks *taskrunner.Runner) registryResult {
 	pg := registry.NewPostgres(pool)
-	return registryResult{Registry: pg, Intents: pg, Locations: pg, Inclusions: pg, Multipart: pg, Parks: pg, Claims: pg, EncParams: pg, RevocationCursors: pg, CatalogUsage: pg, Usage: pg, Meta: pg}
+	return registryResult{Registry: pg, Intents: pg, Locations: pg, Pieces: pg, Inclusions: pg, Multipart: pg, Parks: pg, Claims: pg, EncParams: pg, RevocationCursors: pg, CatalogUsage: pg, Usage: pg, Meta: pg}
 }
 
 // taskSchema is the Postgres schema the task queues' tables live in, beside
@@ -538,8 +551,8 @@ const taskSchema = "ingot"
 const shardWorkers = 4
 
 // releaseWorkers is how many blobs' releases, and multipart part blobs'
-// accepts, one instance runs at once. Each is a round trip to the upload
-// service.
+// accepts, one instance runs at once, and how many stripes' releases. Each
+// is a round trip to the upload service.
 const releaseWorkers = 8
 
 // multipartWorkers is how many multipart uploads' accepts, auto-aborts and
@@ -571,6 +584,7 @@ func taskQueues(cfg config.Config) []taskrunner.QueueOptions {
 		{Name: multipartqueue.Name, Workers: multipartWorkers},
 		{Name: bucketqueue.Name, Workers: cfg.TaskWorkers.BucketWorkers()},
 		{Name: spaceshardqueue.Name, Workers: releaseWorkers},
+		{Name: spacestripequeue.Name, Workers: releaseWorkers},
 		{Name: shardqueue.Name, Workers: shardWorkers},
 	}
 }
@@ -607,15 +621,22 @@ func provideMigrationHook(pool *pgxpool.Pool, tasks *taskrunner.Runner, logger *
 // indexing-service — same retrieval path, no indexer dependency for reads
 // (docs/architecture.md §8). Whole blobs resolve directly; catalog blocks in
 // retention-retired segments resolve through their inclusion row to a ranged
-// read of the shipped shard. Per-space retrieval authority is the
+// read of the shipped shard, and a stripe's piece through its stripe_pieces
+// row. Per-space retrieval authority is the
 // request-scoped proof store the IAM service stashes on the context; Forge
 // reads it from there, so this reader takes no proof dependency.
-func provideForgeReader(cfg config.Config, id identity.Identity, locations registry.LocationStore, inclusions registry.InclusionStore, logger *zap.Logger) (blockstore.BlockReader, error) {
+func provideForgeReader(cfg config.Config, blobClient blobHTTPClient, id identity.Identity, locations registry.LocationStore, inclusions registry.InclusionStore, pieces registry.StripeStore, logger *zap.Logger) (blockstore.BlockReader, error) {
+	firstByte, stall, err := cfg.ReadTimeouts()
+	if err != nil {
+		return nil, err
+	}
 	forge, err := blockstore.NewForge(blockstore.ForgeConfig{
-		Locator:    registry.NewLocalLocator(locations, inclusions),
-		Signer:     id,
-		HTTPClient: tracing.NewHTTPClient(),
-		Logger:     logger,
+		Locator:          registry.NewLocalLocator(locations, inclusions, pieces),
+		Signer:           id,
+		HTTPClient:       blobClient.Client,
+		Logger:           logger,
+		FirstByteTimeout: firstByte,
+		StallTimeout:     stall,
 	})
 	if err != nil {
 		return nil, err
@@ -623,15 +644,26 @@ func provideForgeReader(cfg config.Config, id identity.Identity, locations regis
 	return blockstore.NewCached(forge, config.ResolveReadCacheBytes(cfg.ReadCacheBytes)), nil
 }
 
+// blobHTTPClient is the one HTTP client for blob transfers with storage
+// providers, so the uploader's PUTs and the read tier's retrieval GETs share
+// its idle connections. A named type keeps it apart from other *http.Client
+// values in the graph.
+type blobHTTPClient struct{ *http.Client }
+
+func provideBlobHTTPClient(cfg config.Config) blobHTTPClient {
+	return blobHTTPClient{blobhttp.NewClient(cfg.BlobMaxIdleConnsPerHost)}
+}
+
 // uploaderResult exposes the one *uploader.Forge under every upload seam:
 // Uploader (catalog CAR segments), Streaming and Deferred (per-blob body
-// uploads), Remover and Capturer.
+// uploads), Stripes, Remover and Capturer.
 type uploaderResult struct {
 	fx.Out
 
 	Uploader  uploader.Uploader
 	Deferred  uploader.DeferredBodyUploader
 	Streaming uploader.StreamingBodyUploader
+	Stripes   uploader.StripeUploader
 	Remover   uploader.BlobRemover
 	Capturer  uploader.AuthorityCapturer
 }
@@ -639,11 +671,12 @@ type uploaderResult struct {
 // provideUploader builds the guppy-style edge client that ships to Forge via
 // the upload service (/blob/add → /ucan/conclude → /blob/accept → /index/add).
 // The same client both ships sealed catalog shards (Uploader) and streams
-// individual body blobs (Streaming).
-func provideUploader(c *forgeclient.Client, logger *zap.Logger) (uploaderResult, error) {
-	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: tracing.NewHTTPClient(), Logger: logger})
+// individual body blobs (Streaming). In a region that codes (StripeK set) it
+// stores each shard and its index as uploader.CatalogCopies copies.
+func provideUploader(cfg config.Config, blobClient blobHTTPClient, c *forgeclient.Client, logger *zap.Logger) (uploaderResult, error) {
+	f, err := uploader.NewForge(uploader.ForgeConfig{Client: c, PutClient: blobClient.Client, Logger: logger, CatalogStripes: cfg.StripeK > 0})
 	if err != nil {
 		return uploaderResult{}, err
 	}
-	return uploaderResult{Uploader: f, Deferred: f, Streaming: f, Remover: f, Capturer: f}, nil
+	return uploaderResult{Uploader: f, Deferred: f, Streaming: f, Stripes: f, Remover: f, Capturer: f}, nil
 }

@@ -59,6 +59,67 @@ queued in the same transaction and due after the release grace. The full
 trace is the
 [PutObject diagram](./docs/diagrams.md#putobject-stream-and-upload-in-the-request-commit-on-the-bucket-queue).
 
+**In a region that codes** (the scheme setting, `stripe_k` and `stripe_m`)
+a PutObject or CopyObject body, and each part of a multipart upload, is
+stored as erasure coding stripes (`s3frontend/stripe.go`), and none of its
+bytes go through `/blob/add`. The
+split's pieces are stripe chunks of at most `stripe_k` blobs less a cell
+each, so that every piece fits a blob. A chunk is sealed as a blob is, into
+its envelope or as received, and `/stripe/add` allocates a slot on a node
+for each piece: a chunk of 5 MiB or more is coded with Reed-Solomon as it
+arrives, and a smaller one goes whole to each of three slots. Each piece is
+hashed on its way to its node, the digests give the stripe's record, and the
+link of that record is S. The chunk's encryption parameters are keyed by
+the multihash of S, and its `queue-space-stripe.add` concludes the pieces'
+puts (see "References"). A `/stripe/add` refused because no node can take a
+piece now, and a stripe the upload service does not accept, answer SlowDown,
+so the client sends the body again. One refused because the space's routing
+policy cannot place it (`NoRoutingPolicy`, `InsufficientFailureDomains`) is
+a setup error: the write fails as an internal error and the log says so.
+The commit writes each stripe's record as a catalog block, whose CID is S,
+beside the manifest, whose body lists the stripes (`Body.Stripes`).
+GetObject, UploadPartCopy and a CopyObject that reads its source read a
+body of stripes with each stripe's record read from the catalog under S
+(`storedBodyOpener`); a Complete reads a part it has to hash again with the
+records the part carries. A CopyObject that pins a source of stripes lists
+the same stripes, with their records, and its reference to each counts
+while a piece of the stripe is located.
+
+A coded stripe is read from its data pieces, opened in parallel
+(`s3frontend/stripe_read.go`). The read tier tries each of a piece's
+locations once, carrying on from the byte reached, and skips nodes the
+request saw fail (see "the read tier" below). When it gives up on a piece
+(`blockstore.ErrNoLocationAnswered`: every location failed by not
+answering, stalling, or answering `NotAllocated` or `InternalServerError`;
+or the piece has no location) the rest of the stripe is read from k of the
+pieces left, data before parity, and decoded, without asking the failed
+piece again. Any other error fails the read with that error: it would be
+the same at every piece. Fewer than k left ends the read: GetObject opens
+the first stripe of the range before it answers, so that case answers 503
+ServiceUnavailable with no body, and later in the body it ends the
+response short. CopyObject, UploadPartCopy and a Complete that reads a
+part back answer 503 too. A stripe of copies is read through the read tier
+alone, which moves from one copy to the next. Each read of a stripe is
+counted by outcome (`ingot.stripes.reads`), and each piece or copy that
+failed it by reason and node (`ingot.stripes.piece_failures`).
+
+A piece that sends wrong bytes is found by the chunk that fails
+authentication (`s3frontend/stripe_check.go`). In a coded stripe the chunk
+is decrypted again with each piece left out in turn; the piece whose
+leaving out makes it decrypt is read around for the rest of the body. Only
+a failed tag counts against a candidate: a piece the read tier gives up on
+is read around as any failed piece is, and any other error ends the search
+and fails the read with that error. When no single piece explains the
+chunk (two wrong pieces, or a stripe stored wrong) the read fails with the
+tag error, as a blob that sends wrong bytes does, and the stripe is logged
+at error as needing repair. Whole pieces are never hashed on the read path:
+that is repair's job. In a stripe of copies the copy that was being read
+is the wrong one, and the read goes on from another copy. In either scheme
+the node that sent the wrong bytes is excluded for the rest of the request
+(`blockstore.NodeMemory.Exclude`), and counted with reason `wrong_bytes`.
+Ranges of pieces have no check of their own, so a body stored as received
+that sends wrong bytes is served as sent.
+
 A commit's arguments are declarative: the bucket and an ordered list of key
 changes (Put, Delete, SetAttributes), plus the authority the tasks it spawns
 need (the release proofs). A Put covers PutObject, CopyObject, CompleteMultipartUpload and
@@ -84,12 +145,19 @@ and the cache stores, under its **ciphertext** digest. The CEK is wrapped
 twice. The region wrap (`regionkey.Provider`, bound to (space, digest)) goes
 into the blob's `blob_encryption_params` row before any manifest can
 reference the digest; every read uses it. The tenant wrap is the envelope's
-single COSE recipient: ECDH-ES+A256KW to the tenant's X25519 wrap key,
-which Hilt publishes in the tenant's did:plc document at the `#wrap`
-verification method. The recipient kid is the key's fingerprint (its
-Multikey string), so the envelope names the exact key it was wrapped to and
-the tenant's private key alone recovers the plaintext, with no region and no
-database involved. The write path learns the tenant from Hilt's authorize
+single COSE recipient, to the wrap key Hilt publishes in the tenant's
+did:plc document at the `#wrap` verification method. The key's multicodec
+picks the recipient: an X25519 key (`x25519-pub`) gets ECDH-ES+A256KW, with
+the key's Multikey string as kid; the hybrid post-quantum key (HPKE
+MLKEM1024-P384, private-use multicodec 0x300000) gets go-fee's HPKE
+recipient, with kid the base58btc sha2-256 multihash of KEM ID 0x0051 and
+the key bytes. The envelope never carries both: an X25519 recipient beside
+the hybrid one would wrap the same CEK. With `tenantkey.require_hybrid` set,
+a tenant whose key is still X25519 has its writes refused. Either way the
+envelope names the exact key it was wrapped to and the tenant's private key
+alone recovers the plaintext, with no region and no database involved. Each
+write counts its key type in `ingot.encryption.tenant_recipients`.
+The write path learns the tenant from Hilt's authorize
 response (`AuthorizeOK.Tenant`, cached per access key for the local fast
 path) and resolves its wrap key through `tenantkey` (PLC resolver, cached
 for `tenantkey.cache_ttl`); a write that cannot obtain the recipient fails.
@@ -142,13 +210,17 @@ full lifecycle):
 - **`forge_root_cid` advances only when a segment ships, and only guarded**:
   the update lands in the same transaction as the shipped stamp, and only
   where `buckets.root_cid` still equals the op-root.
-- **Shipping is a task**: the log seals on its own trigger (size or age) and
-  reports each seal, and at open any sealed segment left unshipped, which
+- **Shipping is a task**: the log seals on its own trigger (size, block count or age) and
+  reports when it has sealed segments to ship (after a seal, where one
+  report can cover several, and at open for any left unshipped), which
   queues a `queue-bucket.ship` on the bucket's subject. The ship sends the
   bucket's unshipped sealed segments oldest first, stops at the first
   failure and fails the task, which retries with no attempt limit (1 s
-  doubling to 5 minutes). A ship and the bucket's commits share the subject,
-  so no commit journals blocks under a segment while that segment ships.
+  doubling to 5 minutes). Each segment's shipped stamp commits at a
+  checkpoint of the task before the next segment ships, so a ship that
+  stops part way leaves every segment it sent recorded. A ship and the
+  bucket's commits share the subject, so no commit journals blocks under a
+  segment while that segment ships.
 - **The catalog is location-free**: manifests and MST nodes reference
   content by CID only; byte location resolves at read time through the
   locator, never embedded in the DAG.
@@ -168,6 +240,42 @@ at PUT time or a sealed catalog CAR from a `queue-bucket.ship`:
    indexing-service). The shard's location and every inner block's byte
    range are recorded locally (`blob_locations` and `shard_inclusions`)
    before the segment is marked shipped.
+
+In a region that codes, a catalog CAR and its index blob are each stored as
+one stripe of three copies (`uploader.CatalogCopies`, whatever their size)
+in place of steps 1 to 4: one `/stripe/add` with the copies scheme, the
+whole blob PUT to each slot (the three PUTs run concurrently), one
+`/ucan/conclude` of all three puts, and a
+`/stripe/accept` receipt whose S must be the link of the copies record of
+the blob's digest and size (`forgeclient.StoreCopies`). The ship's authority
+is then a `/stripe/add` chain, not a `/blob/add` one. Each copy holds the
+whole blob under its own digest, so the lookup from a catalog block to a
+byte range inside a segment works unchanged and reading a segment needs no
+stripe record. The CAR's copies are recorded in one statement as the pieces
+of its stripe (`registry.Postgres.PutStripePieces`), in place of step 5's
+blob location: the locator finds a segment with no blob location through
+its piece rows, so a read of the segment or of a block in it can be served
+by any copy. DeleteBucket deletes a catalog stripe's piece rows once it has
+removed the stripe. `/index/add` follows as before.
+
+Before each ship attempt sends anything, the two stripes are written on the
+segment's row (`car_stripe` and `index_stripe`, the multihash of each S):
+the ship asks the uploader for them (`uploader.CatalogStriper`, which
+`Forge` answers from the shard alone) and stores them with
+`MarkSegmentStripes`, and a failure of either fails the attempt. An
+uploader that stores blobs names none, and the columns stay NULL.
+DeleteBucket follows the row and sends one remove for each blob:
+`/stripe/remove` of the stripe the row names, or `/blob/remove` of the
+blob's digest when it names none. It does not read the region's setting,
+so a region that stops coding, or changes `CatalogCopies`, removes the
+stripes its rows name, and a ship interrupted after its
+`/stripe/add` leaves nothing the row does not name: an unshipped segment's
+index stripe is removed too. Either remove succeeds when the space holds
+nothing. Two cases stay out of reach. A segment whose first ship attempt
+stored a blob and whose retry stores a stripe, or the reverse, has one row
+for two stored copies: the row names the stripe, and the blob stays in the
+space. And an interrupted ship of an index stored as a plain blob cannot be
+named: its digest is written only when the segment is marked shipped.
 
 Multipart parts stop after step 2 (**parked**: durable, unaccepted) and
 each blob's `queue-space-shard.accept`, queued by the upload's
@@ -198,6 +306,31 @@ would be. The tree material lives in its own table (`multipart_part_trees`),
 read only by Complete and deleted once the object commits; every other part
 listing leaves it on disk.
 
+**In a region that codes** a part is stored as stripes by the rule a
+PutObject body is: coded from 5 MiB, three copies under it. `UploadPart`
+parks each stripe through a `queue-space-stripe.add` that parks
+(`spacestripequeue.Queue.Park`), which concludes nothing, and records the part
+`parked`, with the encoded record of each stripe
+(`multipart_parts.stripe_records`). The part is accepted as a part of blobs
+is: the upload's accept queues a `queue-space-stripe.accept` for each of its
+stripes, which concludes the stripe's pieces and marks `accepted` the parts
+the stripe completes, and Complete waits for the accepts of the parts it
+names. A stripe the upload service does not accept leaves its part `parked`
+with no park behind it: Complete answers InvalidPart, and the client uploads
+the part again. Complete passes the records to the commit, which writes each
+as a catalog block and lists the stripes in the manifest. When Complete has
+to hash a part again it reads the part's stripes from their data pieces, by
+the same records, after their accepts have located the pieces (see
+"References"). A replaced part, a part the Complete leaves out, an abort and
+the auto-abort release a part's stripes as they release its blobs, each on
+`queue-space-stripe`: the part row says which kind it names
+(`stripe_records`), and a stripe's release sends `/stripe/remove` and
+deletes the parameters under S. `UploadPartCopy` stores the bytes it copies
+as stripes too. An upload whose parts are stored both ways, which a region
+that began or stopped coding while the upload was open leaves, cannot make
+one object: Complete answers InvalidPart, and the client aborts the upload
+and sends it again.
+
 The part rows are the acceptance queue. `UploadPart` parks every blob of
 the part through its `queue-space-shard.add`, then records the part as
 `parked`, with each blob's plaintext length. The same transaction queues the
@@ -206,13 +339,14 @@ upload's `queue-multipart-upload.accept` (`queue/multipartqueue/accept.go`,
 accept pending. That accept runs on the upload's own subject, in turn with
 its other changes, and does nothing unless the session is `open`. It makes no network calls: it lists the upload's parked parts and
 queues, with its commit, a `queue-space-shard.accept` for each of their
-blobs that has none pending (`spaceshardqueue.AcceptSpecs`), and marks a part
-with no blobs accepted. A pending accept is left to do the work: one that has
+blobs that has none pending (`spaceshardqueue.AcceptSpecs`), or a
+`queue-space-stripe.accept` for each stripe of a part stored as stripes, and
+marks a part with no blobs accepted. A pending accept is left to do the work: one that has
 failed and waits to retry is not replaced by a new submission, so queueing
 another beside it on every part and every Complete would multiply the
 concludes sent to an upload service that is already failing.
 
-A blob's accept runs under the blob's own subject (`spaceshardqueue.Subject`:
+A blob's accept runs under the blob's own subject (`spacequeuelib.Subject`:
 the space and the digest), the one the blob's releases and a write's adds
 run under, so a blob's conclude never overlaps its release or a reference
 being taken. It is a replacement due now, so a blob has at most one accept
@@ -259,7 +393,7 @@ park and fails for good, leaving its parts parked with no park behind them.
 Complete answers InvalidPart for such a part, and the part uploaded again
 parks a new allocation. `ingot.multipart.parked_age` (read from
 the part rows when it is collected), `ingot.multipart.accept_passes` (blob
-concludes, by outcome) and `ingot.multipart.complete_deferred` report the
+and stripe concludes, by outcome) and `ingot.multipart.complete_deferred` report the
 queue's health; the README lists them.
 
 Complete queues the accept of each blob of the parts it names that are still
@@ -270,7 +404,10 @@ waits to retry is not over, so Complete waits through its retries, unless a
 second accept of the same blob, queued beside it, succeeds first. Past the
 budget it answers OperationAborted. A named part still parked after the wait
 has a blob whose accept failed for good, and Complete fails for the client
-to retry; a part whose blob has gone answers InvalidPart.
+to retry; a part whose blob has gone answers InvalidPart. A part stored as
+stripes is waited for the same way, on `queue-space-stripe`: one whose
+stripe is still parked fails for the client to retry, and one whose stripe
+has no park left answers InvalidPart.
 
 An abort, an auto-abort or a part re-upload queues a release of a blob the
 upload's accept may be concluding. The release runs under the blob's
@@ -463,6 +600,19 @@ instead: `max_blob_size` may not be below 1 KiB (`config.MinMaxBlobSize`). The 4
 is at least 6.11 MiB. `PartSizes` and `PartChecksums` hold 10,000 entries,
 S3's part limit.
 
+**The stripe list** (`bucket/stripes.go`) is the same list for a body stored
+as erasure coding stripes: `Body.Stripes` holds `[S, offset]` tuples, where S
+is the link of a stripe's record, and its extents are catalog blocks under
+`"/stripeextent/0"`. A manifest whose body is striped is written under its
+own union key, `"/objectmanifest/2"` (`StripedManifest`), whose body holds
+the stripe list and no blob list, so an Ingot that knows only
+`"/objectmanifest/1"` refuses it and no block lists both. A manifest of a
+body of blobs keeps its `"/objectmanifest/1"` encoding. S must be a CIDv1
+DAG-CBOR link with a SHA2-256 digest: `BuildStripeList` refuses any other,
+and the index fails on a stored one. In memory a stripe is a `BlobRef` under
+the multihash of S, so a body's index, claims and references are the same
+code for both.
+
 **Encrypted blobs** (the FilOne encryption design's read side) decrypt inside
 the per-blob open, leaving every other read-path value plaintext: the
 manifest's blob offsets, `Body.Size`, ETag and Content-Length are
@@ -538,6 +688,113 @@ later (`pendingRefTTL`, about when the provider expires an allocation that
 is never concluded), both in its own commit. An add waits at most 30 s
 (`addWaitLimit`) for a release ahead of it; past that the request fails with
 SlowDown for the client to retry.
+
+A stripe has a queue of its own, `queue-space-stripe`, in a package of its
+own (`queue/spacestripequeue`). Its subject is the space and the multihash
+of S, the link of the stripe's record, and its tasks are the stripe's add
+(`Queue.Add`), a parked stripe's accept, the expiry of the add's reference
+and the stripe's release. What the two queues do the same way is in
+`queue/spacequeuelib`, which knows neither: the subject, the pending
+reference an add takes, the checks a release makes before it acts, the
+crypto-shred, the action names, the waits and the retry policies. Each
+queue has handlers of its own for the rest, the expiry and the release
+among them, and its own `Flush`, `ReleaseNow`, `DropRefsNow`, `DrainSpace`
+and accept calls, which act on that queue alone. The add writes the intent and a `stripe_pieces` row for each
+slot, and commits them with the reference before it concludes the pieces'
+puts (`ConcludeStripe`). It succeeds only when the
+`/stripe/accept` receipt is a success that names S, and then records each
+piece where the receipt locates it. A stripe the space holds already is
+concluded all the same: the upload service accepts none of the new pieces,
+and the receipt locates the ones it holds. The release sends
+`/stripe/remove`, which the upload service answers with success for a stripe
+it does not hold, and deletes the piece rows with the intent and the
+encryption parameters kept under S. A stripe has no location or cached
+copy, and its park is on its piece rows, so its release looks none up and
+queues no eviction. Pieces are keyed by slot because they can share a
+digest: every piece of a stripe of copies has the same one.
+
+The stripe queue also parks a stripe, as the blob queue parks a part's
+blob. An add that parks (`Queue.Park`, `AddTask.Park`, which `UploadPart`
+runs for each stripe of a part) takes the reference and concludes nothing: it
+writes the intent as `parked` and stores each piece's put state (its size,
+the add and accept tasks, the put invocation) on the piece's
+`stripe_pieces` row, with no network call, so everything commits with the
+add. The put state is on the piece rows because `blob_parks` is keyed by
+digest and two pieces of a stripe can share one. The put invocation is as
+sensitive as a blob park's. A stripe the space holds, or has parked
+already, keeps what it has, and the pieces the new write sent expire on
+their nodes: a stripe has no abort. `queue-space-stripe.accept`
+(`spacestripequeue.AcceptSpec`) concludes the stored pieces in slot order under the
+conclude timeout, makes the checks the add makes on the receipt, records
+each piece's location, clears the put state and marks accepted the parts
+the stripe completes (`registry.AcceptedStripeParts`), in its commit. It
+does nothing for a stripe with no park or with no reference left, and for a
+stripe already located it only marks the parts. A stripe the upload service
+does not accept (`ErrStripeNotAccepted`) never will be: the accept clears
+the put state at a checkpoint and fails for good, leaving the rows and the
+intent for the release, and its parts parked. Any other failure retries as
+a blob's accept does.
+
+The manifest says whether a body's digests are blobs' or stripes'
+(`Body.Striped`). The kind is decided there, once, and travels as separate
+lists from then on. A commit that discards a striped body marks its claim
+drops (`ClaimDrop.Stripe`), and the registry lists the releases those drops
+owe apart from the blobs' (`CommitWrites.StripeReleases` beside `Releases`),
+as it lists the expiries a claim of a stripe (`BlobClaim.Stripe`) takes over
+apart (`StripeExpiries` beside `Expiries`). The task that commits the writes
+applies them (`CommitWrites.Apply`) and then calls each queue's
+`QueueWrites`, which queues its own kind's releases and cancels its own
+kind's expiries. A request captures one authority for the releases it
+leaves (`spacequeuelib.Authority`: the chains for `/blob/remove`,
+`/blob/abort` and `/stripe/remove`), which the commit and abort tasks
+store, and each queue's release task carries only the chains its release
+reads (`ReleaseFrom`): `/blob/remove` and `/blob/abort` for a blob,
+`/stripe/remove` for a stripe. DeleteBucket drains each queue's releases in
+turn.
+
+A part row says the kind of its digests (`stripe_records`), and the
+multipart queue reads it where it reads the row. The part write
+(`registry.Postgres.PartWrites`) lists the expiries of a striped part's
+references in `StripeExpiries` and the releases of the row it replaces, by
+that row's kind, in `StripeReleases` or `Releases`. An abort and a Complete
+list the blobs and the stripes of the parts they drop apart and queue each
+list's releases with its own queue's `ReleaseSpec`, and the upload's accept
+and Complete's wait do the same with the parked parts' accepts. `AddPart`,
+Complete and Abort return the released blobs and the released stripes as
+two lists, and the request runs each through its own queue's `ReleaseNow`.
+An `UploadPart` whose part write fails expires the references to blobs and
+the references to stripes through each queue's `DropRefsNow`.
+
+A read of a stripe opens each piece by the piece's own digest. The local
+locator finds no blob location or inclusion for it and takes the nodes from
+the piece rows with that digest (`registry.Postgres.PieceLocations`), every
+copy when pieces share a digest. A row holds no size, so the location's
+range is open-ended and the read names its own range.
+
+The read tier (`blockstore.Forge`) owns failover, for every read through it:
+catalog blocks, segments, blobs and pieces alike. The authority and range
+checks run once; then it shuffles the digest's locations, so the reads of a
+stripe of copies spread over its nodes, and reads from one at a time, each
+tried once. A location that fails in one of four ways is left for the next,
+and the read carries on there from the byte it reached: the node did not
+answer or broke off, kept the read waiting (`read_first_byte_timeout`, 5s,
+for the answer and first byte, `read_stall_timeout`, 15s, for each read
+after, counting only time spent waiting on the node), or answered
+`NotAllocated` or `InternalServerError`. Any other error fails the read at
+once, since every location would give it; a read that runs out of locations
+fails with `ErrNoLocationAnswered`. A node that failed, other than by
+answering `NotAllocated` (it may hold other blobs), is remembered for the
+rest of the request (`blockstore.NodeMemory`, set by the IAM layer) and its
+locations skipped without asking it, and a caller can exclude a node too.
+`NotAllocated` is logged; nothing changes the location rows, which stay the
+only record of where a blob is until repair exists. The reader reports the
+node it reads from (`blockstore.NodeOf`). Given the stripe's record,
+`s3frontend` reads a range of the stripe's stored bytes from its data pieces
+in the order the layout deals them, opened in parallel, or from one copy
+(`recordsByStripe.open`), and decrypts it with the parameters under S. A
+record read from the catalog must link to S. A piece
+that cannot be read is read around from parity (see "In a region that
+codes" above).
 
 The row the write records takes its references over. A PutObject's or
 CopyObject's commit claims each blob with the add's task ID
@@ -617,10 +874,18 @@ counted.
 
 The usage sweeper (`server.go`) calls `usage.Service.Flush` every 5 seconds,
 which adds the counts to `ingot.egress_usage` (one row per space and hour;
-instances sharing the database add into the same rows) and puts them back in
-memory if the write fails. A write that was committed but whose reply was lost
-is therefore added twice, which overstates egress by at most one flush
-interval of one instance's traffic. That is accepted. Every `usage_report_interval` it calls
+instances sharing the database add into the same rows) as a flush with a
+random ID. If the write fails, the flush stays in memory as it was and the
+next one adds it again under the same ID, before it takes what was counted
+since. A failed write may have committed: its reply was lost, or the flush's
+5-second deadline cancelled the commit while it waited for a synchronous
+standby, which PostgreSQL then keeps committed locally. So the write records
+the flush's ID in `ingot.egress_flushes` in the same statement as the counts,
+and adds nothing for an ID it finds there. The IDs are deleted with the
+acknowledged counts, 7 days after they were added; a flush retried after that
+would be added again, but a running instance retries every 5 seconds. A crash
+still loses the counts not yet stored, a flush waiting for its retry
+included. Every `usage_report_interval` it calls
 `Service.Report`, which reads the rows whose `bytes_sent` differs from
 `bytes_reported`, oldest hour first, and sends them to the auth service with
 `/s3/usage/report`, up to 1,000 counts to a report and as many reports as the
@@ -725,7 +990,12 @@ draws the chains and the stores.
   sweeper's orphan pass), and the provider expires an allocation that is
   never concluded. The sweeper sums those intents each run, counting one
   unchanged for an hour as stalled, for the
-  `ingot.local_blobs.stalled_bytes` gauge.
+  `ingot.local_blobs.stalled_bytes` gauge. An add commits the write's
+  pending reference, its expiry and the uploading intent at a task
+  checkpoint before it sends the conclude, so an add that fails after that,
+  or a crash in it, leaves a reference the expiry drops; a failed add brings
+  the expiry forward, and the release behind it removes the blob from the
+  network, should the provider have accepted it, and drops the intent.
 - **No catalog GC**: `gc_candidates` is write-only; superseded MST nodes
   accumulate on Forge with mutation volume. Each ship records how much of its
   segment was already dead (`segments.dead_bytes`), and the

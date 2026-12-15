@@ -2,6 +2,8 @@
 //   - `serve` runs the S3 gateway;
 //   - `whoami` and `version` report the agent and the build;
 //   - `blake3` hashes and verifies object data against ingot's BLAKE3 CIDs;
+//   - `release-stalled` queues the release of uploads left in `uploading`
+//     and reports how each release ended;
 //   - `catalog usage` measures each bucket's catalog storage, and `footprint`
 //     what the node keeps in Postgres and on disk, for benchmarks and
 //     estate-scale runs. Both are left out of the help unless
@@ -51,6 +53,7 @@ func newRootCmd() *cobra.Command {
 		newWhoamiCmd(),
 		newVersionCmd(),
 		newBlake3Cmd(),
+		newReleaseStalledCmd(),
 	)
 	for _, c := range []*cobra.Command{newCatalogCmd(), newFootprintCmd()} {
 		c.Hidden = !devCommandsListed()

@@ -218,9 +218,10 @@ type bucketLogRemover interface {
 }
 
 // runCreateBucket is queue-bucket.create: it records the bucket, whose space
-// Hilt created for the request beforehand, with its empty root. It is safe to
-// run again: a bucket already recorded in the task's space is this one.
-func (q *Queue) runCreateBucket(ctx context.Context, _ *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
+// Hilt created for the request beforehand, with its empty root, with the
+// task's commit. It is safe to run again: a bucket already recorded in the
+// task's space is this one.
+func (q *Queue) runCreateBucket(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
 	var args BucketCreateTask
 	if err := args.UnmarshalCBOR(bytes.NewReader(t.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decode create: %w", err))
@@ -234,32 +235,33 @@ func (q *Queue) runCreateBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 		return nil, taskrunner.Permanent(fmt.Errorf("create tenant: %w", err))
 	}
 	init := registry.CreateState{Tenant: tenant, Versioning: registry.VersioningState(args.Versioning), ObjectLockConfig: args.LockConfig}
-	// A bucket deleted under this name may have left its log behind, since
-	// the delete removes it best-effort, and a new bucket must not ship the
-	// old one's catalog. A run of this task that recorded the bucket already
-	// finds its row below and leaves the log alone.
-	if _, err := q.reg.Get(ctx, args.Name); errors.Is(err, registry.ErrNotFound) {
+	st, err := q.reg.Get(ctx, args.Name)
+	switch {
+	case err == nil && st.Space.String() == t.Subject:
+		// A bucket is its space, so a row in this task's space is this
+		// create's.
+		return nil, nil
+	case err == nil:
+		return nil, ErrBucketExists
+	case errors.Is(err, registry.ErrNotFound):
+		// A bucket deleted under this name may have left its log behind,
+		// since the delete removes it best-effort, and a new bucket must not
+		// ship the old one's catalog.
 		if remover, ok := q.log.(bucketLogRemover); ok {
 			if err := remover.RemoveBucketLog(ctx, args.Name); err != nil {
 				return nil, fmt.Errorf("remove a deleted bucket's log: %w", err)
 			}
 		}
-	} else if err != nil {
+	default:
 		return nil, err
 	}
-	if err := q.reg.Create(ctx, args.Name, space, init); err != nil {
-		if !errors.Is(err, registry.ErrExists) {
-			return nil, err
-		}
-		// A run of this task that created the bucket and then lost its
-		// lease finds its own row: a bucket is its space, so a row in this
-		// task's space is this create's.
-		if _, err := q.bucketOn(ctx, args.Name, t.Subject); err == nil {
-			return nil, nil
-		}
-		return nil, ErrBucketExists
+	w, err := registry.Created(args.Name, space, init)
+	if err != nil {
+		return nil, taskrunner.Permanent(err)
 	}
-	return nil, nil
+	// A name taken since the read fails the commit, and the run again finds
+	// the other bucket above.
+	return nil, ex.WriteConditional(ctx, w.SQL, w.Args...)
 }
 
 // runSetVersioning is queue-bucket.set-versioning. Suspending a bucket that

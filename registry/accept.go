@@ -56,6 +56,21 @@ func LocatedBlob(space did.DID, digest multihash.Multihash) []Statement {
 // accept of its own to come, and a part replaced or dropped meanwhile is not
 // there to mark.
 func AcceptedParts(space did.DID, digest multihash.Multihash) []Statement {
+	return acceptedParts(space, digest, `EXISTS (SELECT 1 FROM ingot.blob_locations l WHERE l.space = $1 AND l.digest = $2)`)
+}
+
+// AcceptedStripeParts is AcceptedParts for a part stored as stripes, which
+// names each by the multihash of S: stripe is located while it has piece
+// rows and a receipt has located every one.
+func AcceptedStripeParts(space did.DID, stripe multihash.Multihash) []Statement {
+	// bool_and over no rows is NULL, which is not true.
+	return acceptedParts(space, stripe, `(SELECT bool_and(sp.url <> '') FROM ingot.stripe_pieces sp WHERE sp.space = $1 AND sp.stripe = $2)`)
+}
+
+// acceptedParts is the write AcceptedParts and AcceptedStripeParts share.
+// located is the SQL condition that says digest ($2) is located in space
+// ($1).
+func acceptedParts(space did.DID, digest multihash.Multihash, located string) []Statement {
 	return []Statement{{
 		`UPDATE ingot.multipart_parts p
 		    SET unaccepted = array_remove(p.unaccepted, $2::bytea),
@@ -63,7 +78,7 @@ func AcceptedParts(space did.DID, digest multihash.Multihash) []Statement {
 		   FROM ingot.multipart_sessions s
 		  WHERE s.upload_id = p.upload_id AND s.space = $1 AND s.state = $3
 		    AND p.blob_digests @> ARRAY[$2::bytea] AND p.unaccepted @> ARRAY[$2::bytea] AND p.state = 'parked'
-		    AND EXISTS (SELECT 1 FROM ingot.blob_locations l WHERE l.space = $1 AND l.digest = $2)`,
+		    AND ` + located,
 		[]any{space, []byte(digest), SessionOpen},
 	}}
 }

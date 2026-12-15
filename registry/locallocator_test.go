@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/fil-forge/ucantone/did"
@@ -16,8 +17,13 @@ import (
 // fakeLocStore is a minimal in-test LocationReader + InclusionReader, so the
 // locator's lookups are tested without a database. Keyed by string(digest).
 type fakeLocStore struct {
-	locs map[string]*BlobLocation
-	incs map[string]*BlobInclusion
+	locs   map[string]*BlobLocation
+	incs   map[string]*BlobInclusion
+	pieces map[string][]BlobLocation
+}
+
+func (f fakeLocStore) PieceLocations(_ context.Context, _ did.DID, digest mh.Multihash) ([]BlobLocation, error) {
+	return f.pieces[string(digest)], nil
 }
 
 func (f fakeLocStore) GetLocation(_ context.Context, _ did.DID, digest mh.Multihash) (*BlobLocation, error) {
@@ -52,7 +58,7 @@ func TestLocalLocator_Locate(t *testing.T) {
 
 	ll := NewLocalLocator(fakeLocStore{locs: map[string]*BlobLocation{
 		string(digest): {Space: space, Digest: digest, Provider: testProviderDID, URL: url, Size: 1234},
-	}}, fakeLocStore{})
+	}}, fakeLocStore{}, fakeLocStore{})
 
 	locs, err := ll.Locate(ctx, []did.DID{space}, digest)
 	require.NoError(t, err, "Locate")
@@ -86,7 +92,7 @@ func TestLocalLocator_InclusionFallthrough(t *testing.T) {
 			string(blockDigest): {Space: space, Digest: blockDigest, ShardDigest: shardDigest, RangeStart: 52114, RangeEnd: 52420},
 		},
 	}
-	ll := NewLocalLocator(store, store)
+	ll := NewLocalLocator(store, store, store)
 
 	locs, err := ll.Locate(ctx, []did.DID{space}, blockDigest)
 	require.NoError(t, err, "Locate")
@@ -111,7 +117,7 @@ func TestLocalLocator_InclusionWithoutShardLocation(t *testing.T) {
 			string(blockDigest): {Space: space, Digest: blockDigest, ShardDigest: shardDigest, RangeStart: 0, RangeEnd: 10},
 		},
 	}
-	ll := NewLocalLocator(store, store)
+	ll := NewLocalLocator(store, store, store)
 
 	_, err := ll.Locate(context.Background(), []did.DID{space}, blockDigest)
 	require.Error(t, err, "Locate succeeded, want invariant-violation error")
@@ -119,12 +125,86 @@ func TestLocalLocator_InclusionWithoutShardLocation(t *testing.T) {
 	require.False(t, errors.As(err, &nf), "err = %v, want a non-NotFound error", err)
 }
 
+// A stripe's piece has neither a blob location nor an inclusion: its row in
+// the stripe's pieces says which node holds it.
+func TestLocalLocatorFindsAStripePieceAtItsNode(t *testing.T) {
+	piece := mustDigest(t, "a stripe piece")
+	space, _ := did.Parse(testProviderDID)
+	const url = "http://piri-2:80/blob/zpiece"
+	store := fakeLocStore{pieces: map[string][]BlobLocation{
+		string(piece): {{Space: space, Digest: piece, Provider: testProviderDID, URL: url, Size: pieceSizeUnknown}},
+	}}
+
+	locs, err := NewLocalLocator(store, store, store).Locate(context.Background(), []did.DID{space}, piece)
+	require.NoError(t, err, "Locate")
+	require.Len(t, locs, 1)
+	cm := locs[0].Commitment
+	assert.Equal(t, testProviderDID, cm.Node.String(), "Node")
+	assert.Equal(t, piece, cm.Content, "Content")
+	assert.True(t, len(cm.Location) == 1 && cm.Location[0].URL().String() == url, "Location = %v, want [%s]", cm.Location, url)
+}
+
 func TestLocalLocator_NotFound(t *testing.T) {
 	space, _ := did.Parse(testProviderDID)
 	digest := mustDigest(t, "absent")
-	ll := NewLocalLocator(fakeLocStore{}, fakeLocStore{})
+	ll := NewLocalLocator(fakeLocStore{}, fakeLocStore{}, fakeLocStore{})
 
 	_, err := ll.Locate(context.Background(), []did.DID{space}, digest)
 	var nf locator.NotFoundError
 	require.ErrorAs(t, err, &nf, "err = %v, want locator.NotFoundError", err)
+}
+
+const otherProviderDID = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"
+
+// copyRows are the piece rows of a blob stored as a stripe of three copies.
+func copyRows(space did.DID, digest mh.Multihash) []BlobLocation {
+	return []BlobLocation{
+		{Space: space, Digest: digest, Provider: testProviderDID, URL: "http://piri-0/blob", Size: pieceSizeUnknown},
+		{Space: space, Digest: digest, Provider: otherProviderDID, URL: "http://piri-1/blob", Size: pieceSizeUnknown},
+		{Space: space, Digest: digest, Provider: otherProviderDID, URL: "http://piri-2/blob", Size: pieceSizeUnknown},
+	}
+}
+
+func locationsOf(locs []locator.Location) []string {
+	out := make([]string, len(locs))
+	for i, l := range locs {
+		out[i] = fmt.Sprintf("%s [%d,%d]", l.Commitment.Location[0].URL().String(), l.Range.Start, l.Range.End)
+	}
+	return out
+}
+
+func TestLocalLocatorListsEveryCopyOfASegmentForABlockInIt(t *testing.T) {
+	block, shard := mustDigest(t, "a retired block"), mustDigest(t, "its segment, stored as copies")
+	space, _ := did.Parse(testProviderDID)
+	// A segment stored as copies has piece rows and no blob_locations row.
+	store := fakeLocStore{
+		incs:   map[string]*BlobInclusion{string(block): {Space: space, Digest: block, ShardDigest: shard, RangeStart: 10, RangeEnd: 19}},
+		pieces: map[string][]BlobLocation{string(shard): copyRows(space, shard)},
+	}
+
+	locs, err := NewLocalLocator(store, store, store).Locate(context.Background(), []did.DID{space}, block)
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://piri-0/blob [10,19]", "http://piri-1/blob [10,19]", "http://piri-2/blob [10,19]"}, locationsOf(locs))
+}
+
+func TestLocalLocatorFailsForABlockWhoseSegmentHasNoLocation(t *testing.T) {
+	block, shard := mustDigest(t, "a retired block"), mustDigest(t, "its unlocated segment")
+	space, _ := did.Parse(testProviderDID)
+	store := fakeLocStore{
+		incs: map[string]*BlobInclusion{string(block): {Space: space, Digest: block, ShardDigest: shard, RangeStart: 10, RangeEnd: 19}},
+	}
+
+	_, err := NewLocalLocator(store, store, store).Locate(context.Background(), []did.DID{space}, block)
+	require.ErrorContains(t, err, "has an inclusion but no location")
+}
+
+func TestLocalLocatorListsEveryCopyOfAStripePiece(t *testing.T) {
+	digest := mustDigest(t, "a body stripe's copy")
+	space, _ := did.Parse(testProviderDID)
+	store := fakeLocStore{pieces: map[string][]BlobLocation{string(digest): copyRows(space, digest)}}
+
+	locs, err := NewLocalLocator(store, store, store).Locate(context.Background(), []did.DID{space}, digest)
+	require.NoError(t, err)
+	require.Len(t, locs, 3)
+	require.Equal(t, "http://piri-2/blob", locs[2].Commitment.Location[0].URL().String())
 }

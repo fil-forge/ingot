@@ -297,7 +297,7 @@ func TestRevokedResponseIsNotCached(t *testing.T) {
 
 	// The consumer saw leaf revoked, but Hilt's write did not commit: its
 	// next response still carries leaf.
-	require.Empty(t, iam.NewRevoker(cache, keys, tenants, nil).Revoke(leaf.Link()))
+	require.Empty(t, iam.NewRevoker(cache, keys, tenants, nil).Revoke(leaf.Link(), leaf.Issuer()))
 
 	app := fiber.New()
 	var scoped ucanlib.ProofStore
@@ -356,7 +356,7 @@ func TestOutOfDateResponseIsNotCached(t *testing.T) {
 	// mid is the tenant's grant to the key, which the change revoked.
 	fake := &fakeAuthorizer{res: authorizeOK(t, keyDID, sigv4), proofs: []ucan.Delegation{root, mid, leaf}}
 	svc := iam.New(fake, cache, keys, tenants)
-	require.Empty(t, iam.NewRevoker(cache, keys, tenants, nil).Revoke(mid.Link()))
+	require.Empty(t, iam.NewRevoker(cache, keys, tenants, nil).Revoke(mid.Link(), mid.Issuer()))
 
 	app := fiber.New()
 	var scoped ucanlib.ProofStore

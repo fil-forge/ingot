@@ -26,7 +26,7 @@ import (
 // Runs on the stock smelt-SDK images like every other itest.
 func TestForgeDeferredMultipart(t *testing.T) {
 	ctx := t.Context()
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 	accessKey, secretKey := hiltProvisionTenant(t, ctx, s, "mpdeferred")
 	cl := sdkClient(forgeS3Conf(endpoint, accessKey, secretKey))
 

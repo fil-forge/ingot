@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fil-forge/ingot/internal/testfakes"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/testutil"
@@ -858,7 +859,7 @@ func TestPlaintextRelease_LostLeaseSendsNoRemove(t *testing.T) {
 		defer close(stalled)
 		tag, err := mem.pool.Exec(context.Background(), `UPDATE `+leases+`
 			SET owner = $2, expires = now() + $3 * interval '1 millisecond' WHERE subject = $1`,
-			spaceshardqueue.Subject(space, digest), uuid.New(), takenFor.Milliseconds())
+			spacequeuelib.Subject(space, digest), uuid.New(), takenFor.Milliseconds())
 		assert.NoError(t, err, "take the release's lease")
 		assert.Equal(t, int64(1), tag.RowsAffected(), "take the release's lease: rows")
 		select {

@@ -55,9 +55,6 @@ type streamingUploader struct {
 	// abortStalls makes AbortBlob wait for its context to end, as a stalled
 	// upload service does.
 	abortStalls bool
-	// concludeErr, when set, is returned by ConcludeBlobs alongside the
-	// locations, as a batch that failed after its accepts ran returns it.
-	concludeErr error
 }
 
 func newStreamingUploader() *streamingUploader {
@@ -100,13 +97,12 @@ func (s *streamingUploader) PutBlob(_ context.Context, sb uploader.StreamedBlob,
 func (s *streamingUploader) ConcludeBlobs(ctx context.Context, space did.DID, parked []uploader.UploadedBlob) ([]*uploader.BlobLocation, error) {
 	s.mu.Lock()
 	s.concluded = append(s.concluded, parked...)
-	concludeErr := s.concludeErr
 	s.mu.Unlock()
 	locations, err := s.NopUploader.ConcludeBlobs(ctx, space, parked)
 	if err != nil {
 		return locations, err
 	}
-	return locations, concludeErr
+	return locations, nil
 }
 
 func (s *streamingUploader) AbortBlob(ctx context.Context, _ did.DID, cause cid.Cid) error {
@@ -425,22 +421,6 @@ func TestStreamedUploadPart(t *testing.T) {
 	su.mu.Unlock()
 	require.ElementsMatch(t, digests, concluded)
 	require.Equal(t, part, getRange(t, b, key, ""))
-}
-
-// A conclude that fails after its accept ran still records the acceptance it
-// returned, so the accepted blob is accounted for.
-func TestStreamedPutObjectConcludeErrorRecordsAcceptance(t *testing.T) {
-	su := newStreamingUploader()
-	su.concludeErr = errors.New("batch failed after accepting")
-	b, mem := newStreamingBackend(t, su)
-	ctx := context.Background()
-	data := testBody(100 << 10) // one blob
-
-	require.Error(t, putSized(t, b, "k", data, int64(len(data))))
-	require.Len(t, su.concluded, 1)
-	in, err := mem.IntentByDigest(ctx, su.concluded[0].Digest)
-	require.NoError(t, err)
-	require.Equal(t, registry.IntentAccepted, in.State, "the returned acceptance is recorded")
 }
 
 func ptrInt32(v int32) *int32 { return &v }

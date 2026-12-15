@@ -15,7 +15,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fil-forge/ingot/config"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
@@ -259,9 +261,11 @@ func diskUsage(dataDir string) (diskFootprint, error) {
 	return d, nil
 }
 
-// releaseUsage reads the release tasks of the queue-space-shard queue.
+// releaseUsage reads the release tasks of the queue-space-shard and
+// queue-space-stripe queues together.
 func releaseUsage(ctx context.Context, pool *pgxpool.Pool) (releaseFootprint, error) {
-	tasks := taskrunner.TasksTable(ingotSchema, spaceshardqueue.Name)
+	tasks := `(SELECT * FROM ` + taskrunner.TasksTable(ingotSchema, spaceshardqueue.Name) +
+		` UNION ALL SELECT * FROM ` + taskrunner.TasksTable(ingotSchema, spacestripequeue.Name) + `) tasks`
 	var (
 		r         releaseFootprint
 		took, lag [4]*float64
@@ -271,7 +275,7 @@ func releaseUsage(ctx context.Context, pool *pgxpool.Pool) (releaseFootprint, er
 			extract(epoch FROM finished - greatest(not_before, created))::float8 AS lag
 		FROM `+tasks+`
 		WHERE action = $1 AND state = 'succeeded' AND result = $2) released`,
-		spaceshardqueue.ReleaseAction, []byte(spaceshardqueue.ReleasedResult),
+		spacequeuelib.ReleaseAction, []byte(spacequeuelib.ReleasedResult),
 	).Scan(&r.Released, &took[0], &took[1], &took[2], &took[3], &lag[0], &lag[1], &lag[2], &lag[3]); err != nil {
 		return r, fmt.Errorf("finished releases: %w", err)
 	}
@@ -282,7 +286,7 @@ func releaseUsage(ctx context.Context, pool *pgxpool.Pool) (releaseFootprint, er
 		coalesce(extract(epoch FROM now() - min(greatest(not_before, created))
 			FILTER (WHERE state = 'pending' AND greatest(not_before, created) <= now())), 0)::float8,
 		count(*) FILTER (WHERE state = 'failed')
-	FROM `+tasks+` WHERE action = $1`, spaceshardqueue.ReleaseAction,
+	FROM `+tasks+` WHERE action = $1`, spacequeuelib.ReleaseAction,
 	).Scan(&r.Pending, &r.Due, &r.OldestDueSeconds, &r.Failed); err != nil {
 		return r, fmt.Errorf("unfinished releases: %w", err)
 	}

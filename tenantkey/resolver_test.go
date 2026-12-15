@@ -53,11 +53,25 @@ func fixedDocs(doc did.Document) did.Resolver {
 
 func TestResolver_WrapKey(t *testing.T) {
 	doc, priv := wrapDoc(t, nil)
-	kid, pub, err := NewResolver(fixedDocs(doc)).WrapKey(context.Background(), testTenant)
+	k, err := NewResolver(fixedDocs(doc)).WrapKey(context.Background(), testTenant)
 	require.NoError(t, err, "WrapKey")
-	require.True(t, pub.Equal(priv.PublicKey()), "resolved key differs from the published one")
+	require.Equal(t, KEMX25519, k.KEM, "kem")
+	require.True(t, k.X25519.Equal(priv.PublicKey()), "resolved key differs from the published one")
 	want := EncodePublicKey(priv.PublicKey())
-	require.Equal(t, want, kid, "kid")
+	require.Equal(t, want, k.KID, "kid")
+}
+
+// A hybrid key at #wrap resolves as one, with its hashed kid.
+func TestResolver_HybridWrapKey(t *testing.T) {
+	mb := hybridVectorMultikey(t)
+	doc, _ := wrapDoc(t, func(vm *did.VerificationMethod) {
+		vm.Material[did.MultikeyPublicKeyMultibaseProp] = mb
+	})
+	k, err := NewResolver(fixedDocs(doc)).WrapKey(context.Background(), testTenant)
+	require.NoError(t, err, "WrapKey")
+	require.Equal(t, KEMMLKEM1024P384, k.KEM, "kem")
+	require.Equal(t, hybridVectorKID, k.KID, "kid")
+	require.Equal(t, hybridVectorKey(t).PublicKey().Bytes(), k.Hybrid.Bytes(), "resolved key differs from the published one")
 }
 
 func TestResolver_RelativeMethodID(t *testing.T) {
@@ -66,9 +80,9 @@ func TestResolver_RelativeMethodID(t *testing.T) {
 		require.NoError(t, err)
 		vm.ID = u
 	})
-	_, pub, err := NewResolver(fixedDocs(doc)).WrapKey(context.Background(), testTenant)
+	k, err := NewResolver(fixedDocs(doc)).WrapKey(context.Background(), testTenant)
 	require.NoError(t, err, "WrapKey with relative id")
-	require.True(t, pub.Equal(priv.PublicKey()), "resolved key differs from the published one")
+	require.True(t, k.X25519.Equal(priv.PublicKey()), "resolved key differs from the published one")
 }
 
 func TestResolver_Failures(t *testing.T) {
@@ -80,17 +94,17 @@ func TestResolver_Failures(t *testing.T) {
 	}{
 		{"revoked", func(vm *did.VerificationMethod) { vm.Revoked = &past }, ErrNoWrapKey},
 		{"expired", func(vm *did.VerificationMethod) { vm.Expires = &past }, ErrNoWrapKey},
-		{"wrong type", func(vm *did.VerificationMethod) { vm.Type = did.JsonWebKeyVerificationMethodType }, ErrNotX25519},
-		{"no material", func(vm *did.VerificationMethod) { vm.Material = did.GenericMap{} }, ErrNotX25519},
+		{"wrong type", func(vm *did.VerificationMethod) { vm.Type = did.JsonWebKeyVerificationMethodType }, ErrBadWrapKey},
+		{"no material", func(vm *did.VerificationMethod) { vm.Material = did.GenericMap{} }, ErrBadWrapKey},
 		{"ed25519 key", func(vm *did.VerificationMethod) {
 			vm.Material[did.MultikeyPublicKeyMultibaseProp] = "z6MkjFRxLLGdBqQSLkZbVnuwUFiomK8eGBkPtim9ETvP7vec"
-		}, ErrNotX25519},
+		}, ErrBadWrapKey},
 		{"renamed fragment", func(vm *did.VerificationMethod) { vm.ID = did.NewDocument(testTenant).Fragment("wrap-1") }, ErrNoWrapKey},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			doc, _ := wrapDoc(t, tc.edit)
-			_, _, err := NewResolver(fixedDocs(doc)).WrapKey(context.Background(), testTenant)
+			_, err := NewResolver(fixedDocs(doc)).WrapKey(context.Background(), testTenant)
 			require.ErrorIs(t, err, tc.want, "err")
 		})
 	}
@@ -98,7 +112,7 @@ func TestResolver_Failures(t *testing.T) {
 	t.Run("resolver error", func(t *testing.T) {
 		boom := errors.New("directory down")
 		docs := did.ResolverFunc(func(context.Context, did.DID) (did.Document, error) { return did.Document{}, boom })
-		_, _, err := NewResolver(docs).WrapKey(context.Background(), testTenant)
+		_, err := NewResolver(docs).WrapKey(context.Background(), testTenant)
 		require.ErrorIs(t, err, boom, "err")
 	})
 }
@@ -107,20 +121,35 @@ func TestRequestSource(t *testing.T) {
 	doc, priv := wrapDoc(t, nil)
 	src := NewRequestSource(NewResolver(fixedDocs(doc)))
 
-	_, _, err := src.WrapKey(context.Background())
+	_, err := src.WrapKey(context.Background())
 	require.ErrorIs(t, err, ErrNoTenant, "no tenant on ctx")
 	ctx := context.WithValue(context.Background(), reqscope.TenantKey(), testTenant)
-	kid, pub, err := src.WrapKey(ctx)
+	k, err := src.WrapKey(ctx)
 	require.NoError(t, err, "WrapKey")
-	require.True(t, pub.Equal(priv.PublicKey()), "unexpected key or kid")
-	require.Equal(t, EncodePublicKey(pub), kid, "unexpected key or kid")
+	require.True(t, k.X25519.Equal(priv.PublicKey()), "unexpected key or kid")
+	require.Equal(t, EncodePublicKey(k.X25519), k.KID, "unexpected key or kid")
 }
 
 func TestStatic(t *testing.T) {
 	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	s := NewStatic(priv.PublicKey())
-	kid, pub, err := s.WrapKey(context.Background())
-	require.NoError(t, err, "Static.WrapKey = (%s, %v, %v)", kid, pub, err)
-	require.True(t, pub.Equal(priv.PublicKey()), "Static.WrapKey = (%s, %v, %v)", kid, pub, err)
-	require.Equal(t, EncodePublicKey(pub), kid, "Static.WrapKey = (%s, %v, %v)", kid, pub, err)
+	k, err := s.WrapKey(context.Background())
+	require.NoError(t, err, "Static.WrapKey = (%+v, %v)", k, err)
+	require.True(t, k.X25519.Equal(priv.PublicKey()), "Static.WrapKey = (%+v, %v)", k, err)
+	require.Equal(t, EncodePublicKey(k.X25519), k.KID, "Static.WrapKey = (%+v, %v)", k, err)
+}
+
+// RequireHybrid passes a hybrid key through and refuses an X25519 one.
+func TestRequireHybrid(t *testing.T) {
+	hybrid, err := NewStaticHybrid(hybridVectorKey(t).PublicKey())
+	require.NoError(t, err, "NewStaticHybrid")
+	k, err := RequireHybrid(hybrid).WrapKey(context.Background())
+	require.NoError(t, err, "hybrid key")
+	require.Equal(t, hybridVectorKID, k.KID, "kid")
+
+	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	ctx := context.WithValue(context.Background(), reqscope.TenantKey(), testTenant)
+	_, err = RequireHybrid(NewStatic(priv.PublicKey())).WrapKey(ctx)
+	require.ErrorIs(t, err, ErrNotHybrid, "X25519 key")
+	require.ErrorContains(t, err, testTenant.String(), "names the tenant")
 }

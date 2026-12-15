@@ -50,6 +50,7 @@ import (
 	"github.com/fil-forge/ingot/queue/multipartqueue"
 	"github.com/fil-forge/ingot/queue/shardqueue"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/regionkey"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/tenantkey"
@@ -86,6 +87,8 @@ type Backend struct {
 	// blobs runs the tasks on one blob in one space: a write's references,
 	// its accept, its release.
 	blobs *spaceshardqueue.Queue
+	// stripes runs the tasks on one stripe in one space.
+	stripes *spacestripequeue.Queue
 	// buckets runs the queue-bucket tasks: every change to a bucket.
 	buckets *bucketqueue.Queue
 	// uploads runs the queue-multipart-upload tasks: every change to a
@@ -141,9 +144,16 @@ type Backend struct {
 	// tenantKeys yields the tenant wrap key each write encrypts to (the FEE
 	// tenant recipient). Writes fail without it.
 	tenantKeys tenantkey.Source
-	logger     *zap.Logger
+	// recipientWrites counts encrypted body writes by wrap key type.
+	recipientWrites metric.Int64Counter
+	stripeMetrics   *stripeMetrics
+	logger          *zap.Logger
 
-	maxBlobSize         int64
+	maxBlobSize int64
+	// stripeUploader stores bodies as erasure coding stripes of stripeK data
+	// pieces and stripeM parity pieces; the region codes when stripeK is set.
+	stripeUploader      uploader.StripeUploader
+	stripeK, stripeM    int
 	allowNoneEncryption bool
 	// cors is Deps.CORS marshalled once at construction — GetBucketCors
 	// is on the per-request path, so the document is built here rather
@@ -208,9 +218,10 @@ type Deps struct {
 	// development) is configuration, but bucket encryption is not optional.
 	EncParams  registry.EncryptionParamsStore
 	RegionKeys regionkey.Provider
-	// TenantKeys resolves the requesting tenant's wrap key: the X25519
-	// public key every stored object is encrypted to as a COSE recipient (the
-	// encryption RFC's insurance copy, recoverable without the region).
+	// TenantKeys resolves the requesting tenant's wrap key: the public key
+	// (X25519, or hybrid MLKEM1024-P384) every stored object is encrypted to
+	// as a COSE recipient (the encryption RFC's insurance copy, recoverable
+	// without the region).
 	// Required: a write that cannot obtain it fails.
 	TenantKeys tenantkey.Source
 
@@ -261,6 +272,14 @@ type Deps struct {
 
 	// MaxBlobSize is the coarse-split blob ceiling (0 → bucket default).
 	MaxBlobSize int64
+	// StripeK and StripeM are the region's scheme setting: the data and
+	// parity piece counts its bodies are coded with. Both zero, the region
+	// does not code and bodies are stored as blobs. Set, Stripes and Pieces
+	// are required: Stripes adds, concludes and removes stripes, and Pieces
+	// reads a stripe's pieces, for the accept of a stripe that was parked.
+	StripeK, StripeM int
+	Stripes          uploader.StripeUploader
+	Pieces           registry.StripeStore
 
 	// AllowNoneEncryption lets PutBucketEncryption set a bucket's default
 	// encryption to the non-standard "none", under which objects are stored
@@ -299,6 +318,9 @@ var _ backend.Backend = (*Backend)(nil)
 func New(d Deps) (*Backend, error) {
 	if d.Tasks == nil {
 		return nil, errors.New("s3frontend: no task runner")
+	}
+	if (d.StripeK > 0 || d.StripeM > 0) && (d.StripeK < 1 || d.StripeM < 1 || d.Stripes == nil || d.Pieces == nil) {
+		return nil, errors.New("s3frontend: a region that codes needs both piece counts, Stripes and Pieces")
 	}
 	logger := d.Logger
 	if logger == nil {
@@ -342,6 +364,9 @@ func New(d Deps) (*Backend, error) {
 
 		logger:              logger,
 		maxBlobSize:         d.MaxBlobSize,
+		stripeUploader:      d.Stripes,
+		stripeK:             d.StripeK,
+		stripeM:             d.StripeM,
 		allowNoneEncryption: d.AllowNoneEncryption,
 		cors:                corsDoc,
 		catalogUsage:        d.CatalogUsage,
@@ -357,15 +382,27 @@ func New(d Deps) (*Backend, error) {
 	b.bucketGauges = newBucketGauges(mp, b, logger)
 	b.catalogGauges = newCatalogUsageGauges(mp, b, logger)
 	b.transferMetrics = newTransferMetrics(mp, logger)
+	b.stripeMetrics = newStripeMetrics(mp, logger)
+	b.recipientWrites = newRecipientWrites(mp, logger)
 	var err error
 	b.shards, err = shardqueue.New(d.Tasks, shardqueue.Deps{Cache: d.Cache, Intents: d.Intents, TTL: d.CacheTTL, Removed: b.cacheRemoved, Logger: logger})
+	if err == nil {
+		b.stripes, err = spacestripequeue.New(d.Tasks, spacestripequeue.Deps{
+			Intents:   d.Intents,
+			Claims:    d.Claims,
+			Stripes:   d.Stripes,
+			Pieces:    d.Pieces,
+			Authority: b.proofs,
+			Concluded: b.multipartMetrics.pass,
+			Logger:    logger,
+		})
+	}
 	if err == nil {
 		bd := spaceshardqueue.Deps{
 			Intents:   d.Intents,
 			Parks:     d.Parks,
 			Claims:    d.Claims,
 			Locations: d.Locations,
-			EncParams: d.EncParams,
 			Remover:   d.Remover,
 			Deferred:  d.Deferred,
 			Streaming: d.Streaming,
@@ -391,9 +428,13 @@ func New(d Deps) (*Backend, error) {
 			Buckets:      d.Authority,
 			Authority:    b.proofs,
 			Blobs:        b.blobs,
+			Stripes:      b.stripes,
 			ReleaseGrace: d.ReleaseGrace,
 			Logger:       logger,
 		}
+		// Whatever StripeK is: rows written while the region coded name
+		// stripes after it stops.
+		bd.CatalogStripes, bd.CatalogPieces = d.Stripes, d.Pieces
 		if d.tuneBuckets != nil {
 			d.tuneBuckets(&bd)
 		}
@@ -406,10 +447,12 @@ func New(d Deps) (*Backend, error) {
 			Multipart:        d.Multipart,
 			Intents:          d.Intents,
 			Parks:            d.Parks,
+			Pieces:           d.Pieces,
 			Read:             b.read,
 			Bodies:           uploadBodies{b},
 			Buckets:          b.buckets,
 			Blobs:            b.blobs,
+			Stripes:          b.stripes,
 			Capture:          b.commitAuthority,
 			ReleaseGrace:     d.ReleaseGrace,
 			SessionTTL:       d.MultipartSessionTTL,

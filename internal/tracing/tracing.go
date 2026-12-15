@@ -32,6 +32,12 @@ func NewHTTPClient() *http.Client {
 	return &http.Client{Transport: NewTransport()}
 }
 
+// NewHTTPClientWithTransport is NewHTTPClient over base instead of
+// http.DefaultTransport, for callers that need their own connection settings.
+func NewHTTPClientWithTransport(base http.RoundTripper) *http.Client {
+	return &http.Client{Transport: otelhttp.NewTransport(base)}
+}
+
 // NewTransport is the round tripper behind NewHTTPClient, for clients that
 // take a transport rather than a client.
 func NewTransport() http.RoundTripper {

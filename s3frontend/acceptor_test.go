@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fil-forge/ingot/queue/multipartqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/uploader"
@@ -47,8 +48,8 @@ func cancelQueuedAccepts(t *testing.T, b *Backend, uploadID string) {
 
 // runAccepts runs one accept of uploadID's parked parts, as the queue's
 // worker would, in place of the one UploadPart queued, and waits for the
-// blobs' accepts it queues, as Complete does. A blob's accept that fails
-// leaves its part parked.
+// blobs' and the stripes' accepts it queues, as Complete does. A blob's or
+// a stripe's accept that fails leaves its part parked.
 func runAccepts(t *testing.T, b *Backend, uploadID string) error {
 	t.Helper()
 	cancelQueuedAccepts(t, b, uploadID)
@@ -71,19 +72,29 @@ func runAccepts(t *testing.T, b *Backend, uploadID string) error {
 	if err != nil {
 		return err
 	}
-	due, err := b.blobs.ExpediteAccepts(ctx, sess.Space)
+	// Each queue's accepts are brought forward and waited for on that queue:
+	// a blob's on queue-space-shard, a stripe's on queue-space-stripe.
+	blobsDue, err := b.blobs.ExpediteAccepts(ctx, sess.Space)
+	if err != nil {
+		return err
+	}
+	stripesDue, err := b.stripes.ExpediteAccepts(ctx, sess.Space)
 	if err != nil {
 		return err
 	}
 	expires := time.Now().Add(10 * time.Second)
 	for _, p := range parts {
 		for _, d := range p.BlobDigests {
-			subject := spaceshardqueue.Subject(sess.Space, d)
-			if len(due[subject]) == 0 {
-				continue
+			subject := spacequeuelib.Subject(sess.Space, d)
+			if len(blobsDue[subject]) > 0 {
+				if err := b.blobs.Flush(ctx, subject, expires); err != nil {
+					return err
+				}
 			}
-			if err := b.blobs.Flush(ctx, subject, expires); err != nil {
-				return err
+			if len(stripesDue[subject]) > 0 {
+				if err := b.stripes.Flush(ctx, subject, expires); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -994,10 +1005,10 @@ func blobAccept(t *testing.T, mem *testStore, d multihash.Multihash) taskrunnert
 	t.Helper()
 	tasks, err := mem.queued(context.Background(), spaceshardqueue.Name)
 	require.NoError(t, err, "queued blob accepts")
-	subject := spaceshardqueue.Subject(mem.bk(), d)
+	subject := spacequeuelib.Subject(mem.bk(), d)
 	var found []taskrunnertest.QueuedTask
 	for _, task := range tasks {
-		if task.Subject == subject && task.Action == spaceshardqueue.AcceptAction {
+		if task.Subject == subject && task.Action == spacequeuelib.AcceptAction {
 			found = append(found, task)
 		}
 	}

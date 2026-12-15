@@ -14,7 +14,6 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/did/web"
 	"github.com/fil-forge/versitygw/auth"
-	"github.com/fil-forge/versitygw/metrics"
 	"github.com/fil-forge/versitygw/s3api"
 	"github.com/fil-forge/versitygw/s3event"
 	"github.com/fil-forge/versitygw/s3log"
@@ -70,6 +69,11 @@ type ServerDeps struct {
 	Streaming uploader.StreamingBodyUploader
 	Deferred  uploader.DeferredBodyUploader
 	Remover   uploader.BlobRemover
+	// Stripes adds, concludes and removes erasure coding stripes, and Pieces
+	// reads where their pieces are. Required when the config's scheme
+	// setting is set (StripeK, StripeM).
+	Stripes uploader.StripeUploader
+	Pieces  registry.StripeStore
 
 	// Capturer captures the authority the tasks a request queues run with
 	// later, such as a blob's release.
@@ -112,6 +116,8 @@ type ServerDeps struct {
 	RegionKeys regionkey.Provider
 	// TenantKeys resolves the requesting tenant's wrap key: the FEE tenant
 	// recipient every write encrypts to. Required; writes fail without it.
+	// With ServerConfig.RequireHybridTenantKey set (tenantkey.require_hybrid),
+	// New refuses a key from this source that is not the hybrid one.
 	TenantKeys tenantkey.Source
 
 	// Meta is the persistence backing for log-segment metadata.
@@ -180,6 +186,17 @@ type Server struct {
 	sweeps      sync.WaitGroup
 }
 
+// tenantKeySource applies the configured wrap-key policy to src: with
+// RequireHybridTenantKey set (tenantkey.require_hybrid), a non-hybrid wrap
+// key is refused. New applies it, so the setting holds for every host,
+// whether it builds the server through Module or calls New itself.
+func tenantKeySource(cfg config.ServerConfig, src tenantkey.Source) tenantkey.Source {
+	if cfg.RequireHybridTenantKey {
+		return tenantkey.RequireHybrid(src)
+	}
+	return src
+}
+
 // New wires a ServerDeps + ServerConfig into a runnable Server. The
 // caller is responsible for ensuring cfg.DataDir exists before
 // calling.
@@ -207,6 +224,7 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 			SealAge:   cfg.SealAgeCatalog,
 			Ship:      cfg.ShipCatalog,
 			Retain:    cfg.RetainCatalog,
+			Stripes:   newSegmentStripesFunc(deps.Uploader),
 		},
 		FlushFor: func(bucket string) logstore.FlushFunc {
 			return newBucketFlushFunc(deps.Uploader, deps.Registry, deps.Locations, deps.Inclusions, bucket, logger)
@@ -267,7 +285,7 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 		Capturer:     deps.Capturer,
 		EncParams:    deps.EncParams,
 		RegionKeys:   deps.RegionKeys,
-		TenantKeys:   deps.TenantKeys,
+		TenantKeys:   tenantKeySource(cfg, deps.TenantKeys),
 		Claims:       deps.Claims,
 		ReleaseGrace: cfg.ReleaseGrace,
 
@@ -279,6 +297,10 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 		DropAcceptedBodies: cfg.DropAcceptedBodies,
 
 		MaxBlobSize:         cfg.MaxBlobSize,
+		StripeK:             cfg.StripeK,
+		StripeM:             cfg.StripeM,
+		Stripes:             deps.Stripes,
+		Pieces:              deps.Pieces,
 		RehashBudget:        cfg.MultipartRehashBudget,
 		CORS:                cfg.CORSConfig,
 		AllowNoneEncryption: cfg.AllowNoneEncryption,
@@ -295,7 +317,7 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 		return nil, fmt.Errorf("ingot: %w", err)
 	}
 
-	api, err := buildS3API(ctx, backend, cfg, deps.IAM, deps.Identity, logger)
+	api, err := buildS3API(backend, cfg, deps.IAM, deps.Identity, logger)
 	if err != nil {
 		// Best-effort cleanup if we got past the log open: the caller
 		// has no Server handle to call Stop on.
@@ -338,6 +360,8 @@ func (s *Server) Start(ctx context.Context) error {
 		zap.String("region", s.cfg.Region),
 		zap.String("data_dir", s.cfg.DataDir),
 		zap.Int64("max_blob_size", s.cfg.MaxBlobSize),
+		zap.Int("stripe_k", s.cfg.StripeK),
+		zap.Int("stripe_m", s.cfg.StripeM),
 	)
 	go s.serve()
 	s.sweepCtx, s.sweepCancel = context.WithCancel(context.Background())
@@ -637,10 +661,14 @@ func SegmentsDir(dataDir string) string { return filepath.Join(dataDir, "segment
 func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations registry.LocationStore, inclusions registry.InclusionStore, bucket string, logger *zap.Logger) logstore.FlushFunc {
 	plane := blockstore.PlaneCatalog
 	return func(ctx context.Context, seg *logstore.Segment) (multihash.Multihash, error) {
-		positions := seg.Positions()
-		if len(positions) == 0 {
+		shard, err := segmentShard(seg)
+		if err != nil {
+			return nil, err
+		}
+		if len(shard.Positions) == 0 {
 			return nil, nil
 		}
+		positions, sha := shard.Positions, shard.SHA256
 		st, err := reg.Get(ctx, bucket)
 		if errors.Is(err, registry.ErrNotFound) {
 			logger.Info("dropping segment for deleted bucket",
@@ -649,18 +677,6 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 		}
 		if err != nil {
 			return nil, fmt.Errorf("resolve space for %q: %w", bucket, err)
-		}
-		// Segment stores the raw 32-byte SHA-256 of the CAR file; the
-		// uploader and ShardedDagIndexView want the multihash form.
-		sha, err := multihash.Encode(seg.SHA256(), multihash.SHA2_256)
-		if err != nil {
-			return nil, fmt.Errorf("encode segment %d %s sha: %w", seg.Seq(), plane, err)
-		}
-		shard := uploader.CARShard{
-			Path:      seg.CARPath(),
-			Size:      seg.Size(),
-			SHA256:    sha,
-			Positions: positions,
 		}
 		carLoc, indexDigest, err := up.SubmitShard(ctx, plane, st.Space, shard)
 		if err != nil {
@@ -676,13 +692,7 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 		// retained), so retention can never retire blocks the read tier
 		// can't resolve. Re-runs are idempotent (upserts) and the re-ship's
 		// blob/add dedups on piri.
-		if err := locations.PutLocation(ctx, registry.BlobLocation{
-			Space:    st.Space,
-			Digest:   sha,
-			Provider: carLoc.Provider,
-			URL:      carLoc.URL,
-			Size:     seg.Size(),
-		}); err != nil {
+		if err := putSegmentLocation(ctx, locations, st.Space, sha, seg.Size(), carLoc); err != nil {
 			return nil, fmt.Errorf("record segment %d %s location for %q: %w", seg.Seq(), plane, bucket, err)
 		}
 		incs := make([]registry.BlobInclusion, 0, len(positions))
@@ -702,6 +712,59 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 	}
 }
 
+// segmentShard describes sealed segment seg as the shard its ship submits.
+// A shard with no positions is a header-only CAR, which ships nothing.
+func segmentShard(seg *logstore.Segment) (uploader.CARShard, error) {
+	// Segment stores the raw 32-byte SHA-256 of the CAR file; the
+	// uploader and ShardedDagIndexView want the multihash form.
+	sha, err := multihash.Encode(seg.SHA256(), multihash.SHA2_256)
+	if err != nil {
+		return uploader.CARShard{}, fmt.Errorf("encode segment %d %s sha: %w", seg.Seq(), blockstore.PlaneCatalog, err)
+	}
+	return uploader.CARShard{
+		Path:      seg.CARPath(),
+		Size:      seg.Size(),
+		SHA256:    sha,
+		Positions: seg.Positions(),
+	}, nil
+}
+
+// newSegmentStripesFunc builds the logstore Stripes hook from up: the
+// stripes up stores a segment's shard as, for the shard newBucketFlushFunc
+// submits. It is nil for an uploader that stores no stripes, and the hook
+// names none for a segment the flush ships nothing for.
+func newSegmentStripesFunc(up uploader.Uploader) func(seg *logstore.Segment) (car, index multihash.Multihash, err error) {
+	striper, ok := up.(uploader.CatalogStriper)
+	if !ok {
+		return nil
+	}
+	return func(seg *logstore.Segment) (multihash.Multihash, multihash.Multihash, error) {
+		shard, err := segmentShard(seg)
+		if err != nil || len(shard.Positions) == 0 {
+			return nil, nil, err
+		}
+		car, index, ok, err := striper.CatalogStripes(shard)
+		if err != nil || !ok {
+			return nil, nil, err
+		}
+		return car.Hash(), index.Hash(), nil
+	}
+}
+
+// putSegmentLocation records where a segment's CAR is: as the pieces of its
+// stripe when it is stored as a stripe of copies, so a read fails over from
+// one copy to the next, and otherwise as a blob location.
+func putSegmentLocation(ctx context.Context, locations registry.LocationStore, space did.DID, digest multihash.Multihash, size int64, loc uploader.BlobLocation) error {
+	if len(loc.Copies) == 0 {
+		return locations.PutLocation(ctx, registry.BlobLocation{Space: space, Digest: digest, Provider: loc.Provider, URL: loc.URL, Size: size})
+	}
+	pieces := make([]registry.StripePiece, len(loc.Copies))
+	for slot, c := range loc.Copies {
+		pieces[slot] = registry.StripePiece{Slot: slot, Digest: digest, Provider: c.Provider, URL: c.URL}
+	}
+	return locations.PutStripePieces(ctx, space, loc.Stripe, pieces)
+}
+
 // buildS3API constructs the versitygw S3ApiServer with the wiring ingot
 // needs: no event sink, generous concurrency limits, and an audit-log sink
 // that reports unexpected request failures through zap. Every access key
@@ -710,7 +773,7 @@ func newBucketFlushFunc(up uploader.Uploader, reg registry.Registry, locations r
 // reaches hilt and so carries none of the delegations the Forge-facing
 // handlers need. The server also publishes id's DID document at
 // /.well-known/did.json.
-func buildS3API(ctx context.Context, backend *s3frontend.Backend, cfg config.ServerConfig, iam auth.IAMService, id identity.Identity, logger *zap.Logger) (*s3api.S3ApiServer, error) {
+func buildS3API(backend *s3frontend.Backend, cfg config.ServerConfig, iam auth.IAMService, id identity.Identity, logger *zap.Logger) (*s3api.S3ApiServer, error) {
 	if iam == nil {
 		return nil, fmt.Errorf("ingot: IAMService is required")
 	}
@@ -723,10 +786,7 @@ func buildS3API(ctx context.Context, backend *s3frontend.Backend, cfg config.Ser
 	if err != nil {
 		return nil, fmt.Errorf("ingot: event sender: %w", err)
 	}
-	mm, err := metrics.NewManager(ctx, metrics.Config{})
-	if err != nil {
-		return nil, fmt.Errorf("ingot: metrics: %w", err)
-	}
+	mm := newRequestMetrics(otel.GetMeterProvider(), logger)
 
 	opts := []s3api.Option{
 		s3api.WithServerHeader(serverHeader),
@@ -750,6 +810,9 @@ func buildS3API(ctx context.Context, backend *s3frontend.Backend, cfg config.Ser
 		// The request's server span. First, so it times everything after
 		// the rate limiter: auth, routing and the backend call.
 		s3api.WithMiddleware("/", tracing.Middleware()),
+		// Counts the requests whose handler panics, which versitygw's
+		// recover middleware answers without telling mm.
+		s3api.WithMiddleware("/", mm.countUnsent),
 		s3api.WithMiddleware("/", func(c fiber.Ctx) error {
 			c.Locals(reqscope.RequestKey(), fasthttputil.RequestFromHTTPContext(c.RequestCtx()))
 			return c.Next()

@@ -85,6 +85,42 @@ func runIntentSuite(t *testing.T, fresh func(t *testing.T) intentStore) {
 		require.Equal(t, want, got, "StalledBytes before [an hour ago, an hour from now]")
 	})
 
+	t.Run("StalledIntents pages the uploading intents older than the cutoff", func(t *testing.T) {
+		st := fresh(t)
+		var stalled []multihash.Multihash
+		for _, name := range []string{"stalled-1", "stalled-2", "stalled-3"} {
+			d := intentDigest(t, name)
+			seed(t, st, d, registry.IntentUploading, false, false)
+			stalled = append(stalled, d)
+		}
+		seed(t, st, intentDigest(t, "accepted"), registry.IntentAccepted, true, false)
+		before := time.Now().Add(time.Hour)
+		none, err := st.StalledIntents(ctx, time.Now().Add(-time.Hour), nil, 10)
+		require.NoError(t, err, "StalledIntents before an hour ago")
+		require.Empty(t, none, "intents stalled since an hour ago")
+		var pages [][]multihash.Multihash
+		var after *registry.UploadIntent
+		for {
+			page, err := st.StalledIntents(ctx, before, after, 2)
+			require.NoError(t, err, "StalledIntents")
+			if len(page) == 0 {
+				break
+			}
+			var digests []multihash.Multihash
+			for _, in := range page {
+				digests = append(digests, in.Digest)
+			}
+			pages = append(pages, digests)
+			after = &page[len(page)-1]
+		}
+		var got []multihash.Multihash
+		for _, page := range pages {
+			got = append(got, page...)
+		}
+		require.Len(t, pages, 2, "pages of two")
+		require.ElementsMatch(t, stalled, got, "the uploading intents, each once")
+	})
+
 	t.Run("HasIntent reports whether any space holds an intent", func(t *testing.T) {
 		st := fresh(t)
 		d := intentDigest(t, "others")

@@ -2,7 +2,6 @@ package bucket
 
 import (
 	"hash"
-	"io"
 	"sync"
 )
 
@@ -28,8 +27,7 @@ const (
 // caller may reuse p immediately, and a stream allocates asyncHashQueue+1
 // buffers in total rather than one per chunk. Sum closes the queue, waits for
 // the goroutine to drain it and returns the digest; it is idempotent, so it
-// doubles as the cleanup a caller defers on error paths. A hash that is also
-// an io.Closer (an md5-simd lane) is closed once summed. Write after Sum is a
+// doubles as the cleanup a caller defers on error paths. Write after Sum is a
 // programming error and panics.
 type asyncHash struct {
 	full  chan []byte // chunks waiting to be hashed
@@ -54,9 +52,6 @@ func newAsyncHash(h hash.Hash) *asyncHash {
 			a.free <- buf[:0]
 		}
 		a.sum = h.Sum(nil)
-		if c, ok := h.(io.Closer); ok {
-			c.Close()
-		}
 	}()
 	return a
 }

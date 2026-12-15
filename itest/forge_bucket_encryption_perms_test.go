@@ -27,7 +27,7 @@ import (
 //	go test -tags itest ./itest -run TestForgeBucketEncryptionPermissions -v -timeout 900s
 func TestForgeBucketEncryptionPermissions(t *testing.T) {
 	ctx := t.Context()
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 	const tenant, bucket = "encryption-perms", "guarded"
 	accessKey, secretKey := hiltProvisionTenant(t, ctx, s, tenant)
 	full := sdkClient(forgeS3Conf(endpoint, accessKey, secretKey))

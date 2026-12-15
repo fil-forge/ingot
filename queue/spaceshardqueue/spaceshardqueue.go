@@ -1,8 +1,9 @@
 // Package spaceshardqueue is queue-space-shard: the tasks on one blob in one
-// space, on the subject of the space and the digest (Subject).
+// space, on the subject of the space and the digest
+// (spacequeuelib.Subject).
 //
 // A write's use of a blob is a pending reference, taken by a sync
-// queue-space-shard.add on the blob's subject (Subject)
+// queue-space-shard.add on the blob's subject
 // and held until the write's commit claims it or its part row takes it over.
 // The add runs under the subject's lease, so it never overlaps a release of
 // the same blob: it waits for one running, and for its retries, and then
@@ -12,6 +13,10 @@
 // nothing takes over is dropped at its deadline by a queue-space-shard.expire,
 // which releases the blob at once if nothing else in the space references it:
 // a blob nothing claimed was never readable, so no reader grace is owed.
+//
+// What the queue does as queue-space-stripe does (queue/spacestripequeue) is
+// in queue/spacequeuelib: the subject, the pending reference, the checks a
+// release makes, the action names and the waits.
 package spaceshardqueue
 
 import (
@@ -33,6 +38,7 @@ import (
 	"github.com/fil-forge/ingot/internal/authority"
 	"github.com/fil-forge/ingot/internal/tracing"
 	"github.com/fil-forge/ingot/queue/shardqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/uploader"
 	"github.com/fil-forge/libforge/taskrunner"
@@ -49,9 +55,6 @@ type Deps struct {
 	Parks     registry.ParkStore
 	Claims    registry.BlobRefStore
 	Locations registry.LocationStore
-	// EncParams holds the blobs' encryption parameters, which a release
-	// deletes first (the crypto-shred).
-	EncParams registry.EncryptionParamsStore
 	Remover   uploader.BlobRemover
 	// Deferred concludes and aborts parked blobs.
 	Deferred uploader.DeferredBodyUploader
@@ -69,8 +72,9 @@ type Deps struct {
 
 	// ReleaseRetry replaces the release retry policy (zero keeps it).
 	ReleaseRetry taskrunner.RetryPolicy
-	// AddWait, AttemptLimit and ConcludeTimeout replace defaultAddWait,
-	// defaultAttemptLimit and defaultConcludeTimeout (zero keeps each).
+	// AddWait, AttemptLimit and ConcludeTimeout replace spacequeuelib's
+	// DefaultAddWait, DefaultAttemptLimit and DefaultConcludeTimeout (zero
+	// keeps each).
 	AddWait         time.Duration
 	AttemptLimit    time.Duration
 	ConcludeTimeout time.Duration
@@ -83,7 +87,6 @@ type Queue struct {
 	parks           registry.ParkStore
 	claims          registry.BlobRefStore
 	locations       registry.LocationStore
-	encParams       registry.EncryptionParamsStore
 	remover         uploader.BlobRemover
 	deferred        uploader.DeferredBodyUploader
 	streaming       uploader.StreamingBodyUploader
@@ -106,7 +109,6 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		parks:           d.Parks,
 		claims:          d.Claims,
 		locations:       d.Locations,
-		encParams:       d.EncParams,
 		remover:         d.Remover,
 		deferred:        d.Deferred,
 		streaming:       d.Streaming,
@@ -114,9 +116,9 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		proofs:          d.Authority,
 		concluded:       d.Concluded,
 		logger:          cmp.Or(d.Logger, zap.NewNop()),
-		addWait:         cmp.Or(d.AddWait, defaultAddWait),
-		attemptLimit:    cmp.Or(d.AttemptLimit, defaultAttemptLimit),
-		concludeTimeout: cmp.Or(d.ConcludeTimeout, defaultConcludeTimeout),
+		addWait:         cmp.Or(d.AddWait, spacequeuelib.DefaultAddWait),
+		attemptLimit:    cmp.Or(d.AttemptLimit, spacequeuelib.DefaultAttemptLimit),
+		concludeTimeout: cmp.Or(d.ConcludeTimeout, spacequeuelib.DefaultConcludeTimeout),
 	}
 	if q.concluded == nil {
 		q.concluded = func(context.Context, error) {}
@@ -126,11 +128,11 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		run    taskrunner.Handler
 		opts   []taskrunner.HandleOption
 	}{
-		{AddAction, q.runAdd, nil},
-		{ExpireAction, q.runExpire, []taskrunner.HandleOption{taskrunner.WithRetry(expireRetry)}},
-		{ReleaseAction, q.runRelease, []taskrunner.HandleOption{taskrunner.WithRetry(cmp.Or(d.ReleaseRetry, defaultReleaseRetry))}},
-		{AcceptAction, q.runAccept, []taskrunner.HandleOption{taskrunner.WithRetry(acceptRetry)}},
-		{releaseFlush, func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) { return nil, nil }, nil},
+		{spacequeuelib.AddAction, q.runAdd, nil},
+		{spacequeuelib.ExpireAction, q.runExpire, []taskrunner.HandleOption{taskrunner.WithRetry(spacequeuelib.ExpireRetry)}},
+		{spacequeuelib.ReleaseAction, q.runRelease, []taskrunner.HandleOption{taskrunner.WithRetry(cmp.Or(d.ReleaseRetry, spacequeuelib.DefaultReleaseRetry))}},
+		{spacequeuelib.AcceptAction, q.runAccept, []taskrunner.HandleOption{taskrunner.WithRetry(spacequeuelib.AcceptRetry)}},
+		{spacequeuelib.FlushAction, func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) { return nil, nil }, nil},
 	} {
 		if err := r.Handle(Name, h.action, h.run, h.opts...); err != nil {
 			return nil, err
@@ -139,15 +141,15 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 	return q, nil
 }
 
-// ExpediteAccepts makes the space's pending blob accepts due now, and stops
-// their being replaced, returning them by subject.
+// ExpediteAccepts makes the space's blobs' pending accepts due now, and
+// stops their being replaced, returning them by subject.
 func (q *Queue) ExpediteAccepts(ctx context.Context, space did.DID) (map[string][]taskrunner.TaskID, error) {
-	return q.tasks.Expedite(ctx, Name, SpaceSubjects(space), AcceptAction)
+	return q.tasks.Expedite(ctx, Name, spacequeuelib.SpaceSubjects(space), spacequeuelib.AcceptAction)
 }
 
-// AcceptSpecs returns the accept (AcceptSpec) of each of digests in space
-// that has none pending. A pending accept is left to do the work: one that
-// has failed and waits to retry is not replaced by a new submission, so
+// AcceptSpecs returns the accept (AcceptSpec) of each of digests, blobs in
+// space, that has none pending. A pending accept is left to do the work: one
+// that has failed and waits to retry is not replaced by a new submission, so
 // without this every part uploaded and every Complete sent while the upload
 // service is failing would add another accept of each parked blob, each
 // retrying on its own. Complete brings a waiting one forward
@@ -159,9 +161,9 @@ func (q *Queue) AcceptSpecs(ctx context.Context, space did.DID, digests []multih
 	}
 	subjects := make([]string, len(digests))
 	for i, d := range digests {
-		subjects[i] = Subject(space, d)
+		subjects[i] = spacequeuelib.Subject(space, d)
 	}
-	pending, err := q.tasks.Pending(ctx, Name, subjects, taskrunner.WithActions(AcceptAction))
+	pending, err := q.tasks.Pending(ctx, Name, subjects, taskrunner.WithActions(spacequeuelib.AcceptAction))
 	if err != nil {
 		return nil, err
 	}
@@ -224,29 +226,11 @@ const (
 	Copy = "copy"
 )
 
-// pendingRefTTL is how long a pending reference lasts unless the write takes
-// it over: the provider expires an allocation that is never concluded within
-// about the same time.
-const pendingRefTTL = 24 * time.Hour
-
-// defaultAddWait bounds how long an add waits for a release of the same
-// blob, running or waiting to retry; past it the add fails with ErrBusy,
-// which the client is told to retry.
-const defaultAddWait = 30 * time.Second
-
-// expireRetry retries an expiry that could not finish, with no attempt
-// limit: dropping it would leave the blob referenced for good.
-var expireRetry = taskrunner.RetryPolicy{First: time.Second, Max: 5 * time.Minute, Multiplier: 2}
-
 // ErrBlobGone fails a same-space copy whose source blob the space no longer
 // holds: its release has run.
 var ErrBlobGone = errors.New("spaceshardqueue: the space no longer holds the blob")
 
-// ErrBusy fails an add that waited defaultAddWait for a release of the same
-// blob.
-var ErrBusy = errors.New("spaceshardqueue: a release of the blob is still running")
-
-// AddTask is a queue-space-shard.add task's arguments.
+// AddTask is the arguments of a queue-space-shard.add task.
 type AddTask struct {
 	// Mode is how the write uses the blob: Streamed, Part or Copy.
 	Mode string
@@ -292,7 +276,7 @@ func decodeAddResult(b []byte) (addResult, error) {
 
 // A blob nothing in its space references any more is released by a
 // queue-space-shard.release task, whose subject is the space and the digest
-// (Subject): the commit that drops the last claim queues it,
+// (spacequeuelib.Subject): the commit that drops the last claim queues it,
 // due after the reader grace, in its own transaction; a session teardown, a
 // superseded part or an expired pending reference queues it due at once.
 // Every reference a write takes enters through a queue-space-shard.add on the
@@ -301,29 +285,6 @@ func decodeAddResult(b []byte) (addResult, error) {
 // add runs after it and finds the blob gone. A parked part blob's
 // queue-space-shard.accept runs under it too, so a release
 // never runs while the blob is being concluded.
-
-// defaultAttemptLimit bounds one release attempt's network calls.
-const defaultAttemptLimit = 2 * time.Minute
-
-// defaultReleaseRetry retries a release that could not finish, with no attempt
-// limit: dropping it would leave a blob nothing references on the network.
-// A retry holds the subject, so an add of the same blob waits behind it: a
-// failed attempt may already have removed the blob from the provider, and
-// the add must then find it unlocated rather than reuse it.
-var defaultReleaseRetry = taskrunner.RetryPolicy{
-	First:        time.Second,
-	Max:          5 * time.Minute,
-	Multiplier:   2,
-	HoldsSubject: true,
-}
-
-// releaseFlush is the queue's sync no-op: running it on a blob's subject waits
-// for a running release to finish, and leaves a pending one standing.
-const releaseFlush = "flush"
-
-// ReleasedResult is a release's result once it has removed the blob; a
-// release that found it claimed again returns none.
-const ReleasedResult = "released"
 
 // runRelease is queue-space-shard.release: it unwinds one blob for one space,
 // whatever state the blob is in, unless something in the space still uses it.
@@ -346,7 +307,7 @@ const ReleasedResult = "released"
 // A conclude of the blob in flight here defers it, without holding the
 // subject.
 func (q *Queue) runRelease(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
-	space, digest, err := ParseSubject(t.Subject)
+	space, digest, err := spacequeuelib.ParseSubject(t.Subject)
 	if err != nil {
 		return nil, taskrunner.Permanent(err)
 	}
@@ -355,15 +316,8 @@ func (q *Queue) runRelease(ctx context.Context, ex *taskrunner.Exec, t taskrunne
 		return nil, taskrunner.Permanent(err)
 	}
 
-	if n, err := q.claims.CountReferences(ctx, space, digest, uuid.Nil); err != nil {
-		return nil, fmt.Errorf("count references: %w", err)
-	} else if n > 0 {
-		return nil, nil // referenced again since it was queued: stale
-	}
-	if _, err := q.intents.GetIntent(ctx, space, digest); errors.Is(err, registry.ErrNotFound) {
-		return nil, nil // released in full since it was queued: stale
-	} else if err != nil {
-		return nil, fmt.Errorf("lookup intent: %w", err)
+	if needed, err := spacequeuelib.NeedsRelease(ctx, q.claims, q.intents, space, digest); err != nil || !needed {
+		return nil, err
 	}
 
 	located := false
@@ -385,8 +339,8 @@ func (q *Queue) runRelease(ctx context.Context, ex *taskrunner.Exec, t taskrunne
 	netCtx, cancel := context.WithTimeout(netCtx, q.attemptLimit)
 	defer cancel()
 
-	if err := q.encParams.DeleteEncryptionParams(ctx, space, digest); err != nil {
-		return nil, fmt.Errorf("crypto-shred (delete encryption params): %w", err)
+	if err := spacequeuelib.ShredParams(ctx, ex, space, digest); err != nil {
+		return nil, err
 	}
 	switch {
 	case located:
@@ -427,10 +381,8 @@ func (q *Queue) runRelease(ctx context.Context, ex *taskrunner.Exec, t taskrunne
 
 	// The network holds nothing of the blob for this space now. Its rows go
 	// with the task's commit.
-	for _, st := range registry.ReleasedRows(space, digest) {
-		if err := ex.Write(ctx, st.SQL, st.Args...); err != nil {
-			return nil, err
-		}
+	if err := spacequeuelib.Write(ctx, ex, registry.ReleasedRows(space, digest)...); err != nil {
+		return nil, err
 	}
 	// The cached copy is shared with every other space whose intent names
 	// the digest (the same bytes stored as received in two buckets). The
@@ -444,42 +396,36 @@ func (q *Queue) runRelease(ctx context.Context, ex *taskrunner.Exec, t taskrunne
 		return nil, err
 	}
 	st := registry.ReleasedIntent(space, digest)
-	return []byte(ReleasedResult), ex.Write(ctx, st.SQL, st.Args...)
+	return []byte(spacequeuelib.ReleasedResult), ex.Write(ctx, st.SQL, st.Args...)
 }
 
-// releaseWaitLimit bounds how long an S3 verb spends running the releases it
-// queued due at once, for the promptness it owes its caller: an Abort releases
-// parked blobs on their providers before it returns. A release left when it
-// passes runs in the background.
-var releaseWaitLimit = 10 * time.Second
-
-// ReleaseNow waits, best effort and within releaseWaitLimit, for the queue's
-// workers to run the releases of digests in space that are due now: a sync
-// no-op on each blob's subject runs once the due tasks before it, the release
-// among them, have run. A release not yet due, as one a commit queued after
-// its reader grace, stays for its time.
+// ReleaseNow waits, best effort and within spacequeuelib.ReleaseWaitLimit,
+// for the queue's workers to run the releases of digests, blobs in space,
+// that are due now: a sync no-op on each subject runs once the due tasks
+// before it, the release among them, have run. A release not yet due, as one
+// a commit queued after its reader grace, stays for its time.
 func (q *Queue) ReleaseNow(ctx context.Context, space did.DID, digests []multihash.Multihash) {
 	if len(digests) == 0 {
 		return
 	}
-	expires := time.Now().Add(releaseWaitLimit)
+	expires := time.Now().Add(spacequeuelib.ReleaseWaitLimit)
 	for _, d := range digests {
-		if err := q.Flush(ctx, Subject(space, d), expires); err != nil {
+		if err := q.Flush(ctx, spacequeuelib.Subject(space, d), expires); err != nil {
 			return // the rest run in the background
 		}
 	}
 }
 
-// Flush runs the queue's no-op on subject, which waits for the due
+// Flush runs the queue's no-op on subject, a blob's, which waits for the due
 // tasks before it to run on the queue's workers, until expires.
 func (q *Queue) Flush(ctx context.Context, subject string, expires time.Time) error {
 	ctx, cancel := context.WithDeadline(ctx, expires)
 	defer cancel()
-	_, err := q.tasks.Run(ctx, taskrunner.Spec{Queue: Name, Subject: subject, Action: releaseFlush, Expires: &expires})
+	_, err := q.tasks.Run(ctx, taskrunner.Spec{Queue: Name, Subject: subject, Action: spacequeuelib.FlushAction, Expires: &expires})
 	return err
 }
 
-// DrainSpace runs a space's pending releases now, whatever their
+// DrainSpace runs a space's blobs' pending releases now, whatever their
 // grace: DeleteBucket calls it before asking hilt to delete the space, which
 // refuses while blobs remain registered. No reader grace is owed — the bucket
 // is provably empty at that point and its deletion is the operator's explicit
@@ -487,14 +433,14 @@ func (q *Queue) Flush(ctx context.Context, subject string, expires time.Time) er
 // as one a conclude in flight defers does, fails the delete for the client to
 // retry.
 func (q *Queue) DrainSpace(ctx context.Context, space did.DID) error {
-	due, err := q.tasks.Expedite(ctx, Name, SpaceSubjects(space), ReleaseAction)
+	due, err := q.tasks.Expedite(ctx, Name, spacequeuelib.SpaceSubjects(space), spacequeuelib.ReleaseAction)
 	if err != nil {
 		return fmt.Errorf("expedite the space's releases: %w", err)
 	}
 	if len(due) == 0 {
 		return nil
 	}
-	expires := time.Now().Add(releaseDrainTimeout)
+	expires := time.Now().Add(spacequeuelib.ReleaseDrainTimeout)
 	subjects := make([]string, 0, len(due))
 	for subject := range due {
 		subjects = append(subjects, subject)
@@ -505,7 +451,7 @@ func (q *Queue) DrainSpace(ctx context.Context, space did.DID) error {
 			return fmt.Errorf("release the space's blobs: %w", err)
 		}
 	}
-	left, err := q.tasks.Pending(ctx, Name, subjects, taskrunner.WithActions(ReleaseAction))
+	left, err := q.tasks.Pending(ctx, Name, subjects, taskrunner.WithActions(spacequeuelib.ReleaseAction))
 	if err != nil {
 		return fmt.Errorf("check the space's releases: %w", err)
 	}
@@ -515,39 +461,20 @@ func (q *Queue) DrainSpace(ctx context.Context, space did.DID) error {
 	return nil
 }
 
-// releaseDrainTimeout is how long a bucket delete waits for its space's
-// releases to finish before it fails, for the client to retry.
-const releaseDrainTimeout = 30 * time.Second
-
 // Add runs a queue-space-shard.add for a blob of a write to bucket in
 // space, and returns the reference it took. sb is the blob's stream, for the
 // streamed and part modes; when the space already held the blob, the stream's
 // allocation is given up. release is the authority an expiry of the
 // reference releases the blob with.
+//
+// A failed add may have taken its reference and sent its blob's conclude
+// (runAdd): the reference is dropped now rather than at its deadline, so the
+// blob is released at once, whatever the provider holds of it.
 func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest multihash.Multihash, size int64, mode string, sb *uploader.StreamedBlob, release ReleaseTask) (taskrunner.TaskID, error) {
-	var buf bytes.Buffer
-	if err := (&AddTask{Mode: mode, Bucket: bucket, Size: size, Release: release}).MarshalCBOR(&buf); err != nil {
-		return uuid.Nil, fmt.Errorf("encode add: %w", err)
-	}
 	if sb != nil {
 		ctx = context.WithValue(ctx, addStreamKey{}, sb)
 	}
-	expires := time.Now().Add(q.addWait)
-	out, err := q.tasks.Run(ctx, taskrunner.Spec{
-		Queue:   Name,
-		Subject: Subject(space, digest),
-		Action:  AddAction,
-		Args:    buf.Bytes(),
-		Expires: &expires,
-	})
-	switch {
-	case errors.Is(err, taskrunner.ErrExpired):
-		// A release of the blob ran, or waited to retry, past the limit.
-		return uuid.Nil, ErrBusy
-	case err != nil:
-		return uuid.Nil, err
-	}
-	res, err := decodeAddResult(out)
+	res, err := q.add(ctx, space, bucket, digest, size, mode, release)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -557,12 +484,43 @@ func (q *Queue) Add(ctx context.Context, space did.DID, bucket string, digest mu
 	return res.ref, nil
 }
 
-// runAdd is queue-space-shard.add: it makes the write's blob durable for the
-// space and takes the write's pending reference to it, due to expire at
-// pendingRefTTL. The reference and its expiry commit with the task; the
-// blob's rows are recorded as the steps that make them true finish.
+// add runs the add task and decodes its result.
+func (q *Queue) add(ctx context.Context, space did.DID, bucket string, digest multihash.Multihash, size int64, mode string, release ReleaseTask) (addResult, error) {
+	var buf bytes.Buffer
+	if err := (&AddTask{Mode: mode, Bucket: bucket, Size: size, Release: release}).MarshalCBOR(&buf); err != nil {
+		return addResult{}, fmt.Errorf("encode add: %w", err)
+	}
+	expires := time.Now().Add(q.addWait)
+	id, out, err := q.tasks.RunTask(ctx, taskrunner.Spec{
+		Queue:   Name,
+		Subject: spacequeuelib.Subject(space, digest),
+		Action:  spacequeuelib.AddAction,
+		Args:    buf.Bytes(),
+		Expires: &expires,
+	})
+	if err != nil {
+		q.DropRefsNow(ctx, space, []taskrunner.TaskID{id}, []multihash.Multihash{digest})
+		if errors.Is(err, taskrunner.ErrExpired) {
+			// A release of the blob ran, or waited to retry, past the limit.
+			return addResult{}, spacequeuelib.ErrBusy
+		}
+		return addResult{}, err
+	}
+	return decodeAddResult(out)
+}
+
+// runAdd is queue-space-shard.add: it takes the write's pending reference to
+// the blob (spacequeuelib.TakePendingRef), and makes the blob durable for
+// the space. Every row goes through the task's writes. A streamed blob's
+// conclude is an effect nothing but this task's rows would ever clean up,
+// so the reference, its expiry and the intent that says the blob may be on
+// the network commit first, at a checkpoint (addConclude): an add that then
+// fails, or a crash in it, leaves a reference its expiry drops, and the
+// release that follows removes whatever the provider holds of the blob,
+// with the write's authority. A part's stream is parked before the add runs
+// and a copy sends nothing, so their rows all commit with the task.
 func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
-	space, digest, err := ParseSubject(t.Subject)
+	space, digest, err := spacequeuelib.ParseSubject(t.Subject)
 	if err != nil {
 		return nil, taskrunner.Permanent(err)
 	}
@@ -575,52 +533,34 @@ func (q *Queue) runAdd(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Ta
 		// The caller that held the stream has gone.
 		return nil, taskrunner.Permanent(fmt.Errorf("add of %x: no stream", digest))
 	}
-	reused, err := q.addUse(ctx, space, digest, args, sb)
-	if err != nil {
+	if err := spacequeuelib.TakePendingRef(ctx, ex, t, space, digest, &args.Release); err != nil {
 		return nil, err
 	}
-	var release bytes.Buffer
-	if err := args.Release.MarshalCBOR(&release); err != nil {
-		return nil, fmt.Errorf("encode expiry: %w", err)
-	}
-	deadline := time.Now().Add(pendingRefTTL)
-	expire, err := ex.Submit(ctx, taskrunner.Spec{
-		Queue:     Name,
-		Subject:   t.Subject,
-		Action:    ExpireAction,
-		Args:      release.Bytes(),
-		NotBefore: &deadline,
-	})
+	reused, err := q.addUse(ctx, ex, space, digest, args, sb)
 	if err != nil {
-		return nil, err
-	}
-	st := registry.PendingRef(t.ID, expire, space, digest, deadline)
-	if err := ex.Write(ctx, st.SQL, st.Args...); err != nil {
 		return nil, err
 	}
 	return addResult{ref: t.ID, reused: reused}.encode(), nil
 }
 
-// addUse makes the blob durable for the space as the mode says, recording its
+// addUse makes the blob durable for the space as the mode says, listing its
 // rows, and reports whether the space held it already.
-func (q *Queue) addUse(ctx context.Context, space did.DID, digest multihash.Multihash, args AddTask, sb *uploader.StreamedBlob) (bool, error) {
+func (q *Queue) addUse(ctx context.Context, ex *taskrunner.Exec, space did.DID, digest multihash.Multihash, args AddTask, sb *uploader.StreamedBlob) (bool, error) {
 	if loc, err := q.locations.GetLocation(ctx, space, digest); err == nil && loc != nil {
 		// Accepted for the space: the blob is reused. A copy's source
 		// already has its intent.
 		if args.Mode == Copy {
 			return true, nil
 		}
-		if err := q.putIntent(ctx, space, digest, args, registry.IntentAccepted); err != nil {
+		if err := spacequeuelib.Write(ctx, ex, registry.IntentPut(spacequeuelib.Intent(space, digest, args.Bucket, args.Size, registry.IntentAccepted))); err != nil {
 			return false, err
 		}
 		if args.Mode == Part {
 			// A located blob has no use for a park. One is still here when
 			// another write accepted the same bytes while a part's park
-			// stood; the upload's accept drops it otherwise, so a failure
-			// here is logged.
-			if err := q.parks.DeletePark(ctx, space, digest); err != nil {
-				q.logger.Warn("drop stale park row failed; the upload's accept will retry",
-					zap.Stringer("space", space), zap.Error(err))
+			// stood.
+			if err := spacequeuelib.Write(ctx, ex, registry.ParkDeleted(space, digest)); err != nil {
+				return false, err
 			}
 		}
 		return true, nil
@@ -631,19 +571,20 @@ func (q *Queue) addUse(ctx context.Context, space did.DID, digest multihash.Mult
 	case Copy:
 		return false, ErrBlobGone
 	case Part:
-		return q.addPark(ctx, space, digest, args, *sb)
+		return q.addPark(ctx, ex, space, digest, args, *sb)
 	case Streamed:
-		return false, q.addConclude(ctx, space, digest, args, *sb)
+		return false, q.addConclude(ctx, ex, space, digest, args, *sb)
 	}
 	return false, taskrunner.Permanent(fmt.Errorf("add mode %q", args.Mode))
 }
 
-// addPark records the park a part blob's stream left on its provider, traced
+// addPark lists the park a part blob's stream left on its provider, traced
 // as a blob.park span, unless the space has the blob parked already: that
-// park stands, and the stream is surplus.
-func (q *Queue) addPark(ctx context.Context, space did.DID, digest multihash.Multihash, args AddTask, sb uploader.StreamedBlob) (_ bool, err error) {
+// park stands, and the stream is surplus. The add runs under the blob's
+// subject, so no other write parks the same bytes for the space meanwhile.
+func (q *Queue) addPark(ctx context.Context, ex *taskrunner.Exec, space did.DID, digest multihash.Multihash, args AddTask, sb uploader.StreamedBlob) (_ bool, err error) {
 	if _, err := q.parks.GetPark(ctx, space, digest); err == nil {
-		return true, q.putIntent(ctx, space, digest, args, registry.IntentParked)
+		return true, spacequeuelib.Write(ctx, ex, registry.IntentPut(spacequeuelib.Intent(space, digest, args.Bucket, args.Size, registry.IntentParked)))
 	} else if !errors.Is(err, registry.ErrNotFound) {
 		return false, fmt.Errorf("lookup park: %w", err)
 	}
@@ -653,71 +594,59 @@ func (q *Queue) addPark(ctx context.Context, space did.DID, digest multihash.Mul
 	)
 	defer func() { tracing.End(span, err) }()
 	parked := sb.Parked(digest)
-	recorded, err := q.parks.PutPark(ctx, registry.BlobPark{
-		Space:         space,
-		Digest:        digest,
-		AddTask:       parked.AddTask.Bytes(),
-		AcceptTask:    parked.AcceptTask.Bytes(),
-		PutInvocation: parked.PutInvocation,
-		Size:          parked.Size,
-	})
-	if err != nil {
-		return false, fmt.Errorf("record park: %w", err)
-	}
-	// Not recorded: a write in another instance parked the same bytes for
-	// the space first; its park stands.
-	return !recorded, q.putIntent(ctx, space, digest, args, registry.IntentParked)
+	return false, spacequeuelib.Write(ctx, ex,
+		registry.ParkPut(registry.BlobPark{
+			Space:         space,
+			Digest:        digest,
+			AddTask:       parked.AddTask.Bytes(),
+			AcceptTask:    parked.AcceptTask.Bytes(),
+			PutInvocation: parked.PutInvocation,
+			Size:          parked.Size,
+		}),
+		registry.IntentPut(spacequeuelib.Intent(space, digest, args.Bucket, args.Size, registry.IntentParked)),
+	)
 }
 
 // addConclude accepts an object blob that went to its provider as the body
-// arrived, traced as a blob.upload span, and records its location.
-func (q *Queue) addConclude(ctx context.Context, space did.DID, digest multihash.Multihash, args AddTask, sb uploader.StreamedBlob) (err error) {
+// arrived, traced as a blob.upload span, and lists its location. The intent
+// that says the blob may be on the network commits, with the write's
+// reference and its expiry, before the conclude is sent (runAdd): a conclude
+// the upload service accepts whose answer is then lost leaves a blob only
+// those rows would ever release.
+func (q *Queue) addConclude(ctx context.Context, ex *taskrunner.Exec, space did.DID, digest multihash.Multihash, args AddTask, sb uploader.StreamedBlob) (err error) {
 	ctx, span := tracing.Start(ctx, "blob.upload",
 		attribute.String("ingot.blob.result", "streamed"),
 		attribute.Int64("ingot.blob.bytes", sb.Size),
 	)
 	defer func() { tracing.End(span, err) }()
-	// The blob may be accepted from here on.
-	if err := q.putIntent(ctx, space, digest, args, registry.IntentUploading); err != nil {
+	if err := spacequeuelib.Write(ctx, ex, registry.IntentPut(spacequeuelib.Intent(space, digest, args.Bucket, args.Size, registry.IntentUploading))); err != nil {
+		return err
+	}
+	if err := ex.Checkpoint(ctx); err != nil {
 		return err
 	}
 	locations, err := q.streaming.ConcludeBlobs(ctx, space, []uploader.UploadedBlob{sb.Parked(digest)})
-	// An acceptance that came back is recorded before any error is acted on,
-	// as a part's accept does: the upload service ran the accept whether or not
-	// the batch then failed.
-	if len(locations) == 1 && locations[0] != nil {
-		if rerr := q.recordAccepted(ctx, space, digest, *locations[0]); rerr != nil {
-			return errors.Join(err, rerr)
-		}
-	}
 	if err != nil {
+		// An acceptance that came back with the error is not recorded: the
+		// failed add's reference expires, and its release removes the blob
+		// from the provider whether or not the accept landed.
 		return fmt.Errorf("conclude streamed blob: %w", err)
 	}
 	if len(locations) != 1 || locations[0] == nil {
 		return fmt.Errorf("conclude streamed blob %x: no location", digest)
 	}
-	return nil
-}
-
-// putIntent records the space's upload intent for the blob in state.
-func (q *Queue) putIntent(ctx context.Context, space did.DID, digest multihash.Multihash, args AddTask, state string) error {
-	if err := q.intents.PutIntent(ctx, registry.UploadIntent{
-		Space:  space,
-		Digest: digest,
-		Size:   args.Size,
-		State:  state,
-		Bucket: args.Bucket,
-	}); err != nil {
-		return fmt.Errorf("record intent: %w", err)
-	}
-	return nil
+	return spacequeuelib.Write(ctx, ex, registry.StreamedBlobAccepted(space, digest, registry.BlobLocation{
+		Provider: locations[0].Provider,
+		URL:      locations[0].URL,
+		Size:     locations[0].Size,
+	})...)
 }
 
 // runExpire is queue-space-shard.expire: it drops the pending reference whose
 // expiry it is, unless the write has taken it over since, and queues the
 // blob's release, due at once, if nothing else in the space references it.
 func (q *Queue) runExpire(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
-	space, digest, err := ParseSubject(t.Subject)
+	space, digest, err := spacequeuelib.ParseSubject(t.Subject)
 	if err != nil {
 		return nil, taskrunner.Permanent(err)
 	}
@@ -745,7 +674,7 @@ func (q *Queue) runExpire(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 	if n > 0 {
 		return nil, nil
 	}
-	spec, err := args.Spec(space, digest, registry.DueNow())
+	spec, err := ReleaseSpec(space, digest, registry.DueNow(), args)
 	if err != nil {
 		return nil, err
 	}
@@ -774,21 +703,6 @@ func (q *Queue) DropRefsNow(ctx context.Context, space did.DID, refs []taskrunne
 	q.ReleaseNow(ctx, space, digests)
 }
 
-// defaultConcludeTimeout bounds one blob's conclude. The Forge client sets no
-// timeout of its own, so without it a conclude whose answer never came would
-// hold the blob's subject for good. A conclude that runs out fails the task,
-// and the retry concludes it again, which the upload service treats as a
-// repeat.
-const defaultConcludeTimeout = 2 * time.Minute
-
-// acceptRetry retries a failed accept with no attempt limit: nothing else
-// queues the accept again once the client has sent its last part, and a part
-// left parked is lost when the provider expires its allocation. The retries
-// end when the conclude succeeds, when the provider says the allocation is
-// gone, or when the blob's park or references go, as an abort's release
-// takes them.
-var acceptRetry = taskrunner.RetryPolicy{First: 5 * time.Second, Max: 5 * time.Minute, Multiplier: 2}
-
 // runAccept is queue-space-shard.accept: it concludes the blob its
 // subject names, if it is still parked, and marks accepted, with its commit,
 // the parts of the space's open sessions it completes. A blob already located
@@ -803,9 +717,11 @@ var acceptRetry = taskrunner.RetryPolicy{First: 5 * time.Second, Max: 5 * time.M
 // outside its commit, and fails for good. Its parts stay parked with no park
 // behind them: Complete refuses them with ErrInvalidPart, and the part
 // uploaded again parks its own allocation. The blob's intent stays for the
-// release that follows.
+// release that follows. Any other failure is retried
+// (spacequeuelib.AcceptRetry), until the conclude succeeds or the blob's
+// park or references go, as an abort's release takes them.
 func (q *Queue) runAccept(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) (_ []byte, err error) {
-	space, digest, err := ParseSubject(t.Subject)
+	space, digest, err := spacequeuelib.ParseSubject(t.Subject)
 	if err != nil {
 		return nil, taskrunner.Permanent(err)
 	}
@@ -841,11 +757,14 @@ func (q *Queue) runAccept(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 		if errors.Is(err, uploader.ErrAllocationGone) {
 			// Only the park this attempt concluded: were the attempt to
 			// outlive its lease, a part uploaded again meanwhile has parked
-			// another allocation, which stays.
-			if derr := q.parks.DeleteParkOf(ctx, space, digest, park.AddTask); derr != nil {
-				// The park still stands, so the retry gets the same answer
-				// and drops it then.
-				return nil, fmt.Errorf("conclude blob: %w; drop its park: %w", err, derr)
+			// another allocation, which stays. The task fails, so the drop
+			// commits at a checkpoint; one that fails runs the task again,
+			// which gets the same answer and drops the park then.
+			if werr := spacequeuelib.Write(ctx, ex, registry.ParkOfDeleted(space, digest, park.AddTask)); werr != nil {
+				return nil, werr
+			}
+			if cerr := ex.Checkpoint(ctx); cerr != nil {
+				return nil, cerr
 			}
 			q.logger.Warn("parked blob lost: its provider no longer holds the allocation; its parts must be uploaded again",
 				zap.Stringer("space", space), zap.String("digest", hex.EncodeToString(digest)), zap.Error(err))
@@ -890,32 +809,6 @@ func parkedBlob(digest multihash.Multihash, park *registry.BlobPark) (uploader.U
 		AcceptTask:    acceptTask,
 		PutInvocation: park.PutInvocation,
 	}, nil
-}
-
-// recordAccepted persists an accepted blob's location and marks its intent.
-// The location is the proof eviction requires that the provider holds the
-// blob, and where reads go once the local copy is gone.
-//
-// The location is written first, so a failure between the two writes leaves
-// the intent in its earlier state with a location row, never accepted
-// without one. An intent left uploading counts as a stalled upload, and a
-// release of it, if one runs, finds the location and removes the blob from
-// the provider. An accepted intent with no location is neither evictable nor
-// counted as stalled.
-func (q *Queue) recordAccepted(ctx context.Context, space did.DID, digest multihash.Multihash, loc uploader.BlobLocation) error {
-	if err := q.locations.PutLocation(ctx, registry.BlobLocation{
-		Space:    space,
-		Digest:   digest,
-		Provider: loc.Provider,
-		URL:      loc.URL,
-		Size:     loc.Size,
-	}); err != nil {
-		return fmt.Errorf("record location: %w", err)
-	}
-	if err := q.intents.SetIntentState(ctx, space, digest, registry.IntentAccepted); err != nil {
-		return fmt.Errorf("mark accepted: %w", err)
-	}
-	return nil
 }
 
 // abandon gives up a streamed upload whose blob the space holds

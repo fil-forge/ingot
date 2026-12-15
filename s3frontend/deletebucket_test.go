@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	cmds3 "github.com/fil-forge/libforge/commands/s3"
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fil-forge/ingot/blockstore"
+	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/bucketauthority"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/internal/testfakes"
@@ -30,12 +32,13 @@ import (
 // it: it lists one shipped segment digest, and once that digest is released
 // every catalog block it served is gone, as it is when the network copy is
 // removed and the quiesced store no longer serves local reads. A retired
-// segment's digest, if set, goes through ReleaseRetiredSegments.
+// segment's digest, if set, goes through ReleaseRetiredSegments. Each is
+// listed as stored as its stripe, when that is set.
 type releasableLog struct {
 	blockstore.Log
-	segment  multihash.Multihash
-	retired  multihash.Multihash
-	released atomic.Bool
+	segment, segmentStripe multihash.Multihash
+	retired, retiredStripe multihash.Multihash
+	released               atomic.Bool
 }
 
 func (l *releasableLog) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
@@ -47,15 +50,15 @@ func (l *releasableLog) Get(ctx context.Context, c cid.Cid) (block.Block, error)
 
 func (l *releasableLog) QuiesceBucketLog(context.Context, string) error { return nil }
 
-func (l *releasableLog) ReleaseRetiredSegments(_ context.Context, _ string, release func(multihash.Multihash) error) error {
+func (l *releasableLog) ReleaseRetiredSegments(_ context.Context, _ string, release func(blockstore.SegmentBlob) error) error {
 	if l.retired == nil {
 		return nil
 	}
-	return release(l.retired)
+	return release(blockstore.SegmentBlob{Digest: l.retired, Stripe: l.retiredStripe})
 }
 
-func (l *releasableLog) ShippedSegmentDigests(context.Context, string) ([]multihash.Multihash, error) {
-	return []multihash.Multihash{l.segment}, nil
+func (l *releasableLog) ShippedSegmentBlobs(context.Context, string) ([]blockstore.SegmentBlob, error) {
+	return []blockstore.SegmentBlob{{Digest: l.segment, Stripe: l.segmentStripe}}, nil
 }
 
 // catalogRemover releases the log's segments when asked to, and records which
@@ -68,9 +71,20 @@ type catalogRemover struct {
 	mu                 sync.Mutex
 	releasedUnderARoot bool
 	releasedRetired    bool
+	// removed is every digest it was asked to remove, in order.
+	removed []multihash.Multihash
+}
+
+func (r *catalogRemover) removedBlobs() []multihash.Multihash {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]multihash.Multihash(nil), r.removed...)
 }
 
 func (r *catalogRemover) RemoveBlob(ctx context.Context, _ did.DID, d multihash.Multihash) error {
+	r.mu.Lock()
+	r.removed = append(r.removed, d)
+	r.mu.Unlock()
 	shipped, retired := string(d) == string(r.log.segment), string(d) == string(r.log.retired)
 	if !shipped && !retired {
 		return nil
@@ -241,6 +255,89 @@ func TestDeleteBucket_OnlyARefusalReopens(t *testing.T) {
 	}
 }
 
+// takingSessions is a multipart store whose session listing, the last read a
+// delete makes before it empties the root, hands the delete's lease to another
+// consumer.
+type takingSessions struct {
+	registry.MultipartStore
+	once sync.Once
+	take func()
+}
+
+func (s *takingSessions) ListSessions(ctx context.Context, bucket string, space did.DID) ([]registry.MultipartSession, error) {
+	s.once.Do(s.take)
+	return s.MultipartStore.ListSessions(ctx, bucket, space)
+}
+
+// TestADeleteWhoseLeaseGoesBeforeTheRootCheckpointChangesNothing: a delete
+// that loses its lease before the checkpoint that empties the root lands
+// nothing: the root and the bucket's journaled blocks stay, and no segment is
+// released, since the release waits on that checkpoint.
+func TestADeleteWhoseLeaseGoesBeforeTheRootCheckpointChangesNothing(t *testing.T) {
+	var (
+		b   *Backend
+		mem *testStore
+		log *releasableLog
+	)
+	b, mem, _, _ = newJournalingBackend(t, func(d *Deps) {
+		log = &releasableLog{Log: d.Log, segment: digestOf(t, []byte("catalog segment"))}
+		d.Log = log
+		d.Remover = &catalogRemover{log: log, reg: d.Registry}
+		d.Multipart = &takingSessions{MultipartStore: d.Multipart, take: func() { takeBucketLease(t, mem, mem.bk()) }}
+	})
+	ctx := context.WithValue(context.Background(), reqscope.RequestKey(), cmds3.Request{})
+
+	// The bucket held an object and is empty again: its root names an empty
+	// tree, and the ship waits on the test, so the PUT's and DELETE's
+	// blocks stay journaled.
+	putObj(t, b, "obj", []byte("written then deleted"))
+	deleteObj(t, b, "obj")
+	before, err := mem.Get(ctx, "bk")
+	require.NoError(t, err, "bucket before the delete")
+	require.True(t, before.Root.Defined(), "bucket root before the delete = %v, want a defined root", before)
+	js, err := mem.CatalogJournalStats(ctx)
+	require.NoError(t, err, "journal before the delete")
+	require.NotZero(t, js.Blocks, "journal before the delete holds no rows; the test proves nothing")
+
+	// The caller keeps waiting for the lease to run the task again; the
+	// deadline ends that.
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err = b.buckets.Delete(wait, before.Space, "bk")
+	requireWaitEnded(t, err, "a delete whose lease was taken over")
+
+	after, err := mem.Get(ctx, "bk")
+	require.NoError(t, err, "the bucket after a delete whose checkpoint never landed")
+	require.Equal(t, before.Root, after.Root, "root after a delete whose checkpoint never landed")
+	js, err = mem.CatalogJournalStats(ctx)
+	require.NoError(t, err, "journal after the delete")
+	require.NotZero(t, js.Blocks, "journal after a delete whose checkpoint never landed")
+	require.False(t, log.released.Load(), "a catalog segment was released by a delete whose root checkpoint never landed")
+}
+
+// TestADeleteWhoseLeaseGoesDuringTheLogRemovalKeepsTheRow: a delete that
+// loses its lease while it removes the bucket's log, with the space gone from
+// Hilt, never commits the write that drops the row. The row stays for the run
+// again to finish.
+func TestADeleteWhoseLeaseGoesDuringTheLogRemovalKeepsTheRow(t *testing.T) {
+	var (
+		b   *Backend
+		mem *testStore
+	)
+	log := &takingLog{take: func() { takeBucketLease(t, mem, mem.bk()) }}
+	b, mem = newDeferredBackend(t, testfakes.NopUploader{}, func(d *Deps) {
+		log.Log = d.Log
+		d.Log = log
+	})
+	ctx := context.WithValue(context.Background(), reqscope.RequestKey(), cmds3.Request{})
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err := b.buckets.Delete(wait, mem.bk(), "bk")
+	requireWaitEnded(t, err, "a delete whose lease was taken over")
+	_, err = mem.Get(ctx, "bk")
+	require.NoError(t, err, "the bucket row after a delete whose commit never landed")
+}
+
 // nameHeldLog is a catalog log that records, for each bucket log it removes,
 // whether the bucket's row still held the name.
 type nameHeldLog struct {
@@ -277,4 +374,113 @@ func TestDeleteBucketRemovesItsLogWhileHoldingTheName(t *testing.T) {
 	log.mu.Unlock()
 	require.True(t, removed, "the delete never removed the bucket's log")
 	require.True(t, held, "the delete removed the bucket's log after giving its name up")
+}
+
+// catalogRemovals is what a DeleteBucket asked the upload service to remove
+// of a bucket's catalog, in order: stripes by S and blobs by digest.
+type catalogRemovals struct {
+	stripes []cid.Cid
+	blobs   []multihash.Multihash
+}
+
+// anyCatalogLog lists a retired and a shipped segment's CAR, each stored as
+// a stripe when striped is set and as a blob otherwise.
+func anyCatalogLog(t *testing.T, striped bool) *releasableLog {
+	t.Helper()
+	log := &releasableLog{
+		segment: digestOf(t, []byte("any segment")),
+		retired: digestOf(t, []byte("any retired segment")),
+	}
+	if striped {
+		log.segmentStripe = digestOf(t, []byte("any segment stripe"))
+		log.retiredStripe = digestOf(t, []byte("any retired segment stripe"))
+	}
+	return log
+}
+
+// deleteBucketWithCatalog deletes the bucket of a backend whose region codes
+// and whose catalog log is log, and returns what the delete removed. mods
+// change the backend's deps.
+func deleteBucketWithCatalog(t *testing.T, log *releasableLog, mods ...func(*Deps)) (catalogRemovals, error) {
+	t.Helper()
+	var rm *catalogRemover
+	b, _, nodes := newStripeBackend(t, append([]func(*Deps){func(d *Deps) {
+		log.Log = d.Log
+		d.Log = log
+		rm = &catalogRemover{log: log, reg: d.Registry}
+		d.Remover = rm
+	}}, mods...)...)
+	ctx := context.WithValue(context.Background(), reqscope.RequestKey(), cmds3.Request{})
+
+	err := b.DeleteBucket(ctx, "bk")
+
+	return catalogRemovals{stripes: nodes.removedStripes(), blobs: rm.removedBlobs()}, err
+}
+
+// notCoding turns a stripe backend into one whose region does not code, with
+// its stripe uploader still wired.
+func notCoding(d *Deps) { d.StripeK, d.StripeM = 0, 0 }
+
+func TestDeleteBucketSendsOnlyStripeRemoveForACatalogBlobStoredAsAStripe(t *testing.T) {
+	log := anyCatalogLog(t, true)
+
+	removed, err := deleteBucketWithCatalog(t, log)
+
+	require.NoError(t, err)
+	require.Equal(t, catalogRemovals{
+		stripes: []cid.Cid{msbucket.StripeLink(log.retiredStripe), msbucket.StripeLink(log.segmentStripe)},
+	}, removed)
+}
+
+func TestDeleteBucketSendsOnlyBlobRemoveForACatalogBlobStoredAsABlob(t *testing.T) {
+	log := anyCatalogLog(t, false)
+
+	removed, err := deleteBucketWithCatalog(t, log)
+
+	require.NoError(t, err)
+	require.Equal(t, catalogRemovals{blobs: []multihash.Multihash{log.retired, log.segment}}, removed)
+}
+
+func TestDeleteBucketInARegionThatDoesNotCodeRemovesTheStripesItsCatalogIsStoredAs(t *testing.T) {
+	log := anyCatalogLog(t, true)
+
+	removed, err := deleteBucketWithCatalog(t, log, notCoding)
+
+	require.NoError(t, err)
+	require.Equal(t, catalogRemovals{
+		stripes: []cid.Cid{msbucket.StripeLink(log.retiredStripe), msbucket.StripeLink(log.segmentStripe)},
+	}, removed)
+}
+
+func TestDeleteBucketFailsOnACatalogBlobStoredAsAStripeWithNoStripeRemoverWired(t *testing.T) {
+	log := anyCatalogLog(t, true)
+
+	removed, err := deleteBucketWithCatalog(t, log, notCoding, func(d *Deps) { d.Stripes = nil })
+
+	require.ErrorContains(t, err, "no stripe remover")
+	require.Equal(t, catalogRemovals{}, removed)
+}
+
+// pieceDeletes records the stripes whose piece rows a delete forgets.
+type pieceDeletes struct {
+	registry.StripeStore
+	stripes []multihash.Multihash
+}
+
+func (p *pieceDeletes) DeleteStripePieces(ctx context.Context, space did.DID, stripe multihash.Multihash) error {
+	p.stripes = append(p.stripes, stripe)
+	return p.StripeStore.DeleteStripePieces(ctx, space, stripe)
+}
+
+func TestDeleteBucketForgetsThePiecesOfEachCatalogStripeItRemoves(t *testing.T) {
+	log := anyCatalogLog(t, true)
+	deletes := &pieceDeletes{}
+
+	_, err := deleteBucketWithCatalog(t, log, func(d *Deps) {
+		deletes.StripeStore = d.Pieces
+		d.Pieces = deletes
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, []multihash.Multihash{log.retiredStripe, log.segmentStripe}, deletes.stripes)
 }

@@ -39,7 +39,7 @@ const awsCLIImage = "amazon/aws-cli:2.36.44"
 // the uploaded bytes come back byte-exact, HEAD reports a 3-part ETag, and
 // the object carries the full-object checksum the CLI declared.
 func TestForgeAWSCLI(t *testing.T) {
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 	ctx := t.Context()
 	accessKey, secretKey := hiltProvisionTenant(t, ctx, s, "awscli")
 

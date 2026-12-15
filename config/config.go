@@ -12,11 +12,13 @@ import (
 	"time"
 
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
+	"github.com/fil-forge/libforge/erasure"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/filecoin-project/go-fee/aesstream"
 	"github.com/spf13/viper"
 	"go.uber.org/multierr"
 
+	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/internal/cors"
 )
@@ -38,6 +40,14 @@ type Config struct {
 	// coarsely split into ≤ max blobs. Validate rejects values whose envelope
 	// a default-configured piri would refuse, and values under MinMaxBlobSize.
 	MaxBlobSize int64 `mapstructure:"max_blob_size" yaml:"max_blob_size"`
+	// StripeK and StripeM are the region's scheme setting: the Reed-Solomon
+	// data and parity piece counts. Set, the region codes: it stores bodies
+	// as erasure coding stripes through /stripe/add in place of /blob/add,
+	// coded when a stripe chunk is 5 MiB or more and as three full copies
+	// otherwise. Both 0 (the default), bodies are stored as blobs. Validate wants both or neither, at most 256 pieces,
+	// and a max_blob_size of 5 MiB or more, so that a copy fits one blob.
+	StripeK int `mapstructure:"stripe_k" yaml:"stripe_k"`
+	StripeM int `mapstructure:"stripe_m" yaml:"stripe_m"`
 
 	// MultipartRehashBudget bounds the bytes CompleteMultipartUpload re-reads
 	// to hash non-final parts that were hashed at a wrong assumed offset
@@ -75,6 +85,16 @@ type Config struct {
 	// ReadCacheBytes bounds the in-memory block cache fronting the
 	// network-backed read tier. 0 -> default (256 MiB); negative -> disabled.
 	ReadCacheBytes int64 `mapstructure:"read_cache_bytes" yaml:"read_cache_bytes"`
+	// BlobMaxIdleConnsPerHost is how many idle connections the blob client
+	// keeps to each host, that is to each storage provider's hostname, for
+	// later transfers to reuse instead of opening a new TCP connection and
+	// TLS session (Go's http.Transport.MaxIdleConnsPerHost). The blob PUTs
+	// and the retrieval GETs share the client and its idle connections. A
+	// transfer beyond the limit closes its connection when it finishes; it
+	// does not limit concurrent transfers. Set it near the peak number of
+	// concurrent PUTs and GETs to one host. 0 -> default (blobhttp.DefaultMaxIdleConnsPerHost, 32);
+	// negative is an error.
+	BlobMaxIdleConnsPerHost int `mapstructure:"blob_max_idle_conns_per_host" yaml:"blob_max_idle_conns_per_host"`
 	// UploadServiceURL / UploadServiceDID address the Forge upload service
 	// (sprue): the control-plane peer ingot invokes /blob/add, /ucan/conclude,
 	// and /index/add against as a guppy-style edge client.
@@ -173,6 +193,13 @@ type Config struct {
 	// cached. Empty →
 	// default 24h; under 1h is an error.
 	LocalBlobOrphanAge string `mapstructure:"local_blob_orphan_age" yaml:"local_blob_orphan_age"`
+	// ReadFirstByteTimeout is how long a storage node may take to send the
+	// first byte of a read, and ReadStallTimeout how long it may then pause
+	// (Go duration strings), before the read moves on to the blob's or
+	// piece's next location and the node is skipped for the rest of the
+	// request. Empty → 5s and 15s.
+	ReadFirstByteTimeout string `mapstructure:"read_first_byte_timeout" yaml:"read_first_byte_timeout"`
+	ReadStallTimeout     string `mapstructure:"read_stall_timeout" yaml:"read_stall_timeout"`
 	// CacheWrites moves each body's local copy into the cache once the
 	// provider has accepted it, so a read soon after a write is served from
 	// local disk. false drops the copy at once: local disk then holds only
@@ -197,9 +224,9 @@ type Config struct {
 	RegionKey RegionKeyConfig `mapstructure:"regionkey" yaml:"regionkey"`
 
 	// TenantKey configures resolution of the tenant wrap key (tenantkey): the
-	// X25519 key, published in each tenant's did:plc document, that every
-	// stored object is encrypted to as the FEE tenant recipient. Required:
-	// writes fail without a recipient.
+	// key (X25519, or hybrid MLKEM1024-P384), published in each tenant's
+	// did:plc document, that every stored object is encrypted to as the FEE
+	// tenant recipient. Required: writes fail without a recipient.
 	TenantKey TenantKeyConfig `mapstructure:"tenantkey" yaml:"tenantkey"`
 
 	// Encryption sets which bucket encryption modes a tenant may select
@@ -322,6 +349,10 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 		DataDir:     c.DataDir,
 		Region:      c.Region,
 		MaxBlobSize: c.MaxBlobSize,
+		StripeK:     c.StripeK,
+		StripeM:     c.StripeM,
+
+		RequireHybridTenantKey: c.TenantKey.RequireHybrid,
 
 		MultipartRehashBudget: c.MultipartRehashBudget,
 
@@ -351,6 +382,20 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 
 // parseDurationKnob parses a duration knob: empty takes def,
 // negative is an error.
+// ReadTimeouts resolves ReadFirstByteTimeout and ReadStallTimeout.
+func (c Config) ReadTimeouts() (firstByte, stall time.Duration, err error) {
+	if firstByte, err = parseDurationKnob("read_first_byte_timeout", c.ReadFirstByteTimeout, blockstore.DefaultFirstByteTimeout); err != nil {
+		return 0, 0, err
+	}
+	if stall, err = parseDurationKnob("read_stall_timeout", c.ReadStallTimeout, blockstore.DefaultStallTimeout); err != nil {
+		return 0, 0, err
+	}
+	if firstByte == 0 || stall == 0 {
+		return 0, 0, fmt.Errorf("ingot: read_first_byte_timeout %q and read_stall_timeout %q: must be positive", c.ReadFirstByteTimeout, c.ReadStallTimeout)
+	}
+	return firstByte, stall, nil
+}
+
 func parseDurationKnob(name, value string, def time.Duration) (time.Duration, error) {
 	if value == "" {
 		return def, nil
@@ -452,6 +497,12 @@ type TenantKeyConfig struct {
 	// directory traffic on the write path and how long a wrap-key rotation
 	// goes unseen. Empty means "10m".
 	CacheTTL string `mapstructure:"cache_ttl" yaml:"cache_ttl"`
+	// RequireHybrid refuses writes for a tenant whose wrap key is not the
+	// hybrid post-quantum MLKEM1024-P384 key: such a write fails closed
+	// (tenantkey.ErrNotHybrid) instead of encrypting to an X25519 key. The
+	// client sees a generic S3 InternalError; the audit log names the cause.
+	// Off by default, while tenants still hold X25519 keys.
+	RequireHybrid bool `mapstructure:"require_hybrid" yaml:"require_hybrid"`
 }
 
 // DefaultTenantKeyCacheTTL is the tenant document cache TTL when
@@ -598,6 +649,11 @@ func setDefaults(v *viper.Viper) {
 // instead, before any blob is accepted.
 const MinMaxBlobSize = 1 << 10
 
+// MinCodingMaxBlobSize is the smallest max_blob_size Validate accepts in a
+// region that codes. A stripe chunk under 5 MiB is stored as whole copies,
+// and each copy is one blob on its node.
+const MinCodingMaxBlobSize = 5 << 20
+
 func (c *Config) Validate() error {
 	var errs error
 
@@ -612,17 +668,28 @@ func (c *Config) Validate() error {
 	if c.DataDir == "" {
 		errs = multierr.Append(errs, errors.New("data_dir is required"))
 	}
+	if c.BlobMaxIdleConnsPerHost < 0 {
+		errs = multierr.Append(errs, fmt.Errorf("blob_max_idle_conns_per_host %d: must not be negative (0 means the default)", c.BlobMaxIdleConnsPerHost))
+	}
 	if c.TaskWorkers.Bucket < 0 {
 		errs = multierr.Append(errs, fmt.Errorf("task_workers.bucket %d: must not be negative", c.TaskWorkers.Bucket))
 	}
 	if c.MaxBlobSize > 0 && c.MaxBlobSize < MinMaxBlobSize {
 		errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: below the %d-byte minimum, a single 5 GiB PUT or copy could split into more blobs than one manifest lists", c.MaxBlobSize, MinMaxBlobSize))
 	}
+	switch {
+	case c.StripeK == 0 && c.StripeM == 0:
+	case c.StripeK < 1 || c.StripeM < 1 || c.StripeK+c.StripeM > erasure.MaxSlots:
+		errs = multierr.Append(errs, fmt.Errorf("stripe_k %d and stripe_m %d: set both to at least 1 and to at most %d pieces together, or neither", c.StripeK, c.StripeM, erasure.MaxSlots))
+	case c.MaxBlobSize > 0 && c.MaxBlobSize < MinCodingMaxBlobSize:
+		errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: below the %d bytes a region that codes needs (stripe_k, stripe_m), a body under 5 MiB is stored as whole copies", c.MaxBlobSize, MinCodingMaxBlobSize))
+	}
 	if c.MaxBlobSize > 0 {
 		// What ships to piri is the FEE envelope, not the plaintext: per-chunk
-		// GCM tags plus the COSE header (budgeted generously). Fail at startup
-		// rather than at the first PUT's BlobSizeLimitExceeded.
-		const envelopeHeaderBudget = 1024
+		// GCM tags plus the COSE header (budgeted generously: a hybrid HPKE
+		// recipient's header is ~1.9 KB). Fail at startup rather than at the
+		// first PUT's BlobSizeLimitExceeded.
+		const envelopeHeaderBudget = 8 << 10
 		if enc := aesstream.EncryptedSize(c.MaxBlobSize, aesstream.DefaultChunkSize) + envelopeHeaderBudget; enc > blobcmds.MaxBlobSize {
 			errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: its encrypted envelope (~%d bytes) exceeds the %d-byte network blob ceiling (the piece cap of a default-configured piri) — use at most the default %d, or raise every piri in the region above piri's default piece size", c.MaxBlobSize, enc, int64(blobcmds.MaxBlobSize), bucket.DefaultMaxBlobSize))
 		}

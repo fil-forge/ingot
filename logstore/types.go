@@ -77,6 +77,13 @@ type SegmentMeta struct {
 	// (the CAR + this index) — the registrations DeleteBucket must release.
 	IndexDigest multihash.Multihash
 
+	// CARStripe and IndexStripe are the multihashes of the stripes the
+	// segment's CAR and its index blob are stored as, recorded before a ship
+	// sends anything. Both are nil for a segment whose ship stores blobs.
+	// They are what DeleteBucket removes, so a ship interrupted at any point
+	// leaves nothing the row does not name.
+	CARStripe, IndexStripe multihash.Multihash
+
 	// DeadBytes is how much of this segment was dead on arrival, recorded
 	// when it shipped: the bytes of its blocks that its last op-root no
 	// longer reached. -1 when it wasn't measured. Meaningful only once
@@ -115,12 +122,18 @@ type Meta interface {
 	MarkSegmentSealed(ctx context.Context, plane blockstore.Plane, seq uint64, sealedAt int64,
 		size int64, sha []byte, opRoots []blockstore.OpRoot) error
 
-	// MarkSegmentShipped records that this segment's CAR finished shipping
-	// to Forge, stamping shipped_at and the segment's dead-on-arrival bytes
-	// (negative when they weren't measured), and advances forge_root_cid in
-	// ingot.buckets for every op-root recorded against this segment (catalog
-	// roots are the MST roots durable on Forge), all in one transaction.
-	MarkSegmentShipped(ctx context.Context, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error
+	// MarkSegmentShipped lists on w the writes that record this segment's
+	// CAR as shipped to Forge: shipped_at and the segment's dead-on-arrival
+	// bytes (negative when they weren't measured), the advance of
+	// forge_root_cid in ingot.buckets for every op-root recorded against
+	// this segment (catalog roots are the MST roots durable on Forge), and
+	// the drop of its journaled blocks. The caller checkpoints them.
+	MarkSegmentShipped(ctx context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error
+
+	// MarkSegmentStripes records the stripes a ship is about to store the
+	// segment's CAR and its index blob as. A ship calls it on every attempt,
+	// with the same values each time.
+	MarkSegmentStripes(ctx context.Context, plane blockstore.Plane, seq uint64, car, index multihash.Multihash) error
 
 	// DeleteSegment removes a segment row (cascades to op-root rows).
 	DeleteSegment(ctx context.Context, plane blockstore.Plane, seq uint64) error

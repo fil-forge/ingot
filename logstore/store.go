@@ -56,15 +56,16 @@ func (s *Store) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
 	return s.catalog.Get(ctx, c)
 }
 
-// Ship ships the catalog's sealed segments still unshipped (PlaneLog.Ship).
-func (s *Store) Ship(ctx context.Context) error {
-	return s.catalog.Ship(ctx)
+// Ship ships the catalog's sealed segments still unshipped, recording each
+// on w (PlaneLog.Ship).
+func (s *Store) Ship(ctx context.Context, w blockstore.Writes) error {
+	return s.catalog.Ship(ctx, w)
 }
 
 // ShipBucket is Ship, for a caller that ships by bucket: a Store holds one
 // bucket's log.
-func (s *Store) ShipBucket(ctx context.Context, _ string) error {
-	return s.Ship(ctx)
+func (s *Store) ShipBucket(ctx context.Context, _ string, w blockstore.Writes) error {
+	return s.Ship(ctx, w)
 }
 
 // Close closes the catalog pipeline (sealing the open segment and stopping

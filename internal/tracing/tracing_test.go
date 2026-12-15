@@ -32,6 +32,29 @@ func installRecorder(t *testing.T) *tracetest.SpanRecorder {
 	return rec
 }
 
+// Reads reports the reads counted so far in the request, by source, through
+// a context derived from the request's, as the backend's work runs in; a
+// context outside any request has none.
+func TestReads(t *testing.T) {
+	app := fiber.New()
+	app.Use(Middleware())
+	var network, local int64
+	app.Get("/", func(c fiber.Ctx) error {
+		ctx, cancel := context.WithCancel(c.RequestCtx())
+		defer cancel()
+		CountRead(ctx, BlockNetwork)
+		CountRead(ctx, BlockNetwork)
+		CountRead(ctx, BlockCache)
+		network, local = Reads(c.RequestCtx(), BlockNetwork), Reads(c.RequestCtx(), BlockLocal)
+		return c.SendStatus(http.StatusOK)
+	})
+	_, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	require.NoError(t, err)
+	require.Equal(t, int64(2), network, "network reads")
+	require.Zero(t, local, "local reads")
+	require.Zero(t, Reads(context.Background(), BlockNetwork), "outside a request")
+}
+
 // The backend receives the bare *fasthttp.RequestCtx as its context; a span
 // started from it must be a child of the request's server span.
 func TestMiddlewareParentsSpansStartedFromRequestCtx(t *testing.T) {

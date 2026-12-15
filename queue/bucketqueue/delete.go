@@ -6,12 +6,13 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/fil-forge/ucantone/did"
 	"github.com/ipfs/go-cid"
-	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 
+	"github.com/fil-forge/ingot/blockstore"
+	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/bucketauthority"
-	"github.com/fil-forge/ingot/bucketop"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/mst"
 	"github.com/fil-forge/ingot/registry"
@@ -57,8 +58,10 @@ func (q *Queue) refuseNonEmpty(ctx context.Context, st *registry.State) error {
 // delete run without that mark, resumed by a worker or by another request's
 // task, fails without acting, and the client, whose request failed with it,
 // retries with a freshly signed one. Every step before the Hilt call is safe
-// to repeat.
-func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
+// to repeat. The bucket's rows change only with the task's commits: the root
+// is emptied at a checkpoint before anything is released, the closing mark
+// is cleared at one when Hilt refuses, and the row goes with the task.
+func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
 	var args BucketTask
 	if err := args.UnmarshalCBOR(bytes.NewReader(t.Args)); err != nil {
 		return nil, taskrunner.Permanent(fmt.Errorf("decode delete: %w", err))
@@ -86,15 +89,25 @@ func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 
 		// Everything below releases blobs, and the catalog's own segments
 		// among them. An empty bucket's catalog describes nothing it still
-		// needs, so commit the empty tree first, ahead of this task's own
-		// commit: the bucket then reads no catalog block, and a delete that
-		// fails past this point (hilt refusing, a release erroring) leaves a
-		// bucket that lists empty and deletes on retry, not one whose root
-		// names released blocks. The same write clears forge_root_cid and
-		// drops the bucket's journaled blocks: the quiesce below leaves the
-		// last segment unshipped until the bucket's next write, and its rows
-		// would otherwise wait with it.
-		if err := q.reg.EmptyRoot(ctx, name, st.Root); err != nil {
+		// needs, so the empty tree is checkpointed first: the bucket then
+		// reads no catalog block, and a delete that fails past this point
+		// (hilt refusing, a release erroring) leaves a bucket that lists
+		// empty and deletes on retry, not one whose root names released
+		// blocks. The same writes clear forge_root_cid and drop the bucket's
+		// journaled blocks: the quiesce below leaves the last segment
+		// unshipped until the bucket's next write, and its rows would
+		// otherwise wait with it.
+		w := registry.RootEmptied(name, st.Root)
+		if err := ex.Write(ctx, w.Lock.SQL, w.Lock.Args...); err != nil {
+			return err
+		}
+		if err := ex.WriteConditional(ctx, w.Swap.SQL, w.Swap.Args...); err != nil {
+			return err
+		}
+		if err := ex.Write(ctx, w.Journal.SQL, w.Journal.Args...); err != nil {
+			return err
+		}
+		if err := ex.Checkpoint(ctx); err != nil {
 			return fmt.Errorf("delete bucket: empty the root: %w", err)
 		}
 
@@ -114,24 +127,24 @@ func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 			if err := log.QuiesceBucketLog(ctx, name); err != nil {
 				return fmt.Errorf("delete bucket: %w", err)
 			}
-			if err := log.ReleaseRetiredSegments(ctx, name, func(d multihash.Multihash) error {
-				return q.remover.RemoveBlob(ctx, st.Space, d)
+			if err := log.ReleaseRetiredSegments(ctx, name, func(b blockstore.SegmentBlob) error {
+				return q.releaseCatalogBlob(ctx, st.Space, b)
 			}); err != nil {
 				return fmt.Errorf("delete bucket: %w", err)
 			}
-			digests, err := log.ShippedSegmentDigests(ctx, name)
+			blobs, err := log.ShippedSegmentBlobs(ctx, name)
 			if err != nil {
 				return fmt.Errorf("delete bucket: %w", err)
 			}
-			for _, d := range digests {
-				if err := q.remover.RemoveBlob(ctx, st.Space, d); err != nil {
+			for _, b := range blobs {
+				if err := q.releaseCatalogBlob(ctx, st.Space, b); err != nil {
 					return fmt.Errorf("delete bucket: release shipped segment: %w", err)
 				}
 			}
 		}
 
-		// Deleted objects' blobs may still be registered in the space: their
-		// releases sit in the deferred queue behind the reader grace, and
+		// Deleted objects' blobs and stripes may still be registered in the
+		// space: their releases sit in their queues behind the reader grace, and
 		// hilt refuses to delete a space that still holds registrations.
 		// The bucket is provably empty here and its deletion explicit, so
 		// no grace is owed — execute the space's pending releases now. The
@@ -139,6 +152,9 @@ func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 		// space while it waits: what the tasks captured may have lapsed.
 		defer q.proofs.Lend(ctx, st.Space)()
 		if err := q.blobs.DrainSpace(ctx, st.Space); err != nil {
+			return fmt.Errorf("delete bucket: %w", err)
+		}
+		if err := q.stripes.DrainSpace(ctx, st.Space); err != nil {
 			return fmt.Errorf("delete bucket: %w", err)
 		}
 
@@ -150,10 +166,16 @@ func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 		// an earlier delete removed the space, so this one finishes the job
 		// here. A call that failed on its way may have deleted the space all
 		// the same, so the bucket stays closing until a retry settles it.
+		// The reopening is checkpointed: the task fails with the refusal,
+		// and a failed task's writes are dropped.
 		if err := q.buckets.DeleteBucket(ctx, req); err != nil && !errors.Is(err, bucketauthority.ErrNotFound) {
 			if errors.Is(err, bucketauthority.ErrNotEmpty) || errors.Is(err, bucketauthority.ErrRefused) {
-				if cerr := q.reg.SetClosing(ctx, name, false); cerr != nil {
-					q.logger.Warn("delete bucket: clear the closing mark after the refusal", zap.String("bucket", name), zap.Error(cerr))
+				w := registry.ClosingCleared(name)
+				if cerr := ex.WriteConditional(ctx, w.SQL, w.Args...); cerr != nil {
+					return cerr
+				}
+				if cerr := ex.Checkpoint(ctx); cerr != nil {
+					return fmt.Errorf("delete bucket: reopen after the refusal: %w", cerr)
 				}
 			}
 			if errors.Is(err, bucketauthority.ErrNotEmpty) {
@@ -177,16 +199,34 @@ func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 
 		// The bucket's object totals go with its row. The hourly counts
 		// under its space stay, for the reporter to send the last of them.
-		if err := q.reg.Delete(ctx, name, st.Space); err != nil {
-			if errors.Is(err, registry.ErrNotFound) {
-				return bucketop.ErrBucketNotFound
-			} else if errors.Is(err, registry.ErrNotEmpty) {
-				return ErrBucketNotEmpty
-			}
-			return err
-		}
-		return nil
+		// The row goes with the task's commit; one gone by then fails the
+		// commit, and the run again finds no bucket.
+		w2 := registry.Deleted(name, st.Space)
+		return ex.WriteConditional(ctx, w2.SQL, w2.Args...)
 	}()
+}
+
+// releaseCatalogBlob releases one blob a catalog segment's ship stored in
+// space, a segment's CAR or its index, with one remove: /stripe/remove of the
+// stripe its segment's row names, or /blob/remove of its digest when the row
+// names none. The row says how the blob was stored, whatever the region's
+// scheme setting. Either succeeds when the space holds nothing. A removed
+// stripe's piece rows, where its copies were, go with it.
+func (q *Queue) releaseCatalogBlob(ctx context.Context, space did.DID, b blockstore.SegmentBlob) error {
+	if len(b.Stripe) == 0 {
+		return q.remover.RemoveBlob(ctx, space, b.Digest)
+	}
+	s := msbucket.StripeLink(b.Stripe)
+	if q.catalogStripes == nil {
+		return fmt.Errorf("a catalog blob is stored as stripe %s and no stripe remover is wired", s)
+	}
+	if err := q.catalogStripes.RemoveStripe(ctx, space, s); err != nil {
+		return err
+	}
+	if q.catalogPieces == nil {
+		return nil
+	}
+	return q.catalogPieces.DeleteStripePieces(ctx, space, b.Stripe)
 }
 
 // SegmentDigestLister is the slice of the catalog log DeleteBucket needs to
@@ -198,6 +238,6 @@ func (q *Queue) runDeleteBucket(ctx context.Context, _ *taskrunner.Exec, t taskr
 // shape so a drift is a build error instead.
 type SegmentDigestLister interface {
 	QuiesceBucketLog(ctx context.Context, bucket string) error
-	ReleaseRetiredSegments(ctx context.Context, bucket string, release func(multihash.Multihash) error) error
-	ShippedSegmentDigests(ctx context.Context, bucket string) ([]multihash.Multihash, error)
+	ReleaseRetiredSegments(ctx context.Context, bucket string, release func(blockstore.SegmentBlob) error) error
+	ShippedSegmentBlobs(ctx context.Context, bucket string) ([]blockstore.SegmentBlob, error)
 }

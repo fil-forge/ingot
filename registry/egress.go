@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/fil-forge/ucantone/did"
+	"github.com/google/uuid"
 )
 
 // EgressCount is the bytes of object data sent to clients from one bucket's
@@ -40,9 +41,12 @@ type EgressBacklog struct {
 // from the one last acknowledged, and reporting one twice, or two instances
 // reporting it in either order, does no harm.
 type EgressUsageStore interface {
-	// AddEgress adds what was sent to each count's hour. Instances sharing a
-	// database add into the same rows. A count of zero bytes is ignored.
-	AddEgress(ctx context.Context, sent []EgressCount) error
+	// AddEgress adds what was sent to each count's hour, as the flush with
+	// the given ID. Instances sharing a database add into the same rows. A
+	// count of zero bytes is ignored. The flush is recorded with the counts,
+	// so adding a flush again adds nothing: a caller whose add failed retries
+	// it with the same ID and counts, as the failed add may have committed.
+	AddEgress(ctx context.Context, flush uuid.UUID, sent []EgressCount) error
 	// DueEgress returns up to limit counts that have changed since they were
 	// last acknowledged, each with its hour's total, oldest hour first.
 	DueEgress(ctx context.Context, limit int) ([]EgressCount, error)
@@ -53,6 +57,8 @@ type EgressUsageStore interface {
 	AcknowledgeEgress(ctx context.Context, reported []EgressCount) error
 	// PruneEgress deletes the counts that are up to date and were last
 	// acknowledged before the given time, and returns how many it deleted.
+	// It also forgets the flushes added before that time, so one retried
+	// after it adds its counts again.
 	PruneEgress(ctx context.Context, before time.Time) (int64, error)
 	// EgressBacklog returns how much egress is waiting to be reported.
 	EgressBacklog(ctx context.Context) (EgressBacklog, error)
@@ -60,7 +66,7 @@ type EgressUsageStore interface {
 
 var _ EgressUsageStore = (*Postgres)(nil)
 
-func (r *Postgres) AddEgress(ctx context.Context, sent []EgressCount) error {
+func (r *Postgres) AddEgress(ctx context.Context, flush uuid.UUID, sent []EgressCount) error {
 	spaces := make([]string, 0, len(sent))
 	hours := make([]time.Time, 0, len(sent))
 	bytes := make([]int64, 0, len(sent))
@@ -78,17 +84,32 @@ func (r *Postgres) AddEgress(ctx context.Context, sent []EgressCount) error {
 	if len(spaces) == 0 {
 		return nil
 	}
+	// One statement records the flush and adds its counts, so either both
+	// commit or neither does. recorded holds the flush's ID only when this
+	// statement inserted it. For an ID already in egress_flushes, ON
+	// CONFLICT DO NOTHING skips the insert without an error, and RETURNING
+	// returns only the rows inserted, so recorded is empty. WHERE EXISTS
+	// then passes all the counts or none of them, and a flush already
+	// recorded adds nothing. A retry that runs while the first add's commit
+	// is still in progress, as one waiting for a synchronous standby is,
+	// waits on the flush's key and then finds it.
 	// Summed first: one statement cannot update a row twice, and two counts
 	// may name the same space and hour.
 	_, err := r.pool.Exec(ctx, `
+		WITH recorded AS (
+			INSERT INTO ingot.egress_flushes (id) VALUES ($1)
+			ON CONFLICT (id) DO NOTHING
+			RETURNING id
+		)
 		INSERT INTO ingot.egress_usage AS u (space, hour, bytes_sent, dirty_since)
 		SELECT c.space, c.hour, SUM(c.bytes), now()
-		FROM unnest($1::text[], $2::timestamptz[], $3::bigint[]) AS c(space, hour, bytes)
+		FROM unnest($2::text[], $3::timestamptz[], $4::bigint[]) AS c(space, hour, bytes)
+		WHERE EXISTS (SELECT 1 FROM recorded)
 		GROUP BY c.space, c.hour
 		ON CONFLICT (space, hour) DO UPDATE
 		SET bytes_sent = u.bytes_sent + EXCLUDED.bytes_sent,
 		    dirty_since = COALESCE(u.dirty_since, now())
-	`, spaces, hours, bytes)
+	`, flush, spaces, hours, bytes)
 	if err != nil {
 		return fmt.Errorf("registry: add egress: %w", err)
 	}
@@ -163,7 +184,12 @@ func (r *Postgres) AcknowledgeEgress(ctx context.Context, reported []EgressCount
 }
 
 func (r *Postgres) PruneEgress(ctx context.Context, before time.Time) (int64, error) {
+	// One statement, so the counts and the flushes are pruned together. The
+	// rows affected are the counts': the outer statement's.
 	tag, err := r.pool.Exec(ctx, `
+		WITH forgotten AS (
+			DELETE FROM ingot.egress_flushes WHERE added_at < $1
+		)
 		DELETE FROM ingot.egress_usage
 		WHERE bytes_sent = bytes_reported AND reported_at < $1
 	`, before.UTC())

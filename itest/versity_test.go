@@ -41,7 +41,7 @@ type forgeCase struct {
 //	go test -tags itest ./itest -run 'TestForgeVersity/PutObject' -v
 //	go test -tags itest ./itest -run 'TestForgeVersity/PutObject/success' -v
 func TestForgeVersity(t *testing.T) {
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 	accessKey, secretKey := hiltProvisionTenant(t, t.Context(), s, "versity")
 	conf := forgeS3Conf(endpoint, accessKey, secretKey)
 	confVersioned := forgeS3ConfVersioned(endpoint, accessKey, secretKey)

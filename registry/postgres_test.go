@@ -18,7 +18,9 @@ import (
 	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/internal/pgtest"
 	"github.com/fil-forge/ingot/logstore"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/libforge/testutil"
@@ -194,7 +196,7 @@ func TestPostgresStores(t *testing.T) {
 			specs := make([]taskrunner.Spec, len(digests))
 			for i, d := range digests {
 				var err error
-				specs[i], err = (spaceshardqueue.ReleaseTask{}).Spec(space, d, at)
+				specs[i], err = spaceshardqueue.ReleaseSpec(space, d, at, spaceshardqueue.ReleaseTask{})
 				require.NoError(t, err)
 			}
 			_, err := tasks.SubmitAll(ctx, specs)
@@ -601,11 +603,39 @@ func TestPostgresStores(t *testing.T) {
 		require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, "fg"), "InsertSegmentOpen")
 		// Ship a segment whose op-roots include a stale root the bucket never
 		// adopted; only the committed root may advance forge_root.
-		require.NoError(t, r.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix(), nil, -1,
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, time.Now().Unix(), nil, -1,
 			[]blockstore.OpRoot{{Bucket: "fg", Root: stale}, {Bucket: "fg", Root: committed}}), "MarkSegmentShipped")
 		st, err := r.Get(ctx, "fg")
 		require.NoError(t, err, "Get")
 		require.True(t, st.ForgeRoot.Equals(committed), "forge_root = %v, want committed root (stale op-root must be skipped)", st.ForgeRoot)
+	})
+
+	t.Run("forge_root follows the live root on a stamp landed before", func(t *testing.T) {
+		first := liveCid(t, "fr-first")
+		second := liveCid(t, "fr-second")
+		seedBucket(t, "fr")
+		require.NoError(t, r.CASRoot(ctx, "fr", cid.Undef, first), "CASRoot first")
+		seq, err := r.NextSegmentSeq(ctx)
+		require.NoError(t, err, "NextSegmentSeq")
+		require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, "fr"), "InsertSegmentOpen")
+		roots := []blockstore.OpRoot{{Bucket: "fr", Root: first}}
+		stampedAt := time.Now().Unix()
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, stampedAt, nil, -1, roots), "MarkSegmentShipped")
+
+		// The root moves on and comes back, as a PUT and its DELETE leave
+		// it; a ship whose stamp landed but whose commit was reported
+		// failed stamps the segment again.
+		require.NoError(t, r.CASRoot(ctx, "fr", first, second), "CASRoot second")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, stampedAt, nil, -1, roots), "MarkSegmentShipped again, root moved on")
+		st, err := r.Get(ctx, "fr")
+		require.NoError(t, err, "Get")
+		require.True(t, st.ForgeRoot.Equals(first), "forge_root = %v after a stamp again under another root, want %v", st.ForgeRoot, first)
+
+		require.NoError(t, r.CASRoot(ctx, "fr", second, first), "CASRoot back to first")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, stampedAt, nil, -1, roots), "MarkSegmentShipped again, root back")
+		st, err = r.Get(ctx, "fr")
+		require.NoError(t, err, "Get")
+		require.True(t, st.ForgeRoot.Equals(first), "forge_root = %v after a stamp again under the root it carried, want %v", st.ForgeRoot, first)
 	})
 
 	t.Run("retired segment keeps its row", func(t *testing.T) {
@@ -619,7 +649,7 @@ func TestPostgresStores(t *testing.T) {
 		require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, bucket), "InsertSegmentOpen")
 		require.NoError(t, r.MarkSegmentSealed(ctx, blockstore.PlaneCatalog, seq, now, 10, sha,
 			[]blockstore.OpRoot{{Bucket: bucket, Root: liveCid(t, "rt-root")}}), "MarkSegmentSealed")
-		require.NoError(t, r.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, now, indexDigest, 7, nil), "MarkSegmentShipped")
+		require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, now, indexDigest, 7, nil), "MarkSegmentShipped")
 		for range 2 { // idempotent
 			require.NoError(t, r.RetireSegment(ctx, blockstore.PlaneCatalog, seq, now), "RetireSegment")
 		}
@@ -663,7 +693,7 @@ func TestPostgresStores(t *testing.T) {
 			require.NoError(t, r.InsertSegmentOpen(ctx, blockstore.PlaneCatalog, seq, b), "InsertSegmentOpen")
 			require.NoError(t, r.MarkSegmentSealed(ctx, blockstore.PlaneCatalog, seq, 1, size, nil, nil), "MarkSegmentSealed")
 			if dead != nil {
-				require.NoError(t, r.MarkSegmentShipped(ctx, blockstore.PlaneCatalog, seq, 2, indexDigest, *dead, nil), "MarkSegmentShipped")
+				require.NoError(t, r.MarkSegmentShippedNow(ctx, blockstore.PlaneCatalog, seq, 2, indexDigest, *dead, nil), "MarkSegmentShipped")
 			}
 			if retire {
 				require.NoError(t, r.RetireSegment(ctx, blockstore.PlaneCatalog, seq, 3), "RetireSegment")
@@ -766,29 +796,45 @@ func TestCommitRootOnASingleConnection(t *testing.T) {
 // the tasks a commit's writes owe on tasks, carrying no authority.
 func liveRegistry(pool *pgxpool.Pool, tasks *taskrunner.Runner) *registry.Postgres {
 	return registry.WithOwedTasks(registry.NewPostgres(pool), func(ctx context.Context, tx pgx.Tx, w registry.CommitWrites) error {
-		specs, err := spaceshardqueue.OwedSpecs(w, spaceshardqueue.ReleaseTask{})
-		if err != nil {
-			return err
+		specs := slices.Clone(w.Spawns)
+		for _, r := range w.Releases {
+			spec, err := spaceshardqueue.ReleaseSpec(r.Space, r.Digest, r.At, spaceshardqueue.ReleaseTask{})
+			if err != nil {
+				return err
+			}
+			specs = append(specs, spec)
+		}
+		for _, r := range w.StripeReleases {
+			spec, err := spacestripequeue.ReleaseSpec(r.Space, r.Digest, r.At, spacestripequeue.ReleaseTask{})
+			if err != nil {
+				return err
+			}
+			specs = append(specs, spec)
 		}
 		if _, err := tasks.SubmitAllTx(ctx, tx, specs); err != nil {
 			return err
 		}
-		return tasks.CancelTx(ctx, tx, spaceshardqueue.Name, w.Expiries...)
+		if err := tasks.CancelTx(ctx, tx, spaceshardqueue.Name, w.Expiries...); err != nil {
+			return err
+		}
+		return tasks.CancelTx(ctx, tx, spacestripequeue.Name, w.StripeExpiries...)
 	})
 }
 
-// liveUploadTasks returns a migrated runner holding the space-shard queue,
-// for a test registry to queue a commit's tasks on.
+// liveUploadTasks returns a migrated runner holding the space-shard and
+// space-stripe queues, for a test registry to queue a commit's tasks on.
 func liveUploadTasks(t *testing.T, pool *pgxpool.Pool) *taskrunner.Runner {
 	t.Helper()
 	r, err := taskrunner.New(pool, taskrunner.Options{Schema: "ingot", Queues: []taskrunner.QueueOptions{
 		{Name: spaceshardqueue.Name},
+		{Name: spacestripequeue.Name},
 	}})
 	require.NoError(t, err, "task runner")
 	// Submitting a task needs its handler registered, though these tests
 	// never run one.
 	noop := func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) { return nil, nil }
-	require.NoError(t, r.Handle(spaceshardqueue.Name, spaceshardqueue.ReleaseAction, noop), "register release")
+	require.NoError(t, r.Handle(spaceshardqueue.Name, spacequeuelib.ReleaseAction, noop), "register release")
+	require.NoError(t, r.Handle(spacestripequeue.Name, spacequeuelib.ReleaseAction, noop), "register stripe release")
 	require.NoError(t, r.Migrate(context.Background()), "task runner migrate")
 	return r
 }
@@ -836,4 +882,56 @@ func TestCommitRootCountsObjects(t *testing.T) {
 	require.NotEmpty(t, got, "counted %+v, want 2 added and 2 removed", got)
 	require.Equal(t, int64(2), got[len(got)-1].Added, "counted %+v, want 2 added and 2 removed", got)
 	require.Equal(t, int64(2), got[len(got)-1].Removed, "counted %+v, want 2 added and 2 removed", got)
+}
+
+// openSegment inserts an open catalog segment row for bucket and returns its
+// seq.
+func openSegment(t *testing.T, r *registry.Postgres, bucket string) uint64 {
+	t.Helper()
+	seq, err := r.NextSegmentSeq(t.Context())
+	require.NoError(t, err, "NextSegmentSeq")
+	require.NoError(t, r.InsertSegmentOpen(t.Context(), blockstore.PlaneCatalog, seq, bucket), "InsertSegmentOpen")
+	return seq
+}
+
+func TestListSegmentsReturnsTheStripesASegmentWasMarkedWith(t *testing.T) {
+	r := registry.NewPostgres(pgtest.New(t))
+	seq := openSegment(t, r, "any-bucket")
+	car, index := liveDigest(t, "any car stripe"), liveDigest(t, "any index stripe")
+
+	require.NoError(t, r.MarkSegmentStripes(t.Context(), blockstore.PlaneCatalog, seq, car, index))
+
+	rows, err := r.ListSegments(t.Context(), blockstore.PlaneCatalog, "any-bucket")
+	require.NoError(t, err)
+	require.Equal(t, []logstore.SegmentMeta{{
+		Seq: seq, Plane: blockstore.PlaneCatalog, Bucket: "any-bucket", State: logstore.StateOpen, DeadBytes: -1,
+		CARStripe: car, IndexStripe: index,
+	}}, rows)
+}
+
+func TestListRetiredSegmentsReturnsTheStripesASegmentWasMarkedWith(t *testing.T) {
+	r := registry.NewPostgres(pgtest.New(t))
+	seq := openSegment(t, r, "any-bucket")
+	car, index := liveDigest(t, "any car stripe"), liveDigest(t, "any index stripe")
+	require.NoError(t, r.MarkSegmentStripes(t.Context(), blockstore.PlaneCatalog, seq, car, index))
+
+	require.NoError(t, r.RetireSegment(t.Context(), blockstore.PlaneCatalog, seq, 3))
+
+	rows, err := r.ListRetiredSegments(t.Context(), blockstore.PlaneCatalog, "any-bucket")
+	require.NoError(t, err)
+	require.Equal(t, []logstore.SegmentMeta{{
+		Seq: seq, Plane: blockstore.PlaneCatalog, Bucket: "any-bucket", State: logstore.StateOpen, DeadBytes: -1, RetiredAt: 3,
+		CARStripe: car, IndexStripe: index,
+	}}, rows)
+}
+
+func TestListSegmentsReturnsNoStripesForASegmentNeverMarked(t *testing.T) {
+	r := registry.NewPostgres(pgtest.New(t))
+	seq := openSegment(t, r, "any-bucket")
+
+	rows, err := r.ListSegments(t.Context(), blockstore.PlaneCatalog, "any-bucket")
+	require.NoError(t, err)
+	require.Equal(t, []logstore.SegmentMeta{{
+		Seq: seq, Plane: blockstore.PlaneCatalog, Bucket: "any-bucket", State: logstore.StateOpen, DeadBytes: -1,
+	}}, rows)
 }

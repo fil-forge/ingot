@@ -18,7 +18,9 @@ import (
 
 	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/queue/bucketqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/taskrunner"
 )
@@ -180,6 +182,7 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 	// The commit writes the copy's blob list into the destination's catalog,
 	// so a pinned body's blobs are read from the source's.
 	var blobs msbucket.BlobRefs
+	var stripeRecords [][]byte
 	var refs map[string]taskrunner.TaskID
 	// A source without any checksum (a manifest from before every object
 	// carried one) also takes the pass, so the copy gets the default.
@@ -209,13 +212,16 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 			if !multipartSrc && len(srcMf.Body.MD5) == md5.Size {
 				copyMD5 = knownMD5(srcMf.Body.MD5)
 			}
-			if body, blobs, refs, err = b.ingestBody(ctx, bucketState, hr, srcMf.Body.Size, copyMD5, plaintext); err != nil {
+			var written writtenBody
+			if written, refs, err = b.ingestBody(ctx, bucketState, hr, srcMf.Body.Size, copyMD5, plaintext); err != nil {
+				err = stripeReadError(err)
 				var apiErr s3err.APIError
 				if errors.As(err, &apiErr) {
 					return s3response.CopyObjectOutput{}, apiErr
 				}
 				return s3response.CopyObjectOutput{}, fmt.Errorf("s3frontend: copy ingest: %w", err)
 			}
+			body, blobs, stripeRecords = written.Body, written.Blobs, written.stripeRecords()
 			etag = hex.EncodeToString(body.MD5)
 		} else if multipartSrc {
 			// The pinned body keeps its bytes; only the md5 the source never
@@ -224,14 +230,14 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 			mw := msbucket.NewMD5Writer()
 			defer mw.Sum()
 			if _, err := io.Copy(mw, hr); err != nil {
-				return s3response.CopyObjectOutput{}, fmt.Errorf("s3frontend: copy checksum: %w", err)
+				return s3response.CopyObjectOutput{}, copyChecksumError(err)
 			}
 			etag = hex.EncodeToString(mw.Sum())
 		} else {
 			// A single-part source's ETag already is the md5; only the newly
 			// requested checksum needs the pass.
 			if _, err := io.Copy(io.Discard, hr); err != nil {
-				return s3response.CopyObjectOutput{}, fmt.Errorf("s3frontend: copy checksum: %w", err)
+				return s3response.CopyObjectOutput{}, copyChecksumError(err)
 			}
 		}
 		ckVal, ckType = hr.Sum(), string(types.ChecksumTypeFullObject)
@@ -286,14 +292,19 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 		if blobs, err = msbucket.ReadBlobRefs(ctx, srcMf.Body.Index(b.read, srcRv.st.Space)); err != nil {
 			return s3response.CopyObjectOutput{}, fmt.Errorf("s3frontend: copy source blobs: %w", err)
 		}
-		if refs, err = b.pinBlobs(ctx, bucketState, blobs); err != nil {
-			if errors.Is(err, spaceshardqueue.ErrBlobGone) {
+		if srcMf.Body.Striped() {
+			if stripeRecords, err = b.encodedRecords(ctx, srcRv.st.Space, blobs); err != nil {
+				return s3response.CopyObjectOutput{}, err
+			}
+		}
+		if refs, err = b.pinBlobs(ctx, bucketState, blobs, srcMf.Body.Striped()); err != nil {
+			if errors.Is(err, spaceshardqueue.ErrBlobGone) || errors.Is(err, spacestripequeue.ErrStripeGone) {
 				return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 			}
 			return s3response.CopyObjectOutput{}, err
 		}
 	}
-	put := &bucketqueue.PutChange{Manifest: dstMf, HasBlobs: blobs != nil, Blobs: blobs, Refs: blobRefTasks(refs), InitState: applyTagsIfPresent(initState, dstTags)}
+	put := &bucketqueue.PutChange{Manifest: dstMf, HasBlobs: blobs != nil, Blobs: blobs, StripeRecords: stripeRecords, Refs: blobRefTasks(refs), InitState: applyTagsIfPresent(initState, dstTags)}
 	node, effState, err := b.commitOne(ctx, bucketState, bucketqueue.KeyChange{Key: dstKey, Put: put}, "commit version")
 	if err != nil {
 		return s3response.CopyObjectOutput{}, err
@@ -361,9 +372,10 @@ func (b *Backend) copySourceBucket(ctx context.Context, dst *registry.State, src
 }
 
 // pinBlobs takes a same-space copy's reference to each of the source's blobs,
-// for the copy's commit to claim, and returns them by string(digest). A blob
-// the space no longer holds fails with errBlobGone.
-func (b *Backend) pinBlobs(ctx context.Context, bucket *registry.State, blobs msbucket.BlobRefs) (map[string]taskrunner.TaskID, error) {
+// or stripes when striped, for the copy's commit to claim, and returns them
+// by string(digest). A blob or stripe the space no longer holds fails with
+// errBlobGone.
+func (b *Backend) pinBlobs(ctx context.Context, bucket *registry.State, blobs msbucket.BlobRefs, striped bool) (map[string]taskrunner.TaskID, error) {
 	release := b.releaseAuthority(ctx, bucket.Space)
 	refs := make(map[string]taskrunner.TaskID, len(blobs))
 	for _, blob := range blobs {
@@ -371,11 +383,29 @@ func (b *Backend) pinBlobs(ctx context.Context, bucket *registry.State, blobs ms
 		if _, ok := refs[k]; ok {
 			continue
 		}
-		ref, err := b.addBlob(ctx, bucket.Space, bucket.Name, blob.Digest, 0, spaceshardqueue.Copy, nil, release)
+		var ref taskrunner.TaskID
+		var err error
+		if striped {
+			ref, err = b.stripes.Pin(ctx, bucket.Space, bucket.Name, msbucket.StripeLink(blob.Digest), spacestripequeue.ReleaseFrom(release))
+			if errors.Is(err, spacequeuelib.ErrBusy) {
+				err = s3err.GetAPIError(s3err.ErrSlowDown)
+			}
+		} else {
+			ref, err = b.addBlob(ctx, bucket.Space, bucket.Name, blob.Digest, 0, spaceshardqueue.Copy, nil, release)
+		}
 		if err != nil {
 			return nil, err
 		}
 		refs[k] = ref
 	}
 	return refs, nil
+}
+
+// copyChecksumError is the answer to a CopyObject whose read of its source
+// for a checksum failed with err.
+func copyChecksumError(err error) error {
+	if errors.Is(err, errStripeUnreadable) {
+		return errServiceUnavailable
+	}
+	return fmt.Errorf("s3frontend: copy checksum: %w", err)
 }

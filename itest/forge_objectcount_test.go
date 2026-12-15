@@ -22,7 +22,7 @@ import (
 func TestForgeObjectCount(t *testing.T) {
 	ctx := t.Context()
 
-	s, ingotEndpoint := forgeStack(t)
+	s, ingotEndpoint := sharedForgeStack(t)
 	accessKey, secretKey := hiltProvisionTenant(t, ctx, s, "objcount")
 	cfg := forgeConfig(ingotEndpoint, accessKey, secretKey)
 

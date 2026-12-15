@@ -20,6 +20,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"github.com/fil-forge/ingot/blockstore"
+	"github.com/fil-forge/libforge/blobindex/datamodel"
 )
 
 // fakeMeta is an in-memory Meta implementation for tests. It keeps
@@ -37,11 +38,18 @@ type fakeMeta struct {
 	// failSeals and onSealFail do the same for MarkSegmentSealed.
 	failSeals  int
 	onSealFail func(seq uint64)
+	// failCheckpoints is how many of the next checkpoints of a metaWrites
+	// fail, and onCheckpointFail, if set, is called outside the lock with
+	// each failed checkpoint's seqs before the failure is returned.
+	failCheckpoints  int
+	onCheckpointFail func(seqs []uint64)
 	// sealGate, if set, holds every MarkSegmentSealed call until it is
 	// closed, after calling onSealWait with the call's seq: a stamp that
 	// hangs, as on a connection lost in a failover.
 	sealGate   chan struct{}
 	onSealWait func(seq uint64)
+	// failStripes, if set, is what every MarkSegmentStripes call fails with.
+	failStripes error
 }
 
 type shipEvent struct {
@@ -50,6 +58,56 @@ type shipEvent struct {
 	// rowSealed is whether the row was stamped sealed, with a sha256, when
 	// the ship stamped it.
 	rowSealed bool
+}
+
+// shipStamp is what a ship records of one segment.
+type shipStamp struct {
+	seq         uint64
+	plane       blockstore.Plane
+	shippedAt   int64
+	indexDigest multihash.Multihash
+	deadBytes   int64
+}
+
+// nopWrites is the write list of a ship that checkpoints nothing: a stamp
+// the meta lists on it lands at once.
+type nopWrites struct{}
+
+func (nopWrites) Write(context.Context, string, ...any) error { return nil }
+func (nopWrites) Checkpoint(context.Context) error            { return nil }
+
+// metaWrites is the write list of a ship on a fakeMeta: a stamp the meta
+// lists on it lands at the checkpoint, as a Postgres stamp lands at the
+// task's, or never, when the checkpoint fails.
+type metaWrites struct {
+	m       *fakeMeta
+	pending []shipStamp
+}
+
+func (w *metaWrites) Write(context.Context, string, ...any) error { return nil }
+
+func (w *metaWrites) Checkpoint(context.Context) error {
+	pending := w.pending
+	w.pending = nil
+	w.m.mu.Lock()
+	if w.m.failCheckpoints > 0 {
+		w.m.failCheckpoints--
+		onFail := w.m.onCheckpointFail
+		w.m.mu.Unlock()
+		if onFail != nil {
+			seqs := make([]uint64, len(pending))
+			for i, st := range pending {
+				seqs[i] = st.seq
+			}
+			onFail(seqs)
+		}
+		return fmt.Errorf("fake: checkpoint failed")
+	}
+	defer w.m.mu.Unlock()
+	for _, st := range pending {
+		w.m.stamp(st)
+	}
+	return nil
 }
 
 func newFakeMeta() *fakeMeta {
@@ -127,7 +185,7 @@ func (f *fakeMeta) MarkSegmentSealed(_ context.Context, plane blockstore.Plane, 
 	return nil
 }
 
-func (f *fakeMeta) MarkSegmentShipped(_ context.Context, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
+func (f *fakeMeta) MarkSegmentShipped(_ context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failShips > 0 {
@@ -137,17 +195,39 @@ func (f *fakeMeta) MarkSegmentShipped(_ context.Context, plane blockstore.Plane,
 		}
 		return fmt.Errorf("fake: ship of seq %d failed", seq)
 	}
-	m, ok := f.segments[seq]
-	if !ok {
+	if _, ok := f.segments[seq]; !ok {
 		return fmt.Errorf("fake: ship missing seq %d", seq)
 	}
-	if m.ShippedAt != 0 {
+	st := shipStamp{seq: seq, plane: plane, shippedAt: shippedAt, indexDigest: slices.Clone(indexDigest), deadBytes: deadBytes}
+	if mw, ok := w.(*metaWrites); ok {
+		mw.pending = append(mw.pending, st)
 		return nil
 	}
-	m.ShippedAt = shippedAt
-	m.IndexDigest = slices.Clone(indexDigest)
-	m.DeadBytes = deadBytes
-	f.shipped = append(f.shipped, shipEvent{seq: seq, plane: plane, rowSealed: m.State == StateSealed && len(m.SHA256) > 0})
+	f.stamp(st)
+	return nil
+}
+
+// stamp lands a ship's stamp on its row, once. The caller holds f.mu.
+func (f *fakeMeta) stamp(st shipStamp) {
+	m, ok := f.segments[st.seq]
+	if !ok || m.ShippedAt != 0 {
+		return
+	}
+	m.ShippedAt = st.shippedAt
+	m.IndexDigest = st.indexDigest
+	m.DeadBytes = st.deadBytes
+	f.shipped = append(f.shipped, shipEvent{seq: st.seq, plane: st.plane, rowSealed: m.State == StateSealed && len(m.SHA256) > 0})
+}
+
+func (f *fakeMeta) MarkSegmentStripes(_ context.Context, _ blockstore.Plane, seq uint64, car, index multihash.Multihash) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failStripes != nil {
+		return f.failStripes
+	}
+	if m, ok := f.segments[seq]; ok {
+		m.CARStripe, m.IndexStripe = car, index
+	}
 	return nil
 }
 
@@ -250,7 +330,7 @@ func newTestStore(t *testing.T, sealBytes int64, sealAge time.Duration, retain i
 		flushCalls.add(1)
 		return nil, nil
 	}
-	sh := &shipper{}
+	sh := &shipper{writes: func() blockstore.Writes { return &metaWrites{m: meta} }}
 	cfg := Config{
 		Dir:     dir,
 		Meta:    meta,
@@ -264,13 +344,14 @@ func newTestStore(t *testing.T, sealBytes int64, sealAge time.Duration, retain i
 }
 
 // shipper stands in for the ship queue: each seal starts a Ship, retried
-// until it succeeds or the test ends.
+// until it succeeds or the test ends, each try on a write list of its own.
 type shipper struct {
-	mu   sync.Mutex
-	s    *Store
-	ctx  context.Context
-	wg   sync.WaitGroup
-	todo bool
+	mu     sync.Mutex
+	s      *Store
+	ctx    context.Context
+	wg     sync.WaitGroup
+	todo   bool
+	writes func() blockstore.Writes
 	// stopped is set when the test ends: a seal after it starts no ship.
 	stopped bool
 }
@@ -288,7 +369,7 @@ func (sh *shipper) sealed() {
 	sh.wg.Add(1)
 	go func() {
 		defer sh.wg.Done()
-		for sh.s.Ship(sh.ctx) != nil && sh.ctx.Err() == nil {
+		for sh.s.Ship(sh.ctx, sh.writes()) != nil && sh.ctx.Err() == nil {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}()
@@ -707,6 +788,74 @@ func TestFailedShipStampRetriedWithoutReshipping(t *testing.T) {
 	require.NotZero(t, m.ShippedAt, "segment %d row = %+v (present %v)", seq, m, ok)
 }
 
+// TestFailedShipCheckpointRetriedWithoutReshipping: a segment on Forge whose
+// stamp fails to commit at its checkpoint counts as neither shipped nor
+// retired until a later Ship commits it, which does not ship it again. The
+// segment checkpointed before it stays stamped.
+func TestFailedShipCheckpointRetriedWithoutReshipping(t *testing.T) {
+	ctx := context.Background()
+	s, meta, flushes := newTestStore(t, 64, 50*time.Millisecond, 1)
+
+	first := makeBlock(t, append([]byte("first-"), make([]byte, 80)...))
+	seq1, err := s.AppendBatch(ctx, []block.Block{first}, blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, "first")})
+	require.NoError(t, err, "append first")
+	waitFor(t, "the first segment to be stamped shipped", func() bool {
+		meta.mu.Lock()
+		defer meta.mu.Unlock()
+		return len(meta.shipped) == 1
+	})
+
+	// The failed checkpoint holds its ship until the test has looked, so
+	// the retry cannot land first.
+	checkpointFailed := make(chan []uint64, 1)
+	looked := make(chan struct{})
+	meta.mu.Lock()
+	meta.failCheckpoints = 1
+	meta.onCheckpointFail = func(seqs []uint64) {
+		checkpointFailed <- seqs
+		<-looked
+	}
+	meta.mu.Unlock()
+	second := makeBlock(t, append([]byte("second-"), make([]byte, 80)...))
+	seq2, err := s.AppendBatch(ctx, []block.Block{second}, blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, "second")})
+	require.NoError(t, err, "append second")
+	select {
+	case failed := <-checkpointFailed:
+		require.Equal(t, []uint64{seq2}, failed, "seqs whose checkpoint failed")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the checkpoint never failed")
+	}
+
+	var shipped, retired bool
+	s.catalog.catMu.RLock()
+	for _, sealed := range s.catalog.sealed {
+		if sealed.Seq() == seq2 {
+			shipped, retired = sealed.IsShipped(), sealed.IsRetired()
+		}
+	}
+	s.catalog.catMu.RUnlock()
+	meta.mu.Lock()
+	m1, m2 := *meta.segments[seq1], *meta.segments[seq2]
+	meta.mu.Unlock()
+	close(looked)
+	require.False(t, shipped, "segment %d counts as shipped while its checkpoint is failing", seq2)
+	require.False(t, retired, "segment %d is retired while its checkpoint is failing", seq2)
+	require.NotZero(t, m1.ShippedAt, "segment %d row = %+v, want its stamp to stand", seq1, m1)
+	require.Zero(t, m2.ShippedAt, "segment %d row = %+v, want no stamp while its checkpoint is failing", seq2, m2)
+
+	waitFor(t, "the second segment to be stamped shipped", func() bool {
+		meta.mu.Lock()
+		defer meta.mu.Unlock()
+		return len(meta.shipped) == 2
+	})
+	got := flushes.load()
+	require.Equal(t, int64(2), got, "segments shipped %d times, want once each", got)
+	meta.mu.Lock()
+	defer meta.mu.Unlock()
+	m2 = *meta.segments[seq2]
+	require.NotZero(t, m2.ShippedAt, "segment %d row = %+v, want stamped shipped", seq2, m2)
+}
+
 // TestFailedSealStampRecordedBeforeShip: a seal whose stamp in Meta fails
 // (Postgres failing over, say) leaves the segment frozen and readable, and
 // writes move on to a new segment. The ship records the seal before it
@@ -938,7 +1087,7 @@ func TestShipStopsAtTheFirstFailure(t *testing.T) {
 	s.catalog.catMu.RUnlock()
 	slices.Sort(seqs)
 
-	require.Error(t, s.Ship(context.Background()), "Ship succeeded with the upload service down")
+	require.Error(t, s.Ship(context.Background(), nopWrites{}), "Ship succeeded with the upload service down")
 	mu.Lock()
 	if !slices.Equal(tried, seqs[:1]) {
 		mu.Unlock()
@@ -947,7 +1096,7 @@ func TestShipStopsAtTheFirstFailure(t *testing.T) {
 	mu.Unlock()
 
 	down.Store(false)
-	require.NoError(t, s.Ship(context.Background()), "Ship")
+	require.NoError(t, s.Ship(context.Background(), nopWrites{}), "Ship")
 	meta.mu.Lock()
 	shippedSeqs := make([]uint64, len(meta.shipped))
 	for i, ev := range meta.shipped {
@@ -959,7 +1108,7 @@ func TestShipStopsAtTheFirstFailure(t *testing.T) {
 	mu.Lock()
 	before := len(tried)
 	mu.Unlock()
-	require.NoError(t, s.Ship(context.Background()), "Ship of nothing")
+	require.NoError(t, s.Ship(context.Background(), nopWrites{}), "Ship of nothing")
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, tried, before, "shipped segments went to Flush again")
@@ -973,4 +1122,308 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		require.False(t, time.Now().After(deadline), "timed out waiting for %s", what)
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// TestSealAtBlockLimit: a segment already holding blocks seals before a batch
+// that would take it past SealBlocks, so the batch lands in a new segment. A
+// batch of more than SealBlocks blocks stays whole.
+func TestSealAtBlockLimit(t *testing.T) {
+	ctx := context.Background()
+	meta := newFakeMeta()
+	reported := &atomicCounter{}
+	s, err := Open(ctx, Config{
+		Dir:  t.TempDir(),
+		Meta: meta,
+		Catalog: PlaneConfig{SealBytes: 1 << 30, SealBlocks: 4, SealAge: time.Hour, Ship: true,
+			Flush:    func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil },
+			OnSealed: func() { reported.add(1) }},
+		Logger: zaptest.NewLogger(t),
+	})
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = s.Close(ctx) })
+
+	n := 0
+	appendBatch := func(blocks []block.Block) uint64 {
+		t.Helper()
+		n++
+		seq, err := s.AppendBatch(ctx, blocks, blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, fmt.Sprintf("limit-%d", n))})
+		require.NoError(t, err, "append")
+		return seq
+	}
+	var all []block.Block
+	appendBlocks := func(count int) uint64 {
+		t.Helper()
+		blocks := make([]block.Block, count)
+		for i := range blocks {
+			blocks[i] = makeBlock(t, []byte(fmt.Sprintf("block-limit-%d", len(all)+i)))
+		}
+		all = append(all, blocks...)
+		return appendBatch(blocks)
+	}
+	sealedBlocks := func() []int {
+		s.catalog.catMu.RLock()
+		defer s.catalog.catMu.RUnlock()
+		var out []int
+		for i := len(s.catalog.sealed) - 1; i >= 0; i-- {
+			out = append(out, s.catalog.sealed[i].Blocks())
+		}
+		return out
+	}
+
+	first := appendBlocks(3)
+	require.Empty(t, sealedBlocks(), "3 blocks fit under the limit of 4")
+	// Blocks the segment already holds add nothing to it: 3 + 2 repeats
+	// is still 3.
+	require.Equal(t, first, appendBatch(all[:2]), "a batch of held blocks moved on from the segment")
+	require.Empty(t, sealedBlocks())
+	// 3 + 2 is past the limit: the first segment seals with its 3.
+	second := appendBlocks(2)
+	require.NotEqual(t, first, second, "the batch went into the segment it would have overfilled")
+	require.Equal(t, []int{3}, sealedBlocks())
+	// The owner hears of that seal, from the seal loop.
+	require.Eventually(t, func() bool { return reported.load() > 0 }, 5*time.Second, 10*time.Millisecond, "the seal was not reported")
+	// 2 + 6 is past the limit, and so is the batch of 6 alone: it goes whole
+	// into a segment of its own.
+	third := appendBlocks(6)
+	require.NotEqual(t, second, third)
+	// Reaching the limit also requests a seal, which may already have run.
+	require.Equal(t, []int{3, 2}, sealedBlocks()[:2])
+	// The segment of 6 seals before it takes another block.
+	fourth := appendBlocks(1)
+	require.NotEqual(t, third, fourth)
+	require.Equal(t, []int{3, 2, 6}, sealedBlocks())
+	// A segment that reaches the limit seals without waiting for the next
+	// batch: 1 + 3 is the limit.
+	require.Equal(t, fourth, appendBlocks(3))
+	require.Eventually(t, func() bool { return len(sealedBlocks()) == 4 }, 5*time.Second, 10*time.Millisecond, "a segment at the limit did not seal")
+	require.Equal(t, []int{3, 2, 6, 4}, sealedBlocks())
+}
+
+// TestSealBlocksClampedToIndexLimit: a SealBlocks above what a segment's
+// index can list is brought down to it.
+func TestSealBlocksClampedToIndexLimit(t *testing.T) {
+	require.Equal(t, datamodel.MaxSlices, PlaneConfig{SealBlocks: datamodel.MaxSlices + 1}.withDefaults().SealBlocks)
+	require.Equal(t, 4, PlaneConfig{SealBlocks: 4}.withDefaults().SealBlocks)
+}
+
+// TestAppendRefusesBatchPastIndexLimit: a batch of more distinct blocks than
+// one segment's index can list is refused before anything is written, and
+// one made that long only by repeats is taken.
+func TestAppendRefusesBatchPastIndexLimit(t *testing.T) {
+	ctx := context.Background()
+	s, meta, _ := newTestStore(t, 1<<30, time.Hour, 6)
+
+	blocks := make([]block.Block, datamodel.MaxSlices+1)
+	for i := range blocks {
+		blocks[i] = makeBlock(t, []byte(fmt.Sprintf("past-limit-%d", i)))
+	}
+	root := blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, "past-limit")}
+	_, err := s.AppendBatch(ctx, blocks, root)
+	require.ErrorIs(t, err, ErrBatchTooLarge)
+	rows, err := meta.ListSegments(ctx, blockstore.PlaneCatalog, "")
+	require.NoError(t, err, "ListSegments")
+	require.Empty(t, rows, "the refused batch opened a segment")
+
+	blocks[len(blocks)-1] = blocks[0]
+	_, err = s.AppendBatch(ctx, blocks, root)
+	require.NoError(t, err, "a batch of MaxSlices distinct blocks")
+}
+
+// openStoreSealingAt opens a store whose segments seal only on block count,
+// at limit, and that ships only when the test calls Ship.
+func openStoreSealingAt(t *testing.T, limit int) (*Store, *fakeMeta) {
+	t.Helper()
+	ctx := context.Background()
+	meta := newFakeMeta()
+	s, err := Open(ctx, Config{
+		Dir:  t.TempDir(),
+		Meta: meta,
+		Catalog: PlaneConfig{SealBytes: 1 << 30, SealBlocks: limit, SealAge: time.Hour, Ship: true,
+			Flush: func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil }},
+		Logger: zaptest.NewLogger(t),
+	})
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = s.Close(ctx) })
+	return s, meta
+}
+
+// appendNamed appends count new blocks, named for name, as one batch.
+func appendNamed(ctx context.Context, t *testing.T, s *Store, name string, count int) ([]block.Block, uint64, error) {
+	t.Helper()
+	blocks := make([]block.Block, count)
+	for i := range blocks {
+		blocks[i] = makeBlock(t, []byte(fmt.Sprintf("%s-%d", name, i)))
+	}
+	seq, err := s.AppendBatch(ctx, blocks, blockstore.OpRoot{Bucket: "bk", Root: makeRoot(t, name)})
+	return blocks, seq, err
+}
+
+// TestAppendFailsWhenTheFullSegmentCannotFreeze: a batch that would carry
+// the open segment past SealBlocks fails when that segment cannot freeze,
+// and writes nothing. The segment stays open, and the batch goes into a new
+// one once the segment can seal.
+func TestAppendFailsWhenTheFullSegmentCannotFreeze(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openStoreSealingAt(t, 4)
+
+	held, first, err := appendNamed(ctx, t, s, "held", 3)
+	require.NoError(t, err, "append")
+	s.catalog.catMu.RLock()
+	open := s.catalog.open
+	s.catalog.catMu.RUnlock()
+	// A freeze hashes the CAR by its path, so it fails while the file is
+	// under another name.
+	away := open.CARPath() + ".away"
+	require.NoError(t, os.Rename(open.CARPath(), away))
+
+	refused, _, err := appendNamed(ctx, t, s, "over", 2)
+	require.Error(t, err, "append past the limit while the segment cannot freeze")
+	require.Equal(t, StateOpen, open.State(), "the segment that failed to freeze")
+	require.Equal(t, 3, open.Blocks(), "the failed batch reached the segment")
+	_, err = s.Get(ctx, refused[0].Cid())
+	require.ErrorIs(t, err, blockstore.ErrNotFound, "a block of the failed batch")
+	got, err := s.Get(ctx, held[0].Cid())
+	require.NoError(t, err, "a block the segment held before the failure")
+	require.Equal(t, held[0].RawData(), got.RawData())
+
+	require.NoError(t, os.Rename(away, open.CARPath()))
+	_, second, err := appendNamed(ctx, t, s, "over", 2)
+	require.NoError(t, err, "append once the segment can freeze")
+	require.NotEqual(t, first, second, "the batch went into the segment it would have overfilled")
+	require.Equal(t, StateSealed, open.State())
+	require.Equal(t, 3, open.Blocks())
+}
+
+// TestAppendGoesOnWhenTheFullSegmentsSealIsNotRecorded: a batch that would
+// carry the open segment past SealBlocks still lands, in a new segment, when
+// the full segment froze but its seal was not recorded. The ship of the full
+// segment records the seal first.
+func TestAppendGoesOnWhenTheFullSegmentsSealIsNotRecorded(t *testing.T) {
+	ctx := context.Background()
+	s, meta := openStoreSealingAt(t, 4)
+
+	_, first, err := appendNamed(ctx, t, s, "held", 3)
+	require.NoError(t, err, "append")
+	meta.mu.Lock()
+	meta.failSeals = 1
+	meta.mu.Unlock()
+
+	over, second, err := appendNamed(ctx, t, s, "over", 2)
+	require.NoError(t, err, "append past the limit while the seal cannot be recorded")
+	require.NotEqual(t, first, second, "the batch went into the segment it would have overfilled")
+	got, err := s.Get(ctx, over[0].Cid())
+	require.NoError(t, err, "a block of the batch")
+	require.Equal(t, over[0].RawData(), got.RawData())
+	meta.mu.Lock()
+	require.Equal(t, 0, meta.failSeals, "the seal was not tried")
+	require.Equal(t, StateOpen, meta.segments[first].State, "the row of the segment whose seal failed")
+	meta.mu.Unlock()
+
+	require.NoError(t, s.Ship(ctx, &metaWrites{m: meta}), "Ship")
+	meta.mu.Lock()
+	defer meta.mu.Unlock()
+	require.Len(t, meta.shipped, 1)
+	require.Equal(t, first, meta.shipped[0].seq)
+	require.True(t, meta.shipped[0].rowSealed, "segment %d shipped while its row wasn't stamped sealed", first)
+}
+
+// stripes is the pair of stripes a segment's row records.
+type stripes struct{ car, index multihash.Multihash }
+
+// soleRowStripes is the stripes on meta's only segment row.
+func soleRowStripes(t *testing.T, meta *fakeMeta) stripes {
+	t.Helper()
+	meta.mu.Lock()
+	defer meta.mu.Unlock()
+	require.Len(t, meta.segments, 1, "segment rows")
+	for _, m := range meta.segments {
+		return stripes{m.CARStripe, m.IndexStripe}
+	}
+	return stripes{}
+}
+
+// openStoreWithOneSealedSegment opens a store whose catalog plane ships
+// with pc's Flush and Stripes, and seals one segment in it.
+func openStoreWithOneSealedSegment(t *testing.T, pc PlaneConfig) (*Store, *fakeMeta) {
+	t.Helper()
+	pc.SealBytes, pc.SealAge, pc.Ship = 64, time.Hour, true
+	meta := newFakeMeta()
+	s, err := Open(t.Context(), Config{Dir: t.TempDir(), Meta: meta, Catalog: pc, Logger: zaptest.NewLogger(t)})
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	// The batch is over SealBytes, so it seals its segment.
+	_, err = s.AppendBatch(t.Context(), []block.Block{makeBlock(t, make([]byte, 80))},
+		blockstore.OpRoot{Bucket: "any-bucket", Root: makeRoot(t, "any-root")})
+	require.NoError(t, err, "append")
+	waitFor(t, "the segment to seal", func() bool {
+		s.catalog.catMu.RLock()
+		defer s.catalog.catMu.RUnlock()
+		return len(s.catalog.sealed) == 1
+	})
+	return s, meta
+}
+
+// anyStripes is a Stripes hook that names the same two stripes for every
+// segment, and the stripes it names.
+func anyStripes() (func(*Segment) (multihash.Multihash, multihash.Multihash, error), stripes) {
+	want := stripes{car: multihash.Multihash("any car stripe"), index: multihash.Multihash("any index stripe")}
+	return func(*Segment) (multihash.Multihash, multihash.Multihash, error) { return want.car, want.index, nil }, want
+}
+
+func TestShipRecordsBothStripesOnTheRowBeforeTheFlushRuns(t *testing.T) {
+	hook, want := anyStripes()
+	var meta *fakeMeta
+	var atFlush stripes
+	s, meta := openStoreWithOneSealedSegment(t, PlaneConfig{
+		Stripes: hook,
+		Flush: func(context.Context, *Segment) (multihash.Multihash, error) {
+			atFlush = soleRowStripes(t, meta)
+			return nil, nil
+		},
+	})
+
+	require.NoError(t, s.Ship(t.Context(), nopWrites{}))
+
+	require.Equal(t, want, atFlush)
+}
+
+func TestTheRowKeepsBothStripesWhenTheFlushFails(t *testing.T) {
+	hook, want := anyStripes()
+	down := errors.New("upload service down")
+	s, meta := openStoreWithOneSealedSegment(t, PlaneConfig{
+		Stripes: hook,
+		Flush:   func(context.Context, *Segment) (multihash.Multihash, error) { return nil, down },
+	})
+
+	require.ErrorIs(t, s.Ship(t.Context(), nopWrites{}), down)
+
+	require.Equal(t, want, soleRowStripes(t, meta))
+}
+
+func TestShipRecordsNoStripesWithoutAStripesHook(t *testing.T) {
+	s, meta := openStoreWithOneSealedSegment(t, PlaneConfig{
+		Flush: func(context.Context, *Segment) (multihash.Multihash, error) { return nil, nil },
+	})
+
+	require.NoError(t, s.Ship(t.Context(), nopWrites{}))
+
+	require.Equal(t, stripes{}, soleRowStripes(t, meta))
+}
+
+func TestShipFailsBeforeTheFlushWhenTheStripesCannotBeRecorded(t *testing.T) {
+	hook, _ := anyStripes()
+	flushed := false
+	s, meta := openStoreWithOneSealedSegment(t, PlaneConfig{
+		Stripes: hook,
+		Flush: func(context.Context, *Segment) (multihash.Multihash, error) {
+			flushed = true
+			return nil, nil
+		},
+	})
+	meta.failStripes = errors.New("registry down")
+
+	err := s.Ship(t.Context(), nopWrites{})
+
+	require.ErrorIs(t, err, meta.failStripes)
+	require.False(t, flushed, "the segment was flushed with no record of its stripes")
 }

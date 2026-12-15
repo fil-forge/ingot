@@ -10,8 +10,9 @@ import (
 // block in the IPLD blockstore. The MST leaf for an object key points
 // at this record's CID. Body describes the object's bytes as an
 // ordered list of content-addressed blobs (see Body / BlobList). It is
-// stored under the "/objectmanifest/1" union key; ObjectManifestV0 decodes
-// the "/objectmanifest/0" form.
+// stored under the "/objectmanifest/1" union key, or as a StripedManifest
+// under "/objectmanifest/2" when its body is striped; ObjectManifestV0
+// decodes the "/objectmanifest/0" form.
 type ObjectManifest struct {
 	Key         string `cborgen:"k"`
 	ContentType string `cborgen:"ct"`
@@ -90,7 +91,8 @@ type ObjectManifest struct {
 // is a single blob; an object larger than max_blob_size is a coarse
 // split into N blobs (no fine chunking); a multipart object is the
 // ordered union of its parts' blobs. A zero-byte object has no blobs.
-// Blobs is read through Index and written by BuildBlobList.
+// Blobs is read through Index and written by BuildBlobList. A body stored
+// as erasure coding stripes lists Stripes instead (see StripedBody).
 //
 // Size is the total byte count. MD5 is the whole-object md5, the source for
 // a single-part object's S3 ETag. BLAKE3 is the whole-object digest clients
@@ -100,6 +102,11 @@ type Body struct {
 	Size  int64    `cborgen:"s"`
 	MD5   []byte   `cborgen:"m"`
 	Blobs BlobList `cborgen:"bl"`
+	// Stripes lists the stripes of a body stored as erasure coding stripes,
+	// in place of Blobs, which is then empty. Nil for a body of blobs. It is
+	// not part of this type's encoding: a manifest whose body is striped is
+	// written as a StripedManifest under "/objectmanifest/2".
+	Stripes *StripeList `cborgen:"-"`
 
 	// BLAKE3 is the blake3 multihash of the whole body, the digest the
 	// x-cid header carries as a raw-codec CID. Nil in blocks written before

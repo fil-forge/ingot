@@ -527,23 +527,6 @@ func (h *haltingConcluder) ConcludeBlobs(ctx context.Context, space did.DID, par
 	return locations, errors.New("upload service went away")
 }
 
-// failOncePutLocation is a location store whose next PutLocation fails,
-// remembering which blob it refused; every later write goes through.
-type failOncePutLocation struct {
-	registry.LocationStore
-	armed   bool
-	refused multihash.Multihash
-}
-
-func (f *failOncePutLocation) PutLocation(ctx context.Context, loc registry.BlobLocation) error {
-	if f.armed {
-		f.armed = false
-		f.refused = loc.Digest
-		return errors.New("locations table unavailable")
-	}
-	return f.LocationStore.PutLocation(ctx, loc)
-}
-
 // failDeletePark is a park store that refuses its next `fails` deletes,
 // leaving a row behind for a blob whose acceptance is fully recorded.
 type failDeletePark struct {
@@ -700,16 +683,13 @@ func (l locatedEverywhere) GetLocation(ctx context.Context, space did.DID, diges
 	return loc, err
 }
 
-// TestUploadPartToleratesFailedStaleParkDelete: a part whose content is
-// already located is durable the moment its dedup is recorded, so failing to
-// drop a stale park row for it must not fail the write. Complete's dedup path
-// drops the row instead.
-func TestUploadPartToleratesFailedStaleParkDelete(t *testing.T) {
+// TestCompleteDropsAStaleParkOfADedupPart: a part whose content is already
+// located is durable the moment its dedup is recorded, and a stale park row
+// left for it, as a Complete that failed after recording the acceptance
+// leaves one, is dropped by Complete's dedup path.
+func TestCompleteDropsAStaleParkOfADedupPart(t *testing.T) {
 	hc := &haltingConcluder{}
-	parks := &failDeletePark{fails: 1}
 	b, mem := newDeferredBackend(t, hc, func(d *Deps) {
-		parks.ParkStore = d.Parks
-		d.Parks = parks
 		d.Locations = locatedEverywhere{LocationStore: d.Locations}
 	})
 	ctx := context.Background()
@@ -718,8 +698,7 @@ func TestUploadPartToleratesFailedStaleParkDelete(t *testing.T) {
 
 	uploadID := mpCreate(t, b, key, "", "")
 	out, err := mpUploadPart(t, b, key, uploadID, 1, testBody(int(backend.MinPartSize)), nil)
-	require.NoError(t, err, "UploadPart of a located blob failed on a park delete")
-	require.LessOrEqual(t, parks.fails, 0, "the park store never refused a delete")
+	require.NoError(t, err, "UploadPart of a located blob")
 	digests := hygienePartDigests(t, mem, uploadID, 1)
 	require.Len(t, digests, 1, "part digests")
 	d := digests[0]
@@ -1278,50 +1257,36 @@ func TestUploadPartFailedRowWriteReleasesItsBlobs(t *testing.T) {
 	require.NoError(t, err, "retry UploadPart")
 }
 
-// failShred is an encryption-params store whose next `fails` deletes fail,
-// as a registry outage does during a release's crypto-shred.
-type failShred struct {
-	registry.EncryptionParamsStore
-	fails int
-}
-
-func (f *failShred) DeleteEncryptionParams(ctx context.Context, space did.DID, digest multihash.Multihash) error {
-	if f.fails > 0 {
-		f.fails--
-		return errors.New("encryption params table unavailable")
-	}
-	return f.EncryptionParamsStore.DeleteEncryptionParams(ctx, space, digest)
-}
-
 // TestReleaseKeepsIntentUntilLocalCleanupSucceeds: a release of a parked
-// part blob fails at its crypto-shred. The intent and the park must survive
-// that attempt; the retry then aborts the blob on the provider and finishes
-// the local cleanup.
+// part blob fails at its network step. Its crypto-shred has committed
+// already, at the release's checkpoint; the intent and the park survive the
+// attempt, since their rows go with the release's commit, and the retry then
+// aborts the blob on the provider and finishes the local cleanup.
 func TestReleaseKeepsIntentUntilLocalCleanupSucceeds(t *testing.T) {
 	rm := &recordingRemover{}
 	mp := &failPutPart{fails: 1}
-	shred := &failShred{}
-	b, mem := newDeferredBackend(t, &parkingUploader{}, func(d *Deps) {
+	pu := &parkingUploader{}
+	b, mem := newDeferredBackend(t, pu, func(d *Deps) {
 		mp.MultipartStore = d.Multipart
 		d.Multipart = mp
-		shred.EncryptionParamsStore = d.EncParams
-		d.EncParams = shred
 		d.Remover = rm
 	})
 	ctx := context.Background()
-	key := "shred-fails"
+	key := "abort-fails"
 	uploadID := mpCreate(t, b, key, "", "")
-	// The in-request release attempt fails its shred; the record stays.
-	shred.fails = 1
+	// The in-request release attempt fails its abort; the record stays.
+	pu.abortFails = 1
 	_, err := mpUploadPart(t, b, key, uploadID, 1, testBody(int(backend.MinPartSize)), nil)
 	require.Error(t, err, "UploadPart succeeded although the part row write failed")
-	require.LessOrEqual(t, shred.fails, 0, "the shred was never attempted")
+	require.LessOrEqual(t, pu.abortFails, 0, "the abort was never attempted")
 	pending, _ := mem.ListReleasesBySpace(ctx, mem.bk())
 	require.Len(t, pending, 1, "pending releases after the failed attempt")
 	d := pending[0].Digest
 	in, err := mem.IntentByDigest(ctx, d)
 	require.NoError(t, err, "intent after the failed attempt")
 	require.Equal(t, registry.IntentParked, in.State, "intent after the failed attempt")
+	_, err = mem.GetEncryptionParams(ctx, mem.bk(), d)
+	require.ErrorIs(t, err, registry.ErrNotFound, "the shred did not commit before the failed abort")
 
 	drainReleases(t, b)
 	_, err = mem.IntentByDigest(ctx, d)

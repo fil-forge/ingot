@@ -71,7 +71,7 @@ sequenceDiagram
     S-->>C: the segment's seq (licenses the commit's root advance)
     C->>DB: with the task's commit: journal the batch's blocks under the segment<br/>(none once it has shipped), guarded root advance: one tx
 
-    Note over S,FS: seal when size >= SealBytes or age >= SealAge<br/>(also at Close, and recovery force-seals)
+    Note over S,FS: seal when size >= SealBytes, blocks >= SealBlocks or age >= SealAge<br/>(also before a batch that would pass SealBlocks, at Close, and recovery force-seals)
     S->>FS: freeze: fsync, hash CAR, open it read-only, close the write fd
     S->>FS: record: write .idx (tmp + fsync, rename, fsync dir)
     S->>DB: record: MarkSegmentSealed(size, sha256, op-roots) in one tx
@@ -80,8 +80,9 @@ sequenceDiagram
     Q->>S: ShipBucket: the sealed segments still unshipped, oldest first
 
     S->>FS: measure dead bytes once: walk from the last op-root through<br/>this segment's own blocks (a failure leaves it unmeasured)
+    S->>DB: with a Stripes hook that names any: MarkSegmentStripes(car_stripe, index_stripe),<br/>on every attempt, before anything is sent (a failure fails the attempt)
     S->>F: Flush(segment)
-    F->>F: SubmitShard: /blob/add the CAR to sprue, PUT, conclude, receipt<br/>(index publish is best-effort, space resolved via reg.Get at ship time)
+    F->>F: SubmitShard: /blob/add the CAR to sprue (/stripe/add of three copies<br/>in a region that codes), PUT, conclude, receipt<br/>(index publish is best-effort, space resolved via reg.Get at ship time)
     F->>DB: PutLocation(shard) + PutInclusions(every inner block)
     Note over F,DB: recorded before the shipped stamp, so retention<br/>can never retire blocks reads cannot resolve
     F-->>S: index digest
@@ -94,8 +95,8 @@ A batch may be empty of blocks: an MST mutation can produce a new root that
 points only at nodes already materialized in a prior segment, so `AppendBatch`
 is called with the op-root alone.
 
-The log seals on its own trigger and reports each seal to the callback its
-owner sets with `Manager.OnSealed`, holding the seals reported before then,
+The log seals on its own trigger and reports its seals to the callback its
+owner sets with `Manager.OnSealed` (one report can cover several seals), holding the seals reported before then,
 those of the buckets the open recovered among them. The owner, the bucket
 queue (`bucketqueue.Queue.QueueShip`, which hands itself to the log when it
 is built), queues a `queue-bucket.ship` on
@@ -144,6 +145,12 @@ stateDiagram-v2
   its CAR `sha256` and `index_digest`, because those blobs stay registered
   in the bucket's space until `DeleteBucket` releases them; its op-root rows
   are dropped. Recovery and the startup sweep read only unretired rows.
+- `car_stripe` and `index_stripe` name the stripes a ship stores the CAR and
+  its index blob as (the multihash of each S). The ship writes them before
+  each `Flush`, so an interrupted ship has stored nothing the row does not
+  name, and `DeleteBucket` sends `/stripe/remove` for a blob whose row names
+  a stripe and `/blob/remove` for one whose row names none. A retired row
+  keeps them. They are NULL when the ship stores blobs.
 - With `Ship=false` a segment stays sealed on disk forever: the sole source
   for local reads, with its blocks also journaled in Postgres for good, since
   nothing ships them.
@@ -266,10 +273,12 @@ func (m *Manager) OnSealed(fn func(bucket string))
 
 type PlaneConfig struct {
     SealBytes int64         // open-segment CAR size threshold (0 -> 64 MiB)
+    SealBlocks int          // most blocks one segment holds (0, or more than an index lists -> 131,072)
     SealAge   time.Duration // max open age before sealing (0 -> 5s); ticker paces at SealAge/4
     Ship      bool          // false -> never ship, retained forever
     Flush     FlushFunc     // ships one sealed CAR; set by the Manager from FlushFor
-    OnSealed  func()        // told after each seal, and at open for any segment left unshipped
+    Stripes   func(*Segment) (car, index multihash.Multihash, err error) // optional: the stripes Flush stores, recorded on the row before each Flush
+    OnSealed  func()        // told after a seal, and at open for any segment left unshipped; one call can cover several seals
     Retain    int           // shipped CARs kept locally (0 -> 6); ignored when !Ship
 }
 ```
@@ -277,15 +286,17 @@ type PlaneConfig struct {
 The host (`server.go`) binds the per-bucket ship closure via
 `newBucketFlushFunc(uploader, registry, locations, inclusions, bucket)`, which
 builds a `uploader.CARShard` from the `Segment` accessors, calls
-`uploader.SubmitShard`, and records the location/inclusion rows.
+`uploader.SubmitShard`, and records the location/inclusion rows. When the
+uploader is a `uploader.CatalogStriper`, the host also sets `Stripes`
+(`newSegmentStripesFunc`), which names the stripes of that same shard.
 
 ## Key symbols
 
 | Where | Symbols |
 |---|---|
-| `manager.go` | `Manager` (per-bucket log, the production `blockstore.Log`): `ManagerConfig`, `OpenManager`, `AppendBatch`, `Get`, `ShipBucket`, `Close`; `QuiesceBucketLog`, `ReleaseRetiredSegments`, `ShippedSegmentDigests`, `RemoveBucketLog` (DeleteBucket's seams) |
+| `manager.go` | `Manager` (per-bucket log, the production `blockstore.Log`): `ManagerConfig`, `OpenManager`, `AppendBatch`, `Get`, `ShipBucket`, `Close`; `QuiesceBucketLog`, `ReleaseRetiredSegments`, `ShippedSegmentBlobs`, `RemoveBucketLog` (DeleteBucket's seams) |
 | `store.go` | `Store` (one bucket's catalog log): `Open`, `AppendBatch`, `Get`, `Ship`, `Close` |
-| `planelog.go` | `PlaneLog` (the pipeline): `openPlaneLog`, `Append`, `Get`, `Ship`, `Close`; `sealOpenIfDue`, `notifySealed`, `shipOne`, `runRetention`, `sealTickerLoop` |
+| `planelog.go` | `PlaneLog` (the pipeline): `openPlaneLog`, `Append`, `Get`, `Ship`, `Close`; `sealOpenIfDue`, `notifySealed`, `shipOne`, `recordStripes`, `runRetention`, `sealTickerLoop` |
 | `segment.go` | `Segment`: `createOpenSegment`, `append`, `seal`, `markShipped`, `retire`, `get`; `.idx`/`.ops` codecs |
 | `dead.go` | `(*Segment).deadOnArrival` / `deadBytes` (the dead-on-arrival walk the ship records) |
 | `catalogwalk.go` | `WalkCatalog`, `CatalogWalk`, `FetchSegment` (a bucket's live catalog walked over its segment files and, through `FetchSegment`, the shipped segments it needs from Forge; read-only; `ingot catalog usage`) |

@@ -76,9 +76,13 @@ func DeletedPartTrees(uploadID string) Statement {
 // its bucket, take the part's pending references over, queue the
 // upload's accept, and queue a release, due now and carrying release's
 // authority, of each blob the replaced row named and p does not; those blobs
-// are returned for the caller to run. An upload missing or no longer open is
-// ErrNotFound, and a reference already gone ErrReferenceExpired. The writes
-// run on the upload's subject, so the row read here is the one they replace.
+// are returned for the caller to run. A row with stripe records names
+// stripes: the replaced row's kind says the list its releases are in
+// (CommitWrites.StripeReleases for stripes), and p's the list its
+// references' expiries are in. An upload missing
+// or no longer open is ErrNotFound, and a reference already gone
+// ErrReferenceExpired. The writes run on the upload's subject, so the row
+// read here is the one they replace.
 func (r *Postgres) PartWrites(ctx context.Context, p MultipartPart, tree *PartTree) (CommitWrites, error) {
 	var w CommitWrites
 	var spaceStr, state string
@@ -94,9 +98,11 @@ func (r *Postgres) PartWrites(ctx context.Context, p MultipartPart, tree *PartTr
 		return w, fmt.Errorf("registry: put part: session space: %w", err)
 	}
 	var replaced []multihash.Multihash
+	var replacedStripes bool
 	err = r.pool.QueryRow(ctx,
-		`SELECT blob_digests FROM ingot.multipart_parts WHERE upload_id = $1 AND part_number = $2`,
-		p.UploadID, p.PartNumber).Scan(&replaced)
+		`SELECT blob_digests, coalesce(cardinality(stripe_records), 0) > 0
+		   FROM ingot.multipart_parts WHERE upload_id = $1 AND part_number = $2`,
+		p.UploadID, p.PartNumber).Scan(&replaced, &replacedStripes)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return w, fmt.Errorf("registry: put part: read replaced: %w", err)
 	}
@@ -120,17 +126,17 @@ func (r *Postgres) PartWrites(ctx context.Context, p MultipartPart, tree *PartTr
 	// upload's subject already keeps a Complete or an Abort from running
 	// meanwhile.
 	w.Guards = append(w.Guards, Statement{
-		`INSERT INTO ingot.multipart_parts (upload_id, part_number, etag_md5, size, checksum, blob_digests, span_lengths, state, unaccepted)
-		 SELECT s.upload_id, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $8 = 'parked' THEN $6::bytea[] ELSE '{}' END
+		`INSERT INTO ingot.multipart_parts (upload_id, part_number, etag_md5, size, checksum, blob_digests, span_lengths, state, unaccepted, stripe_records)
+		 SELECT s.upload_id, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $8 = 'parked' THEN $6::bytea[] ELSE '{}' END, $10
 		   FROM ingot.multipart_sessions s
 		  WHERE s.upload_id = $1 AND s.state = $9
 		 ON CONFLICT (upload_id, part_number) DO UPDATE
 		   SET etag_md5 = EXCLUDED.etag_md5, size = EXCLUDED.size, checksum = EXCLUDED.checksum,
 		       blob_digests = EXCLUDED.blob_digests, span_lengths = EXCLUDED.span_lengths, state = EXCLUDED.state,
-		       unaccepted = EXCLUDED.unaccepted`,
-		[]any{p.UploadID, p.PartNumber, p.ETagMD5, p.Size, p.Checksum, p.BlobDigests, p.SpanLengths, pstate, SessionOpen},
+		       unaccepted = EXCLUDED.unaccepted, stripe_records = EXCLUDED.stripe_records`,
+		[]any{p.UploadID, p.PartNumber, p.ETagMD5, p.Size, p.Checksum, p.BlobDigests, p.SpanLengths, pstate, SessionOpen, p.StripeRecords},
 	})
-	if err := r.refWrites(ctx, &w, p.Refs); err != nil {
+	if err := r.refWrites(ctx, &w, p.Refs, len(p.StripeRecords) > 0); err != nil {
 		return CommitWrites{}, err
 	}
 	// The tree row follows the part row: a superseding part without a tree
@@ -155,16 +161,23 @@ func (r *Postgres) PartWrites(ctx context.Context, p MultipartPart, tree *PartTr
 	// (a part blob was never readable through the catalog, so no reader
 	// grace is owed).
 	for _, d := range digestsDropped(replaced, p.BlobDigests) {
-		w.Releases = append(w.Releases, BlobRelease{Space: space, Digest: d, At: DueNow()})
+		r := BlobRelease{Space: space, Digest: d, At: DueNow()}
+		if replacedStripes {
+			w.StripeReleases = append(w.StripeReleases, r)
+		} else {
+			w.Releases = append(w.Releases, r)
+		}
 	}
 	return w, nil
 }
 
 // refWrites adds the writes that take refs, pending references, over for
-// the row the commit writes: all or none, with their expiries cancelled. A
-// reference already gone is ErrReferenceExpired; one that goes before the
-// writes commit fails their guard.
-func (r *Postgres) refWrites(ctx context.Context, w *CommitWrites, refs []taskrunner.TaskID) error {
+// the row the commit writes: all or none, with their expiries cancelled. The
+// references are to stripes when stripe is set, and to blobs otherwise, which
+// says the queue their expiries are on. A reference already gone is
+// ErrReferenceExpired; one that goes before the writes commit fails their
+// guard.
+func (r *Postgres) refWrites(ctx context.Context, w *CommitWrites, refs []taskrunner.TaskID, stripe bool) error {
 	refs = sortedRefs(refs)
 	if len(refs) == 0 {
 		return nil
@@ -179,6 +192,10 @@ func (r *Postgres) refWrites(ctx context.Context, w *CommitWrites, refs []taskru
 		return ErrReferenceExpired
 	}
 	w.Guards = append(w.Guards, takeoverGuard(refs))
-	w.Expiries = append(w.Expiries, expires...)
+	if stripe {
+		w.StripeExpiries = append(w.StripeExpiries, expires...)
+	} else {
+		w.Expiries = append(w.Expiries, expires...)
+	}
 	return nil
 }

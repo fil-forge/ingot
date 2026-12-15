@@ -34,7 +34,7 @@ import (
 //	go test -tags itest ./itest -run TestForgeWriteLockedTenantIsReadOnly -v -timeout 900s
 func TestForgeWriteLockedTenantIsReadOnly(t *testing.T) {
 	ctx := t.Context()
-	s, endpoint := forgeStack(t)
+	s, endpoint := sharedForgeStack(t)
 
 	const tenant, bucket, spare = "writelock", "writelock-bkt", "writelock-spare"
 	svcAK, svcSK := hiltProvisionTenant(t, ctx, s, tenant)

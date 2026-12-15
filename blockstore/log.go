@@ -5,6 +5,7 @@ import (
 
 	block "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
+	"github.com/multiformats/go-multihash"
 )
 
 // OpRoot ties a single batch of block writes to the bucket Root
@@ -16,6 +17,16 @@ type OpRoot struct {
 	Bucket string
 	// Root is the new MST root the batch produces.
 	Root cid.Cid
+}
+
+// SegmentBlob is a blob a catalog segment's ship stores in its bucket's
+// space, the segment's CAR or its sharded-dag-index blob. Stripe is the
+// multihash of S when the segment's row records the blob as stored as a
+// stripe, which S alone names: Digest can be empty then. Stripe is empty for
+// a blob stored through /blob/add, which Digest names.
+type SegmentBlob struct {
+	Digest multihash.Multihash
+	Stripe multihash.Multihash
 }
 
 // BlockLoc points at a block's payload bytes inside a CAR file —
@@ -58,6 +69,17 @@ func (p Plane) String() string {
 	default:
 		return "unknown"
 	}
+}
+
+// Writes lists statements for the commit of the task a log operation runs
+// in, as a taskrunner.Exec does. A ship records each segment on it once the
+// segment is on Forge, and checkpoints before it ships the next, so a
+// shipped segment is never left unrecorded.
+type Writes interface {
+	// Write adds a statement to the task's write list.
+	Write(ctx context.Context, sql string, args ...any) error
+	// Checkpoint commits the writes listed so far.
+	Checkpoint(ctx context.Context) error
 }
 
 // Log is the journaling tier — an append-only block store with

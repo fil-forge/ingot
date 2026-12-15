@@ -241,6 +241,14 @@ func ReadBlobRefs(ctx context.Context, idx BlobIndex) (BlobRefs, error) {
 // the extents are logged and shipped with the manifest that names them.
 // Identical refs give identical CIDs.
 func BuildBlobList(ctx context.Context, w blockstore.Writer, refs BlobRefs, sizes BlobListSizes) (BlobList, error) {
+	return cutList(refs, sizes, func(entries []BlobEntry) (cid.Cid, error) {
+		return w.Put(ctx, &EnvelopedBlobExtent{Extent: &BlobExtent{Entries: entries}})
+	})
+}
+
+// cutList checks refs and cuts them into a Head and extents of the given
+// sizes, storing each extent's entries with putExtent.
+func cutList(refs BlobRefs, sizes BlobListSizes, putExtent func([]BlobEntry) (cid.Cid, error)) (BlobList, error) {
 	if err := sizes.validate(); err != nil {
 		return BlobList{}, err
 	}
@@ -261,9 +269,9 @@ func BuildBlobList(ctx context.Context, w blockstore.Writer, refs BlobRefs, size
 	list := BlobList{Head: blobEntries(refs[:head])}
 	for i := head; i < len(refs); i += sizes.extent() {
 		chunk := refs[i:min(i+sizes.extent(), len(refs))]
-		c, err := w.Put(ctx, &EnvelopedBlobExtent{Extent: &BlobExtent{Entries: blobEntries(chunk)}})
+		c, err := putExtent(blobEntries(chunk))
 		if err != nil {
-			return BlobList{}, fmt.Errorf("bucket: put blob extent: %w", err)
+			return BlobList{}, fmt.Errorf("bucket: put extent: %w", err)
 		}
 		list.Extents = append(list.Extents, ExtentRef{Offset: chunk[0].Start, Link: c})
 	}
@@ -281,7 +289,16 @@ func blobEntries(refs []BlobRef) []BlobEntry {
 // Index reads the body's stored blob list, fetching extents through store
 // under space (the bucket's read store, or the commit's transaction).
 func (b *Body) Index(store blockstore.Reader, space did.DID) BlobIndex {
-	return &storedIndex{store: store, space: space, list: b.Blobs, size: b.Size, loaded: -1}
+	x := &storedIndex{store: store, space: space, list: b.Blobs, size: b.Size, loaded: -1}
+	if b.Striped() {
+		x.stripes = true
+		head, err := stripeBlobEntries(b.Stripes.Head)
+		if err != nil {
+			x.checked, x.err = true, err
+		}
+		x.list = BlobList{Head: head, Extents: b.Stripes.Extents}
+	}
+	return x
 }
 
 // storedIndex is the BlobIndex over a stored BlobList. Extent e (0 is Head,
@@ -292,9 +309,12 @@ type storedIndex struct {
 	space did.DID
 	list  BlobList
 	size  int64
+	// stripes says the list is a StripeList's, whose extents are stripe
+	// extent blocks.
+	stripes bool
 
 	checked bool
-	err     error // the list's shape, checked on first use
+	err     error // the list's shape, checked on first use, or its Head's bad stripe
 	loaded  int   // the extent refs holds; -1 for none
 	refs    []BlobRef
 }
@@ -355,11 +375,22 @@ func (x *storedIndex) load(ctx context.Context, e int) ([]BlobRef, error) {
 	entries := x.list.Head
 	if e > 0 {
 		ref := x.list.Extents[e-1]
-		var env EnvelopedBlobExtent
-		if err := x.store.Get(ctx, x.space, ref.Link, &env); err != nil {
-			return nil, fmt.Errorf("bucket: load blob extent %d (%s): %w", e-1, ref.Link, err)
+		if x.stripes {
+			var env EnvelopedStripeExtent
+			if err := x.store.Get(ctx, x.space, ref.Link, &env); err != nil {
+				return nil, fmt.Errorf("bucket: load stripe extent %d (%s): %w", e-1, ref.Link, err)
+			}
+			var err error
+			if entries, err = stripeBlobEntries(env.Extent.Entries); err != nil {
+				return nil, fmt.Errorf("bucket: stripe extent %d (%s): %w", e-1, ref.Link, err)
+			}
+		} else {
+			var env EnvelopedBlobExtent
+			if err := x.store.Get(ctx, x.space, ref.Link, &env); err != nil {
+				return nil, fmt.Errorf("bucket: load blob extent %d (%s): %w", e-1, ref.Link, err)
+			}
+			entries = env.Extent.Entries
 		}
-		entries = env.Extent.Entries
 	}
 	refs, err := extentRefs(entries, x.extentStart(e), x.extentStart(e+1))
 	if err != nil {

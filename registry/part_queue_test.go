@@ -90,6 +90,22 @@ func runPartQueueSuite(t *testing.T, pool *pgxpool.Pool, st partQueueStore) {
 		require.Error(t, err, "PutPart with mismatched sizes was accepted")
 	})
 
+	t.Run("a part recorded as stripes reads back with their records", func(t *testing.T) {
+		striped := id + "-striped"
+		require.NoError(t, st.CreateSession(ctx, registry.MultipartSession{UploadID: striped, Bucket: "b", ObjectKey: "k", Space: space}), "CreateSession")
+		t.Cleanup(func() { _ = st.DeleteSession(ctx, striped) })
+		p := registry.MultipartPart{UploadID: striped, PartNumber: 3, ETagMD5: []byte{3}, Size: 1, BlobDigests: []multihash.Multihash{{0xd3}}, SpanLengths: []int64{1},
+			StripeRecords: [][]byte{[]byte("any record")}, State: registry.PartAccepted}
+		_, err := st.PutPart(ctx, p, nil)
+		require.NoError(t, err, "PutPart")
+
+		parts, err := st.ListParts(ctx, striped)
+
+		require.NoError(t, err, "ListParts")
+		require.Len(t, parts, 1)
+		require.Equal(t, p.StripeRecords, parts[0].StripeRecords)
+	})
+
 	t.Run("a part recorded without span lengths reads back without them", func(t *testing.T) {
 		// Rows written before span_lengths existed hold NULL there; the
 		// reader derives the lengths per blob instead.

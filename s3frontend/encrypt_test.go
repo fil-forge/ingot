@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/hpke"
 	"crypto/md5"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"testing"
+	"testing/cryptotest"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -19,6 +22,8 @@ import (
 	"github.com/filecoin-project/go-fee"
 	"github.com/filecoin-project/go-fee/cose"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/fil-forge/ingot/tenantkey"
 )
@@ -249,8 +254,8 @@ func TestEncryptedWrite_MultipartTenantRecipient(t *testing.T) {
 // failingTenantKeys is a tenantkey.Source that never yields a key.
 type failingTenantKeys struct{ err error }
 
-func (f failingTenantKeys) WrapKey(context.Context) (string, *ecdh.PublicKey, error) {
-	return "", nil, f.err
+func (f failingTenantKeys) WrapKey(context.Context) (tenantkey.Key, error) {
+	return tenantkey.Key{}, f.err
 }
 
 // TestEncryptedWrite_FailsClosedWithoutRecipient: a write whose tenant wrap
@@ -275,4 +280,109 @@ func TestEncryptedWrite_FailsClosedWithoutRecipient(t *testing.T) {
 	uploadID := mpCreate(t, b, "mp", "", "")
 	_, err = mpUploadPart(t, b, "mp", uploadID, 1, data, nil)
 	require.ErrorIs(t, err, tenantkey.ErrNoTenant, "UploadPart")
+}
+
+// hybridVectorKey is the pinned hybrid wrap key Hilt and tenantkey test
+// against (ML-KEM-1024 seed 0x00..0x3f, P-384 scalar 7), rebuilt from its
+// component form as Hilt rebuilds it from its vault.
+func hybridVectorKey(t *testing.T) hpke.PrivateKey {
+	t.Helper()
+	seed := make([]byte, 64)
+	for i := range seed {
+		seed[i] = byte(i)
+	}
+	scalar := make([]byte, 48)
+	scalar[47] = 7
+	dk, err := mlkem.NewDecapsulationKey1024(seed)
+	require.NoError(t, err, "ML-KEM seed")
+	ec, err := ecdh.P384().NewPrivateKey(scalar)
+	require.NoError(t, err, "P-384 scalar")
+	priv, err := hpke.NewHybridPrivateKey(dk, ec)
+	require.NoError(t, err, "NewHybridPrivateKey")
+	return priv
+}
+
+// hybridVectorKID is the pinned vector key's kid (tenantkey.HybridKID).
+const hybridVectorKID = "zQmeHyz2rJJc5PUS2kAwQPuucQcgKivQMBQgwAonfSh6Vqa"
+
+// TestEncryptedWrite_HybridTenantRecipient: for a tenant whose wrap key is
+// the hybrid MLKEM1024-P384 key, every blob a PUT stores carries exactly one
+// recipient, the HPKE one (no X25519 recipient beside it), and the tenant's
+// hybrid private key alone recovers the plaintext.
+func TestEncryptedWrite_HybridTenantRecipient(t *testing.T) {
+	cryptotest.SetGlobalRandom(t, 0x0051)
+	const blobCeiling = 64 << 10
+	priv := hybridVectorKey(t)
+	src, err := tenantkey.NewStaticHybrid(priv.PublicKey())
+	require.NoError(t, err, "NewStaticHybrid")
+	reader := sdkmetric.NewManualReader()
+	mem := newTestStore(t)
+	b, _, _ := newRefTestBackendOver(t, mem, newRetainedLog(t, mem), blobCeiling, func(d *Deps) {
+		d.TenantKeys = src
+	}, meteredBackend(reader))
+	data := testBody(100 << 10) // 2 blobs
+
+	putObj(t, b, "k1", data)
+	digests := blobDigestsOf(t, b, "k1", "")
+	require.Len(t, digests, 2, "blobs")
+	for i, d := range digests {
+		stored := storedBytes(t, b, d)
+		rec := recipientOf(t, stored) // fails unless there is exactly one
+		// FEE's private-use HPKE MLKEM1024-P384 alg and the kid, both
+		// protected; the 1665-byte encapsulated key alone in the
+		// unprotected bucket (label -4); the wrapped CEK, 32 bytes + tag.
+		require.Equal(t, cose.Header{}.Set(cose.HeaderLabelAlg, int64(-65794)).Set(cose.HeaderLabelKID, []byte(hybridVectorKID)),
+			rec.Headers.Protected, "recipient protected header")
+		require.Len(t, rec.Headers.Unprotected, 1, "recipient unprotected header")
+		enc, ok := rec.Headers.Unprotected.Bytes(-4)
+		require.True(t, ok, "no encapsulated key")
+		require.Len(t, enc, tenantkey.HybridPublicKeySize, "encapsulated key")
+		require.Len(t, rec.Ciphertext, 48, "wrapped CEK")
+
+		lo := i * blobCeiling
+		hi := min(lo+blobCeiling, len(data))
+		pr, err := fee.Decrypt(bytes.NewReader(stored), fee.NewHPKEUnwrapper([]byte(hybridVectorKID), priv))
+		require.NoError(t, err, "fee.Decrypt with the tenant's hybrid key")
+		recovered, err := io.ReadAll(pr)
+		require.NoError(t, err, "read recovered plaintext")
+		require.Equal(t, data[lo:hi], recovered, "hybrid-key recovery returned %d bytes that differ from the %d plaintext bytes", len(recovered), hi-lo)
+	}
+	require.Equal(t, data, getRange(t, b, "k1", ""), "GET differs from plaintext")
+
+	// One PutObject, one count, under the hybrid key's type.
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm), "collect")
+	counted := map[string]int64{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "ingot.encryption.tenant_recipients" {
+				continue
+			}
+			for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+				kem, _ := dp.Attributes.Value("kem")
+				counted[kem.AsString()] += dp.Value
+			}
+		}
+	}
+	require.Equal(t, map[string]int64{"mlkem1024-p384": 1}, counted, "tenant recipient writes by kem")
+}
+
+// TestEncryptedWrite_RequireHybridFailsClosed: with tenantkey.require_hybrid
+// set, a tenant whose wrap key is X25519 has its writes refused before
+// anything is stored, with tenantkey.ErrNotHybrid.
+func TestEncryptedWrite_RequireHybridFailsClosed(t *testing.T) {
+	b, _, _ := newRefTestBackend(t)
+	b.tenantKeys = tenantkey.RequireHybrid(testTenantKeys())
+	data := testBody(4 << 10)
+
+	bucket, key := "bk", "k1"
+	_, err := b.PutObject(context.Background(), s3response.PutObjectInput{
+		Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), ContentLength: byteLen(data),
+	})
+	require.ErrorIs(t, err, tenantkey.ErrNotHybrid, "PutObject")
+	_, _, err = getObjV(t, b, key, "")
+	require.Error(t, err, "object exists after a refused write")
+	entries, err := os.ReadDir(b.cache.Path(nil))
+	require.NoError(t, err, "read cache dir")
+	require.Empty(t, entries, "cache holds %d files after a refused write", len(entries))
 }
