@@ -66,6 +66,10 @@ type stripeNodes struct {
 	// wrong are the slots, by digest, whose nodes send the piece's bytes
 	// flipped.
 	wrong map[string]map[int]bool
+	// failsOver are the stripes of copies, by digest, whose next read fails
+	// part way, after the bytes given, and goes on from the next copy, as
+	// the read tier does.
+	failsOver map[string]int
 	// open counts the piece reads opened and not yet closed.
 	open int
 	// startErr and concludeErr, when set, are the answers to a /stripe/add
@@ -93,7 +97,7 @@ type sentSlot struct {
 }
 
 func newStripeNodes() *stripeNodes {
-	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, refused: map[string]int{}, answers: map[string]error{}, opens: map[string]int{}, down: map[string]bool{}, asks: map[string]int{}, wrong: map[string]map[int]bool{}}
+	return &stripeNodes{slots: map[cid.Cid]*sentSlot{}, lost: map[string]bool{}, failing: map[string]*pieceFailure{}, refused: map[string]int{}, answers: map[string]error{}, opens: map[string]int{}, down: map[string]bool{}, asks: map[string]int{}, wrong: map[string]map[int]bool{}, failsOver: map[string]int{}}
 }
 
 func (n *stripeNodes) StartBlob(ctx context.Context, space did.DID, size int64) (uploader.StreamedBlob, error) {
@@ -283,15 +287,20 @@ func (n *stripeNodes) OpenBlob(ctx context.Context, _ did.DID, digest multihash.
 				blockstore.NodeMemoryOf(ctx).Exclude(node)
 				continue
 			}
-			var r io.Reader = bytes.NewReader(sl.data)
-			if n.wrong[string(digest)][slot] {
-				flipped := bytes.Clone(sl.data)
-				// A pattern of the piece's own, so that wrong pieces do not
-				// cancel out when parity is decoded from them.
-				for i := range flipped {
-					flipped[i] ^= byte(i) | 1 ^ digest[len(digest)-1]
-				}
-				r = bytes.NewReader(flipped)
+			r := n.served(digest, slot, sl.data)
+			if after, ok := n.failsOver[string(digest)]; ok && slot+1 < len(st.slots) {
+				delete(n.failsOver, string(digest))
+				next := n.served(digest, slot+1, st.slots[slot+1].data)
+				c := &countedRead{nodes: n, node: node}
+				c.Reader = io.MultiReader(io.LimitReader(r, int64(after)), &switchedRead{switchTo: func() io.Reader {
+					blockstore.ReportFailure(ctx, node, blockstore.FailureNoAnswer)
+					blockstore.NodeMemoryOf(ctx).Exclude(node)
+					c.node = pieceNode(slot + 1)
+					_, _ = io.CopyN(io.Discard, next, int64(after))
+					return next
+				}})
+				n.open++
+				return c, nil
 			}
 			if f := n.failing[string(digest)]; f != nil && f.times != 0 {
 				f.times--
@@ -318,6 +327,43 @@ func (n *stripeNodes) OpenBlobRange(ctx context.Context, space did.DID, digest m
 	c := rc.(*countedRead)
 	c.Reader = io.LimitReader(c.Reader, end-start+1)
 	return c, nil
+}
+
+// served is the bytes the node holding slot sends for the piece: data, or
+// data flipped when the slot sends wrong bytes.
+func (n *stripeNodes) served(digest multihash.Multihash, slot int, data []byte) io.Reader {
+	if !n.wrong[string(digest)][slot] {
+		return bytes.NewReader(data)
+	}
+	flipped := bytes.Clone(data)
+	// A pattern of the piece's own, so that wrong pieces do not cancel out
+	// when parity is decoded from them.
+	for i := range flipped {
+		flipped[i] ^= byte(i) | 1 ^ digest[len(digest)-1]
+	}
+	return bytes.NewReader(flipped)
+}
+
+// switchedRead reads from the reader switchTo returns, asked for at the
+// first read.
+type switchedRead struct {
+	switchTo func() io.Reader
+	r        io.Reader
+}
+
+func (s *switchedRead) Read(p []byte) (int, error) {
+	if s.r == nil {
+		s.r = s.switchTo()
+	}
+	return s.r.Read(p)
+}
+
+// failOver makes the next read of the stripe of copies with the given
+// digest fail after after bytes and go on from the next copy.
+func (n *stripeNodes) failOver(digest []byte, after int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.failsOver[string(digest)] = after
 }
 
 // pieceNode is the node the nodes hold a stripe's slot at.
