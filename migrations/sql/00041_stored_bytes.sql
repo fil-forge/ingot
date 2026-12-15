@@ -37,11 +37,12 @@ CREATE INDEX object_usage_due_idx ON ingot.object_usage (hour, space)
 DROP INDEX ingot.object_usage_due_idx;
 CREATE INDEX object_usage_due_idx ON ingot.object_usage (hour, space)
     WHERE added <> added_reported OR removed <> removed_reported;
--- A row due only for its bytes is up to date once they are gone.
+-- A row due only for its bytes is up to date once they are gone. The
+-- constraint that counts the bytes goes first, or it refuses the update.
+ALTER TABLE ingot.object_usage DROP CONSTRAINT object_usage_due_check;
 UPDATE ingot.object_usage SET dirty_since = NULL
  WHERE added = added_reported AND removed = removed_reported;
 ALTER TABLE ingot.object_usage
-    DROP CONSTRAINT object_usage_due_check,
     DROP COLUMN bytes_added,
     DROP COLUMN bytes_removed,
     DROP COLUMN bytes_added_reported,
