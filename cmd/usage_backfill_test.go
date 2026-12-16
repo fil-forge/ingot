@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/fil-forge/ucantone/did"
 	block "github.com/ipfs/go-block-format"
@@ -25,6 +27,7 @@ import (
 // in progress holds one part of 50 bytes, counted too.
 type backfillFixture struct {
 	pool  *pgxpool.Pool
+	dsn   string
 	space did.DID
 	root  cid.Cid
 }
@@ -32,7 +35,7 @@ type backfillFixture struct {
 func newBackfillFixture(t *testing.T) *backfillFixture {
 	t.Helper()
 	ctx := context.Background()
-	pool := pgtest.New(t)
+	pool, dsn := pgtest.NewWithDSN(t)
 	reg := registry.NewPostgres(pool)
 	space, err := did.Parse("did:web:any-space.example")
 	require.NoError(t, err)
@@ -40,7 +43,7 @@ func newBackfillFixture(t *testing.T) *backfillFixture {
 	root := cborBlock(t, "any-root").Cid()
 	_, err = pool.Exec(ctx, `UPDATE ingot.buckets SET root_cid = $1 WHERE name = 'any-bucket'`, root.Bytes())
 	require.NoError(t, err, "set the root")
-	f := &backfillFixture{pool: pool, space: space, root: root}
+	f := &backfillFixture{pool: pool, dsn: dsn, space: space, root: root}
 	f.count(t, registry.UsageChange{ObjectsAdded: 2, ObjectsRemoved: 1, BytesAdded: 300, BytesRemoved: 100})
 
 	require.NoError(t, reg.CreateSession(ctx, registry.MultipartSession{
@@ -220,4 +223,21 @@ func TestCatalogReaderRefusesABlockNoSegmentHolds(t *testing.T) {
 	err := r.Get(context.Background(), did.Undef, cborBlock(t, "any-block").Cid(), &got)
 
 	require.ErrorIs(t, err, errMissingBlock)
+}
+
+func TestUsageBackfillAppliesThroughAPoolOfOneConnection(t *testing.T) {
+	f := newBackfillFixture(t)
+	cfg, err := pgxpool.ParseConfig(f.dsn)
+	require.NoError(t, err)
+	cfg.MaxConns = 1 // as pool_max_conns=1 in postgres_dsn
+	one, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(one.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = usageBackfill(ctx, one, walkFinding(catalogHolds), true, io.Discard)
+
+	require.NoError(t, err)
+	require.Equal(t, [2]int64{4 + 1, 1000 + 50}, f.held(t))
 }

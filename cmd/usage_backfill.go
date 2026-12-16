@@ -11,6 +11,7 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	block "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spf13/cobra"
 	cbg "github.com/whyrusleeping/cbor-gen"
@@ -164,11 +165,13 @@ type backfillLine struct {
 // one's catalog at its snapshot root, and with apply adds what the totals
 // missed, writing a line for each bucket to out.
 func usageBackfill(ctx context.Context, pool *pgxpool.Pool, walk catalogWalk, apply bool, out io.Writer) error {
-	conn, err := pool.Acquire(ctx)
+	// The temporary table lives on a connection of its own, outside the
+	// pool, which the corrections and the Forge reads draw on meanwhile.
+	conn, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
 	if err != nil {
-		return err
+		return fmt.Errorf("connect for the snapshot: %w", err)
 	}
-	defer conn.Release()
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
 	// One statement, so every row is one moment: a commit writes a bucket's
 	// root with its totals, and a part's write and an upload's end change
 	// the parts with them.
@@ -188,7 +191,6 @@ func usageBackfill(ctx context.Context, pool *pgxpool.Pool, walk catalogWalk, ap
 		              GROUP BY s.space) p ON p.space = b.space`, registry.SessionOpen); err != nil {
 		return fmt.Errorf("snapshot the buckets: %w", err)
 	}
-	defer func() { _, _ = conn.Exec(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS usage_backfill`) }()
 
 	type snapshot struct {
 		bucket string
