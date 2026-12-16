@@ -170,7 +170,7 @@ func (q *Queue) applyDeleteKey(ctx context.Context, sc *commitScope, key string,
 		}
 		q.dropClaims(sc, tx.State(), key, claimVersionID(oldVersionID, oldMf.Seq), oldDigests, oldMf.Body.Striped())
 		// The key is gone, so the bucket stops counting it.
-		tx.CountObjectRemoved()
+		tx.CountObjectRemoved(oldMf.Body.Size)
 		return t2.GetPointer(ctx, tx)
 	}()
 }

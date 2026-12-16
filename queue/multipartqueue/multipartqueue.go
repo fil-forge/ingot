@@ -450,7 +450,7 @@ func (q *Queue) runAbort(ctx context.Context, ex *taskrunner.Exec, t taskrunner.
 		return nil, err
 	}
 	// The upload's parts stop counting as the bucket's objects.
-	for _, st := range registry.SpaceObjectCountWrites(sess.Space, 0, int64(parts)) {
+	for _, st := range registry.SpaceObjectCountWrites(sess.Space, parts) {
 		if err := ex.Write(ctx, st.SQL, st.Args...); err != nil {
 			return nil, err
 		}
@@ -492,12 +492,12 @@ func (q *Queue) runAbort(ctx context.Context, ex *taskrunner.Exec, t taskrunner.
 // can complete. Whether a blob is in fact free to go is the release's
 // question, answered when it runs: it does nothing for a digest anything in
 // the space still references.
-func (q *Queue) sessionReleases(ctx context.Context, space did.DID, uploadID string) (due, published releases, parts int, err error) {
+func (q *Queue) sessionReleases(ctx context.Context, space did.DID, uploadID string) (due, published releases, parts registry.UsageChange, err error) {
 	stored, err := q.multipart.ListParts(ctx, uploadID)
 	if err != nil {
-		return releases{}, releases{}, 0, fmt.Errorf("list parts: %w", err)
+		return releases{}, releases{}, parts, fmt.Errorf("list parts: %w", err)
 	}
-	parts = len(stored)
+	parts = partsRemoved(stored)
 	seen := map[string]bool{}
 	for _, p := range stored {
 		for _, d := range p.BlobDigests {
@@ -511,7 +511,7 @@ func (q *Queue) sessionReleases(ctx context.Context, space did.DID, uploadID str
 				continue
 			}
 			if err != nil {
-				return releases{}, releases{}, 0, fmt.Errorf("lookup intent: %w", err)
+				return releases{}, releases{}, parts, fmt.Errorf("lookup intent: %w", err)
 			}
 			owed := &due
 			if in.State == registry.IntentPublished {
@@ -526,6 +526,16 @@ func (q *Queue) sessionReleases(ctx context.Context, space did.DID, uploadID str
 		}
 	}
 	return due, published, parts, nil
+}
+
+// partsRemoved is what taking an upload's parts away takes from its bucket:
+// one object and the part's size for each.
+func partsRemoved(parts []registry.MultipartPart) registry.UsageChange {
+	c := registry.UsageChange{ObjectsRemoved: int64(len(parts))}
+	for _, p := range parts {
+		c.BytesRemoved += p.Size
+	}
+	return c
 }
 
 // Reap runs uploadID's queue-multipart-upload.reap at once, for a
