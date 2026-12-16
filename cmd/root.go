@@ -54,6 +54,7 @@ func newRootCmd() *cobra.Command {
 		newVersionCmd(),
 		newBlake3Cmd(),
 		newReleaseStalledCmd(),
+		newUsageCmd(),
 	)
 	for _, c := range []*cobra.Command{newCatalogCmd(), newFootprintCmd()} {
 		c.Hidden = !devCommandsListed()

@@ -77,6 +77,7 @@ GROUP_eviction    += TestForgeUncachedWrites              # 0m46
 GROUP_catalog     := TestForgeCatalogUsage                # 1m10
 GROUP_catalog     += TestForgeRebuildAfterLostVolume      # 0m52
 GROUP_catalog     += TestForgeReadAfterCatalogRetention   # 0m50
+GROUP_catalog     += TestForgeUsageBackfill               # 1m23
 
 # TestForgeS3Compat runs in its own CI job and belongs to no group.
 GROUP_CLAIMED := $(GROUP_encryption) $(GROUP_conformance) $(GROUP_uploads) $(GROUP_releases) $(GROUP_auth) $(GROUP_eviction) $(GROUP_catalog) TestForgeS3Compat
