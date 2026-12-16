@@ -159,7 +159,7 @@ type fakeReporter struct {
 	// objects is the object counts of each report that carried some.
 	objects [][]usagecmds.SpaceObjects
 	// stored is the stored bytes of each report that carried some.
-	stored [][]usagecmds.SpaceStored
+	stored [][]usagecmds.SpaceStorage
 	// warn is the warning to answer with for a space, by name.
 	warn map[did.DID]string
 	err  error
@@ -188,8 +188,8 @@ func (f *fakeReporter) ReportUsage(_ context.Context, report *usagecmds.ReportAr
 			warn(e.Space)
 		}
 	}
-	if len(report.Stored) > 0 {
-		f.stored = append(f.stored, report.Stored)
+	if len(report.Storage) > 0 {
+		f.stored = append(f.stored, report.Storage)
 	}
 	if len(report.Objects) > 0 {
 		f.objects = append(f.objects, report.Objects)

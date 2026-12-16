@@ -270,7 +270,7 @@ func (s *Service) reportObjects(ctx context.Context, stats *ReportStats) error {
 			break
 		}
 		objects, stored := groupObjectsBySpace(due)
-		ok, err := s.reporter.ReportUsage(ctx, &usagecmds.ReportArguments{Objects: objects, Stored: stored})
+		ok, err := s.reporter.ReportUsage(ctx, &usagecmds.ReportArguments{Objects: objects, Storage: stored})
 		if err != nil {
 			return err
 		}
@@ -391,11 +391,11 @@ func groupBySpace(counts []registry.EgressCount) []usagecmds.SpaceEgress {
 // groupObjectsBySpace turns object counts ordered by hour into the report's
 // shape: the object counts and the stored bytes, each with one entry for
 // each space, holding its hours in order.
-func groupObjectsBySpace(counts []registry.ObjectCount) ([]usagecmds.SpaceObjects, []usagecmds.SpaceStored) {
+func groupObjectsBySpace(counts []registry.ObjectCount) ([]usagecmds.SpaceObjects, []usagecmds.SpaceStorage) {
 	index := map[did.DID]int{}
 	var (
 		objects []usagecmds.SpaceObjects
-		stored  []usagecmds.SpaceStored
+		stored  []usagecmds.SpaceStorage
 	)
 	for _, c := range counts {
 		i, ok := index[c.Space]
@@ -403,13 +403,13 @@ func groupObjectsBySpace(counts []registry.ObjectCount) ([]usagecmds.SpaceObject
 			i = len(objects)
 			index[c.Space] = i
 			objects = append(objects, usagecmds.SpaceObjects{Space: c.Space})
-			stored = append(stored, usagecmds.SpaceStored{Space: c.Space})
+			stored = append(stored, usagecmds.SpaceStorage{Space: c.Space})
 		}
 		hour := c.Hour.Unix()
 		objects[i].Hours = append(objects[i].Hours, usagecmds.HourObjects{
 			Hour: hour, Added: uint64(c.Added), Removed: uint64(c.Removed),
 		})
-		stored[i].Hours = append(stored[i].Hours, usagecmds.HourStored{
+		stored[i].Hours = append(stored[i].Hours, usagecmds.HourStorage{
 			Hour: hour, Added: uint64(c.BytesAdded), Removed: uint64(c.BytesRemoved),
 		})
 	}
