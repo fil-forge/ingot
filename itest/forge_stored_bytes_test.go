@@ -166,4 +166,3 @@ func bucketBytes(t *testing.T, ctx context.Context, s *stack.Stack, bucket strin
 	require.NoError(t, err, "parse the bucket's byte totals %q", row)
 	return added, removed
 }
-
