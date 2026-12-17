@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/multiformats/go-multihash"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
@@ -42,6 +43,14 @@ const (
 // nothing to remove, and the next would scan again. Package-level so tests can
 // shrink it.
 var budgetPassTimeLimit = 30 * time.Second
+
+// budgetPassEvictions is how many evictions the budget pass runs at once.
+const budgetPassEvictions = 8
+
+// budgetEvictionTimeLimit is how long the budget pass waits for one eviction
+// before it skips the file: several times what an eviction takes when the
+// digest has no other task ahead of it. Package-level so tests can shrink it.
+var budgetEvictionTimeLimit = 2 * time.Second
 
 // LocalBlobSweepStats counts what one SweepLocalBlobs run removed, per pass.
 type LocalBlobSweepStats struct {
@@ -85,9 +94,10 @@ func (s LocalBlobSweepStats) LogFields() []zap.Field {
 // SweepLocalBlobs bounds the cache. With a budget set (Deps.LocalBlobMaxBytes)
 // and its usage over it, the budget pass evicts cached blobs, oldest first by
 // when their time in the cache was last renewed (the file's modification
-// time), down to 90% of the budget, within a time limit. A pass that runs out
-// of time leaves the rest to the next sweep. It logs and skips a file it
-// cannot remove. If it runs out of cached blobs with usage still over budget,
+// time), down to 90% of the budget, within a time limit, several at a time.
+// A pass that runs out of time leaves the rest to the next sweep. It logs and
+// skips a file it cannot remove, and skips one whose eviction is held up
+// behind the digest's other tasks. If it runs out of cached blobs with usage still over budget,
 // the rest is writes in progress and young orphans, which no rule lets it
 // remove, and it logs a warning once until usage falls back to the low
 // watermark. The counts see a file removed outside ingot at the next restart,
@@ -194,9 +204,11 @@ func (b *Backend) LocalBlobUsage() int64 {
 }
 
 // budgetPass is what one evictToBudget run did: the files it removed, their
-// bytes, and why it stopped.
+// bytes, the files it skipped because their eviction did not finish in time,
+// and why it stopped.
 type budgetPass struct {
 	files, bytes int64
+	busy         int64
 	stop         passStop
 }
 
@@ -215,6 +227,7 @@ func (p budgetPass) spanAttributes() []attribute.KeyValue {
 	return []attribute.KeyValue{
 		attribute.Int64("ingot.sweep.files", p.files),
 		attribute.Int64("ingot.sweep.bytes", p.bytes),
+		attribute.Int64("ingot.sweep.busy_files", p.busy),
 		attribute.String("ingot.sweep.stop", p.stop.String()),
 	}
 }
@@ -298,9 +311,6 @@ func (f *removeFailures) log(logger *zap.Logger, pass string) {
 // the failures once; a file already gone is not counted. Once ctx is done it
 // stops with ctx's error.
 func (b *Backend) evictToBudget(ctx context.Context, limit time.Duration) (pass budgetPass, err error) {
-	var failed removeFailures
-	defer failed.log(b.logger, "budget")
-	target := b.localBlobMaxBytes * lowWatermarkPercent / 100
 	var files []blockstore.BlobFile
 	if err := b.cache.Scan(ctx, func(f blockstore.BlobFile) {
 		if f.Digest != nil {
@@ -310,30 +320,87 @@ func (b *Backend) evictToBudget(ctx context.Context, limit time.Duration) (pass 
 		return pass, err
 	}
 	slices.SortFunc(files, func(x, y blockstore.BlobFile) int { return x.ModTime.Compare(y.ModTime) })
+	return b.evictFiles(ctx, files, limit, b.shards.Evict)
+}
+
+// evictFiles is evictToBudget's removals: it evicts files, in order, with
+// evict, budgetPassEvictions at a time, since an eviction is mostly a wait on
+// Postgres. It starts an eviction only while usage less the files already
+// being evicted is over the low watermark, so it evicts no more files than
+// one at a time would. An eviction that has not finished within
+// budgetEvictionTimeLimit is given up on and the file skipped until the next
+// sweep: its digest has another task ahead of the eviction, and waiting for
+// it would hold up the files behind it. The pass counts those files (busy)
+// and logs the other failures once.
+func (b *Backend) evictFiles(ctx context.Context, files []blockstore.BlobFile, limit time.Duration, evict func(context.Context, multihash.Multihash) (int64, error)) (pass budgetPass, err error) {
+	var failed removeFailures
+	defer failed.log(b.logger, "budget")
+	target := b.localBlobMaxBytes * lowWatermarkPercent / 100
 	deadline := time.Now().Add(limit)
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	for _, f := range files {
-		if b.cache.Usage() <= target {
-			return pass, nil
-		}
-		if !time.Now().Before(deadline) {
-			pass.stop = stopDeadline
-			return pass, nil
-		}
-		freed, err := b.shards.Evict(ctx, f.Digest)
-		if freed > 0 {
-			pass.files++
-			pass.bytes += freed
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return pass, ctx.Err()
+
+	type outcome struct {
+		file  blockstore.BlobFile
+		freed int64
+		err   error
+		busy  bool // gave up at budgetEvictionTimeLimit
+	}
+	// Buffered for every eviction that can be running, so none blocks on a
+	// pass that has returned.
+	done := make(chan outcome, budgetPassEvictions)
+	var (
+		next     int   // the next of files to evict
+		running  int   // evictions started and not yet counted
+		evicting int64 // their files' bytes
+		timedOut bool
+	)
+	for {
+		for err == nil && !timedOut && running < budgetPassEvictions && next < len(files) && b.cache.Usage()-evicting > target {
+			if !time.Now().Before(deadline) {
+				timedOut = true
+				break
 			}
-			failed.add(hex.EncodeToString(f.Digest), err)
+			f := files[next]
+			next++
+			running++
+			evicting += f.Size
+			go func() {
+				evictCtx, cancel := context.WithTimeout(ctx, budgetEvictionTimeLimit)
+				defer cancel()
+				freed, err := evict(evictCtx, f.Digest)
+				// Busy only if the eviction's own limit ended it, not the pass's.
+				done <- outcome{file: f, freed: freed, err: err, busy: err != nil && evictCtx.Err() != nil && ctx.Err() == nil}
+			}()
+		}
+		if running == 0 {
+			break
+		}
+		o := <-done
+		running--
+		evicting -= o.file.Size
+		if o.freed > 0 {
+			pass.files++
+			pass.bytes += o.freed
+		}
+		switch {
+		case o.err == nil:
+		case o.busy:
+			pass.busy++
+		case ctx.Err() != nil:
+			// The pass is over: start nothing more, and wait for the rest.
+			err = ctx.Err()
+		default:
+			failed.add(hex.EncodeToString(o.file.Digest), o.err)
 		}
 	}
-	if b.cache.Usage() > target {
+	switch {
+	case err != nil:
+		return pass, err
+	case b.cache.Usage() <= target:
+	case timedOut:
+		pass.stop = stopDeadline
+	default:
 		pass.stop = stopExhausted
 	}
 	return pass, nil
