@@ -13,6 +13,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"sync"
 
 	ucanlib "github.com/fil-forge/libforge/ucan"
@@ -43,8 +45,21 @@ type Resolver struct {
 	lent    map[string]*lend
 }
 
-// lend is one space's lent store and how many lends hold it.
+// lend is one space's lent stores, the latest lent last, and how many lends
+// hold each.
 type lend struct {
+	stores []heldStore
+}
+
+// sameStore reports whether a and b are one store. A store of a type that
+// cannot be compared is never the same as another.
+func sameStore(a, b ucanlib.ProofStore) bool {
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta == tb && ta != nil && ta.Comparable() && a == b
+}
+
+// heldStore is one store lent for a space and how many lends hold it.
+type heldStore struct {
 	store ucanlib.ProofStore
 	n     int
 }
@@ -61,8 +76,10 @@ func (r *Resolver) Capture(ctx context.Context, space did.DID, cmd ucan.Command)
 }
 
 // Lend lends ctx's proof store for space until the returned func is called,
-// when tasks may borrow it (reqscope.BorrowableProofStore). Of two lends for
-// one space, the later store is read.
+// when tasks may borrow it (reqscope.BorrowableProofStore). Of the stores
+// lent for one space at once, the latest lent is read first and the others
+// after it, so a store whose chain has expired or been revoked meanwhile
+// leaves the work to another's.
 func (r *Resolver) Lend(ctx context.Context, space did.DID) func() {
 	store, ok := reqscope.BorrowableProofStore(ctx)
 	if !ok {
@@ -79,26 +96,47 @@ func (r *Resolver) Lend(ctx context.Context, space did.DID) func() {
 		l = &lend{}
 		r.lent[key] = l
 	}
-	l.store = store
-	l.n++
+	// The store moves to the end, as the latest lent. Requests of one access
+	// key lend the same store.
+	n := 1
+	if i := slices.IndexFunc(l.stores, func(s heldStore) bool { return sameStore(s.store, store) }); i >= 0 {
+		n += l.stores[i].n
+		l.stores = slices.Delete(l.stores, i, i+1)
+	}
+	l.stores = append(l.stores, heldStore{store, n})
 	return func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if l.n--; l.n == 0 && r.lent[key] == l {
+		i := slices.IndexFunc(l.stores, func(s heldStore) bool { return sameStore(s.store, store) })
+		if i < 0 {
+			return
+		}
+		if l.stores[i].n--; l.stores[i].n == 0 {
+			l.stores = slices.Delete(l.stores, i, i+1)
+		}
+		if len(l.stores) == 0 && r.lent[key] == l {
 			delete(r.lent, key)
 		}
 	}
 }
 
-// lentStore returns the store lent for space, if any.
+// lentStore returns what is lent for space, if anything: the one store lent,
+// or all of them read in turn, the latest lent first.
 func (r *Resolver) lentStore(space did.DID) (ucanlib.ProofStore, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	l, ok := r.lent[space.String()]
-	if !ok {
+	if !ok || len(l.stores) == 0 {
 		return nil, false
 	}
-	return l.store, true
+	if len(l.stores) == 1 {
+		return l.stores[0].store, true
+	}
+	all := make(proofStores, 0, len(l.stores))
+	for _, s := range slices.Backward(l.stores) {
+		all = append(all, s.store)
+	}
+	return all, true
 }
 
 // WithProofs returns ctx carrying a proof store that reads the store lent for

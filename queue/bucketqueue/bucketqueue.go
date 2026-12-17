@@ -194,9 +194,9 @@ const commitBatchLimit = 64
 
 // Commit queues a queue-bucket.commit-batch of a change to st's bucket and
 // waits for it. A worker lands it in one transaction with the bucket's other
-// commits queued around it, each with its own result. A commit of several
-// changes (a DeleteObjects) runs alone instead, as a queue-bucket.commit in
-// the request, in its turn among the queued ones. The commit fails as a
+// commits queued around it, each with its own result. A commit that stages
+// many catalog blocks (batches) runs alone instead, as a queue-bucket.commit
+// in the request, in its turn among the queued ones. The commit fails as a
 // whole only for a reason that is not one change's: the bucket gone
 // (bucketop.ErrBucketNotFound) or closing (ErrBucketClosing), or a storage
 // error. A put whose reference expired as the commit wrote fails alone
@@ -211,10 +211,7 @@ const commitBatchLimit = 64
 // (taskrunner.ErrExpired). If ctx ends first the commit stays queued and may
 // still land.
 func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, changes ...KeyChange) (_ Outcome, err error) {
-	// A commit of several changes is a batch already, and runs alone: 64 of
-	// a DeleteObjects' thousand keys each would outgrow what one append to
-	// the catalog log holds.
-	if len(changes) > 1 {
+	if !batches(changes) {
 		return q.commitWith(ctx, q.runner, st, auth, changes...)
 	}
 	// The span covers the commit's wait for its turn as well as its run.
@@ -470,6 +467,27 @@ func (q *Queue) runCommitBatch(ctx context.Context, ex *taskrunner.Exec, tasks [
 		}
 		return out, nil
 	}
+}
+
+// commitBatchMaxBlobs is the most blobs a put's body lists for its commit to
+// land in a batch. A commit stages a block for each stripe's record and for
+// each extent of the blob list, so one of this size stages at most twice as
+// many, and commitBatchLimit of them stay well inside what one append to the
+// catalog log holds (logstore.ErrBatchTooLarge).
+const commitBatchMaxBlobs = 512
+
+// batches reports whether a commit of changes lands in a batch with the
+// bucket's other queued commits. One that stages many catalog blocks runs
+// alone instead, as it did before commits were batched: a commit of several
+// changes (a DeleteObjects names up to a thousand keys), and a put of a body
+// of more than commitBatchMaxBlobs blobs. A batch of those would outgrow one
+// append, which would fail every commit in it.
+func batches(changes []KeyChange) bool {
+	if len(changes) != 1 {
+		return false
+	}
+	put := changes[0].Put
+	return put == nil || len(put.Blobs) <= commitBatchMaxBlobs
 }
 
 // commitBatchRounds is the most times a batch runs when references expire

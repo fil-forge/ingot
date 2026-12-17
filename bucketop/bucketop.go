@@ -151,25 +151,25 @@ type Tx struct {
 	gc []cid.Cid
 }
 
-// Mark is a point in a Tx to return to: the working root and what the
-// commit carries at that point.
+// Mark is a point in a Tx to return to: the working root, what the commit
+// carries and the blocks staged at that point.
 type Mark struct {
-	root              cid.Cid
-	added, removed    int64
-	bytesAdded        int64
-	bytesRemoved      int64
-	claims, drops, gc int
+	root                      cid.Cid
+	added, removed            int64
+	bytesAdded                int64
+	bytesRemoved              int64
+	claims, drops, gc, staged int
 }
 
 // Mark returns the transaction's current point, for Restore.
 func (tx *Tx) Mark() Mark {
 	return Mark{tx.state.Root, tx.commit.ObjectsAdded, tx.commit.ObjectsRemoved, tx.commit.BytesAdded, tx.commit.BytesRemoved,
-		len(tx.commit.Claims), len(tx.commit.Drops), len(tx.gc)}
+		len(tx.commit.Claims), len(tx.commit.Drops), len(tx.gc), tx.staging.Len()}
 }
 
 // Restore returns the transaction to m, dropping what the commit gained
-// since: a change that failed on its own terms leaves nothing behind but the
-// blocks it staged, which nothing references.
+// since and the blocks staged since: a change that failed on its own terms
+// leaves nothing behind.
 func (tx *Tx) Restore(m Mark) {
 	tx.state.Root = m.root
 	tx.commit.ObjectsAdded, tx.commit.ObjectsRemoved = m.added, m.removed
@@ -177,6 +177,7 @@ func (tx *Tx) Restore(m Mark) {
 	tx.commit.Claims = tx.commit.Claims[:m.claims]
 	tx.commit.Drops = tx.commit.Drops[:m.drops]
 	tx.gc = tx.gc[:m.gc]
+	tx.staging.Truncate(m.staged)
 }
 
 // Drops returns the claims the commit drops so far, in the order the changes

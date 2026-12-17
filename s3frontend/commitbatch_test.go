@@ -263,14 +263,15 @@ func TestACommitReadsTheCatalogWithItsRequestsAuthority(t *testing.T) {
 	}
 }
 
-// pendingReleases counts the blob releases queued and not yet run.
-func pendingReleases(t *testing.T, mem *testStore) int {
+// releasesQueued counts the blob releases queued, run or not: the fixture's
+// releases are due at once, so a worker may have run one already.
+func releasesQueued(t *testing.T, mem *testStore) int {
 	t.Helper()
 	tasks, err := mem.queued(context.Background(), spaceshardqueue.Name)
 	require.NoError(t, err, "queued releases")
 	n := 0
 	for _, task := range tasks {
-		if task.Action == spacequeuelib.ReleaseAction && task.State == "pending" {
+		if task.Action == spacequeuelib.ReleaseAction {
 			n++
 		}
 	}
@@ -294,7 +295,7 @@ func TestAWriteSupersededInItsOwnBatchHasItsBlobReleased(t *testing.T) {
 
 	require.Equal(t, 1, commitLandings(t, mem)-before, "transactions the two writes landed in")
 	require.Equal(t, "second", string(getBody(t, b, key)), "the key's object")
-	require.Equal(t, 1, pendingReleases(t, mem), "releases queued: want the superseded write's blob")
+	require.Equal(t, 1, releasesQueued(t, mem), "releases queued: want the superseded write's blob")
 }
 
 // TestAPutAndItsDeleteInOneBatchAreBothRecorded: a put of a new key and its
@@ -321,5 +322,5 @@ func TestAPutAndItsDeleteInOneBatchAreBothRecorded(t *testing.T) {
 
 	added, removed := mem.objectTotals(t, "bk")
 	require.Equal(t, [2]int64{1, 1}, [2]int64{added - addedBefore, removed - removedBefore}, "objects gained and lost by the put and its delete")
-	require.Equal(t, 1, pendingReleases(t, mem), "releases queued: want the deleted put's blob")
+	require.Equal(t, 1, releasesQueued(t, mem), "releases queued: want the deleted put's blob")
 }
