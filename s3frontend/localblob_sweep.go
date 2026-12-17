@@ -331,7 +331,11 @@ func (b *Backend) evictToBudget(ctx context.Context, limit time.Duration) (pass 
 // budgetEvictionTimeLimit is given up on and the file skipped until the next
 // sweep: its digest has another task ahead of the eviction, and waiting for
 // it would hold up the files behind it. The pass counts those files (busy)
-// and logs the other failures once.
+// and logs the other failures once. The limit ends the eviction's wait for
+// its turn; the task runner still finishes a lease take it has already sent
+// and clears the task's claim, so with Postgres stalled an eviction, and so
+// the pass, can run on for up to the runner's lease TTL, as a pass's last
+// eviction always could.
 func (b *Backend) evictFiles(ctx context.Context, files []blockstore.BlobFile, limit time.Duration, evict func(context.Context, multihash.Multihash) (int64, error)) (pass budgetPass, err error) {
 	var failed removeFailures
 	defer failed.log(b.logger, "budget")
