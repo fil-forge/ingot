@@ -400,7 +400,11 @@ cannot name what to remove.
 The layers above are static structure; here is how requests flow through them. Every change to a
 bucket runs as a task on `queue-bucket`, whose subject is the bucket's space, placed on the instance
 that holds the bucket's catalog log, so one change to a bucket runs at a time. An object write is a
-`queue-bucket.commit` run sync for the request. Its root update is a **guarded root advance**: the
+`queue-bucket.commit-batch` the request queues and waits for: a worker lands the bucket's queued
+commits together, up to 64 in one transaction (one fsynced append, one root advance), applying them
+in the order queued and giving each its own result. A commit that fails leaves the transaction as it
+found it, and the rest land. A multipart Complete's commit runs alone, as a `queue-bucket.commit`
+sync child of its task. The root update is a **guarded root advance**: the
 bucket's MST root moves only if it still equals the root the commit started from; on mismatch the
 task runs again from the current root and repeats the (cheap) splice. A task finds its bucket by
 name and acts only while the bucket's space is still its subject: a bucket deleted and recreated

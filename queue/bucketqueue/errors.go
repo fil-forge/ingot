@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/fil-forge/ingot/bucketop"
 	"github.com/fil-forge/ingot/registry"
 )
 
@@ -55,6 +56,17 @@ var (
 	// bucket whose versioning is not enabled.
 	ErrLockNeedsVersioning = errors.New("object lock needs versioning enabled")
 )
+
+// The values of BucketCommitResult.Fail, one per error Commit returns for it.
+const (
+	FailBucketNotFound = "bucket-not-found"
+	FailBucketClosing  = "bucket-closing"
+)
+
+var failErrors = map[string]error{
+	FailBucketNotFound: bucketop.ErrBucketNotFound,
+	FailBucketClosing:  ErrBucketClosing,
+}
 
 // The kinds of ChangeError, one per error it unwraps to.
 const (

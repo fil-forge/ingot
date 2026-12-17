@@ -272,7 +272,7 @@ Internal:
   a task a request queues runs with later); captures the per-space
   ship authority (1h TTL) from in-request writes: `shipProofs` from body
   uploads (also the background releases' and aborts' fallback), and
-  `commitProofs` from every `queue-bucket.commit` append (`CaptureShipAuthority`), which
+  `commitProofs` from every request that queues a commit (`CaptureShipAuthority`), which
   the ship prefers. Both take only stores `reqscope.BorrowableProofStore`
   returns, and their chains skip revoked delegations.
 - **`usage/`** — the usage counts only the gateway knows, reported to hilt:

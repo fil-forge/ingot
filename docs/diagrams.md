@@ -268,10 +268,11 @@ Sources: `s3frontend/object.go` (ingestBody), `s3frontend/stream.go`,
 ## PutObject: stream and upload in the request, commit on the bucket queue
 
 All network I/O runs in the request, before the commit. The commit is a
-`queue-bucket.commit` task on the bucket's subject, run sync for the request,
-so one change to a bucket runs at a time. It is a manifest write, an MST
-splice, one fsynced `AppendBatch`, and a guarded root advance written with
-the task. A `200` means the body is durable and accepted on the network, not
+`queue-bucket.commit-batch` task on the bucket's subject, which the request
+queues and waits for, so one change to a bucket runs at a time. A worker
+lands the bucket's queued commits together: a manifest write and an MST
+splice for each, then one fsynced `AppendBatch` and one guarded root advance
+written with the tasks. A `200` means the body is durable and accepted on the network, not
 merely buffered.
 
 ```mermaid
@@ -283,7 +284,7 @@ sequenceDiagram
     participant R as registry<br/>(Postgres)
     participant U as sprue
     participant P as piri
-    participant Q as queue-bucket.commit<br/>(the bucket's subject)
+    participant Q as queue-bucket.commit-batch<br/>(the bucket's subject)
     participant TX as bucketop.Tx
     participant L as logstore.Manager
 

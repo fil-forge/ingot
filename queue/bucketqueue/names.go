@@ -12,6 +12,7 @@ const Name = "queue-bucket"
 const (
 	CreateAction        = "create"
 	CommitAction        = "commit"
+	CommitBatchAction   = "commit-batch"
 	ShipAction          = "ship"
 	SetVersioningAction = "set-versioning"
 	SetLockConfigAction = "set-object-lock-config"

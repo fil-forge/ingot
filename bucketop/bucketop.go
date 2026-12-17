@@ -110,6 +110,16 @@ func (c *Coordinator) Begin(ctx context.Context, bucket string) (*Tx, error) {
 	}, nil
 }
 
+// CaptureShipAuthority records ctx's request as the authority space's
+// catalog ships sign with (Deps.Ships), if it carries any. A request whose
+// commit runs on a worker calls it before it queues the commit: the worker's
+// ctx carries none for Append to capture.
+func (c *Coordinator) CaptureShipAuthority(ctx context.Context, space did.DID) {
+	if c.deps.Ships != nil {
+		c.deps.Ships.CaptureShipAuthority(ctx, space)
+	}
+}
+
 // Close shuts down the underlying log — with the per-bucket
 // manager, every bucket's log: each seals its open segment and stops
 // its seal ticker. Close is one-shot at process shutdown; subsequent
@@ -168,6 +178,10 @@ func (tx *Tx) Restore(m Mark) {
 	tx.commit.Drops = tx.commit.Drops[:m.drops]
 	tx.gc = tx.gc[:m.gc]
 }
+
+// Drops returns the claims the commit drops so far, in the order the changes
+// dropped them. The caller must not change it.
+func (tx *Tx) Drops() []registry.ClaimDrop { return tx.commit.Drops }
 
 // Advance makes root the working root, which the next change's LoadTree
 // starts from.

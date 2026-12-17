@@ -8,6 +8,7 @@ import (
 	"time"
 
 	msbucket "github.com/fil-forge/ingot/bucket"
+	"github.com/fil-forge/ingot/bucketop"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -108,4 +109,24 @@ func TestPutPreconditionsCheck(t *testing.T) {
 			assert.Equal(t, tc.condition, ce.Condition, "%s: condition", tc.name)
 		}
 	}
+}
+
+// TestACommitThatFailedAsAWholeReturnsItsError: a commit run on a worker
+// reports why it failed as a whole in its result, and the request gets the
+// error it answers by.
+func TestACommitThatFailedAsAWholeReturnsItsError(t *testing.T) {
+	for fail, want := range map[string]error{
+		FailBucketNotFound: bucketop.ErrBucketNotFound,
+		FailBucketClosing:  ErrBucketClosing,
+	} {
+		raw, err := encodeResult(BucketCommitResult{Fail: fail})
+		require.NoError(t, err, "encode %s", fail)
+		_, err = decodeCommit(t.Context(), raw)
+		require.ErrorIs(t, err, want, "a commit that failed with %s", fail)
+	}
+	raw, err := encodeResult(BucketCommitResult{Versioning: "Enabled", Results: []ChangeResult{{VersionID: "v"}}})
+	require.NoError(t, err, "encode")
+	out, err := decodeCommit(t.Context(), raw)
+	require.NoError(t, err, "a commit that landed")
+	require.Equal(t, "v", out.Results[0].VersionID, "the landed commit's result")
 }
