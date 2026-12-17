@@ -475,10 +475,13 @@ func (q *Queue) runCommitBatch(ctx context.Context, ex *taskrunner.Exec, tasks [
 	// A reference that expires between a put's check of it and the batch's
 	// writes fails the writes for every commit. The batch runs again from
 	// the start, and the put's check then fails that put alone. Nothing of
-	// the failed round is left but catalog blocks no root names.
+	// the failed round is left but catalog blocks no root names. Each round
+	// that fails this way leaves one put fewer whose reference can expire
+	// under the next, so a round for each commit and one more always ends
+	// with the others landed.
 	for round := 1; ; round++ {
 		err := q.landBatch(ctx, ex, tasks, args, out, failAll)
-		if round < commitBatchRounds && errors.Is(err, registry.ErrReferenceExpired) && ctx.Err() == nil {
+		if round <= len(tasks) && errors.Is(err, registry.ErrReferenceExpired) && ctx.Err() == nil {
 			continue
 		}
 		if err != nil {
@@ -508,10 +511,6 @@ func batches(changes []KeyChange) bool {
 	put := changes[0].Put
 	return put == nil || len(put.Blobs) <= commitBatchMaxBlobs
 }
-
-// commitBatchRounds is the most times a batch runs when references expire
-// under it, each round after the first for another one gone meanwhile.
-const commitBatchRounds = 3
 
 // landBatch applies the commits of tasks that decoded (args) to one
 // transaction and lands it, setting each one's outcome in out.
