@@ -289,12 +289,12 @@ func sweepFiles(t *testing.T, b *Backend, digests []multihash.Multihash) []block
 	return files
 }
 
-// TestEvictFiles_RunsEvictionsTogether: the pass has budgetPassEvictions
+// TestEvictFiles_RunsEvictionsTogether: the pass has budgetPassConcurrency
 // evictions running at once, and starts no more than it needs to reach the
 // low watermark.
 func TestEvictFiles_RunsEvictionsTogether(t *testing.T) {
 	b, _ := newSweepBackend(t)
-	toEvict := budgetPassEvictions + 2
+	toEvict := budgetPassConcurrency + 2
 	digests := putSweepObjects(t, b, toEvict+2)
 	size := blobSize(t, b, digests[0])
 	budgetToEvict(b, toEvict, size)
@@ -308,7 +308,7 @@ func TestEvictFiles_RunsEvictionsTogether(t *testing.T) {
 		running++
 		started++
 		most = max(most, running)
-		if running == budgetPassEvictions {
+		if running == budgetPassConcurrency {
 			once.Do(func() { close(together) })
 		}
 		mu.Unlock()
@@ -332,7 +332,7 @@ func TestEvictFiles_RunsEvictionsTogether(t *testing.T) {
 	onDiskWant := make([]bool, len(digests))
 	onDiskWant[toEvict], onDiskWant[toEvict+1] = true, true
 	got := fmt.Sprint(pass, most, started, onDisk(t, b, digests))
-	want := fmt.Sprint(budgetPass{files: int64(toEvict), bytes: int64(toEvict) * size, stop: stopWatermark}, budgetPassEvictions, toEvict, onDiskWant)
+	want := fmt.Sprint(budgetPass{files: int64(toEvict), bytes: int64(toEvict) * size, stop: stopWatermark}, budgetPassConcurrency, toEvict, onDiskWant)
 	require.Equal(t, want, got, "[pass] [most at once] [started] [on disk]")
 }
 

@@ -44,8 +44,8 @@ const (
 // shrink it.
 var budgetPassTimeLimit = 30 * time.Second
 
-// budgetPassEvictions is how many evictions the budget pass runs at once.
-const budgetPassEvictions = 8
+// budgetPassConcurrency is how many evictions the budget pass runs at once.
+const budgetPassConcurrency = 8
 
 // budgetEvictionTimeLimit is how long the budget pass waits for one eviction
 // before it skips the file: several times what an eviction takes when the
@@ -324,7 +324,7 @@ func (b *Backend) evictToBudget(ctx context.Context, limit time.Duration) (pass 
 }
 
 // evictFiles is evictToBudget's removals: it evicts files, in order, with
-// evict, budgetPassEvictions at a time, since an eviction is mostly a wait on
+// evict, budgetPassConcurrency at a time, since an eviction is mostly a wait on
 // Postgres. It starts an eviction only while usage less the files already
 // being evicted is over the low watermark, so it evicts no more files than
 // one at a time would. An eviction that has not finished within
@@ -348,7 +348,7 @@ func (b *Backend) evictFiles(ctx context.Context, files []blockstore.BlobFile, l
 	}
 	// Buffered for every eviction that can be running, so none blocks on a
 	// pass that has returned.
-	done := make(chan outcome, budgetPassEvictions)
+	done := make(chan outcome, budgetPassConcurrency)
 	var (
 		next     int   // the next of files to evict
 		running  int   // evictions started and not yet counted
@@ -356,7 +356,7 @@ func (b *Backend) evictFiles(ctx context.Context, files []blockstore.BlobFile, l
 		timedOut bool
 	)
 	for {
-		for err == nil && !timedOut && running < budgetPassEvictions && next < len(files) && b.cache.Usage()-evicting > target {
+		for err == nil && !timedOut && running < budgetPassConcurrency && next < len(files) && b.cache.Usage()-evicting > target {
 			if !time.Now().Before(deadline) {
 				timedOut = true
 				break
