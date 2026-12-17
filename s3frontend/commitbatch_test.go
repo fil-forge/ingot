@@ -262,3 +262,64 @@ func TestACommitReadsTheCatalogWithItsRequestsAuthority(t *testing.T) {
 		require.Same(t, store, got, "catalog read %d of the delete: its ctx's proof store", i)
 	}
 }
+
+// pendingReleases counts the blob releases queued and not yet run.
+func pendingReleases(t *testing.T, mem *testStore) int {
+	t.Helper()
+	tasks, err := mem.queued(context.Background(), spaceshardqueue.Name)
+	require.NoError(t, err, "queued releases")
+	n := 0
+	for _, task := range tasks {
+		if task.Action == spacequeuelib.ReleaseAction && task.State == "pending" {
+			n++
+		}
+	}
+	return n
+}
+
+// TestAWriteSupersededInItsOwnBatchHasItsBlobReleased: of two writes to a key
+// that land together, the first's body is claimed and dropped in the one
+// commit. Its blob is released, as it is when the writes land apart.
+func TestAWriteSupersededInItsOwnBatchHasItsBlobReleased(t *testing.T) {
+	b, mem, _ := newRefTestBackend(t)
+	release := mem.holdBucket(t, mem.bk())
+	before := commitLandings(t, mem)
+
+	key := "k"
+	first := putBehind(t, b, mem, 1, s3response.PutObjectInput{Key: &key}, []byte("first"))
+	second := putBehind(t, b, mem, 2, s3response.PutObjectInput{Key: &key}, []byte("second"))
+	release()
+	require.NoError(t, <-first, "first put")
+	require.NoError(t, <-second, "second put")
+
+	require.Equal(t, 1, commitLandings(t, mem)-before, "transactions the two writes landed in")
+	require.Equal(t, "second", string(getBody(t, b, key)), "the key's object")
+	require.Equal(t, 1, pendingReleases(t, mem), "releases queued: want the superseded write's blob")
+}
+
+// TestAPutAndItsDeleteInOneBatchAreBothRecorded: a put of a new key and its
+// delete, landed together, leave the bucket's tree where it began. The commit
+// still records the object gained and lost, and releases the put's blob.
+func TestAPutAndItsDeleteInOneBatchAreBothRecorded(t *testing.T) {
+	b, mem, _ := newRefTestBackend(t)
+	ctx := context.Background()
+	putObj(t, b, "other", []byte("stays"))
+	addedBefore, removedBefore := mem.objectTotals(t, "bk")
+	release := mem.holdBucket(t, mem.bk())
+
+	bucket, key := "bk", "k"
+	put := putBehind(t, b, mem, 1, s3response.PutObjectInput{Key: &key}, []byte("gone at once"))
+	del := make(chan error, 1)
+	go func() {
+		_, err := b.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+		del <- err
+	}()
+	awaitPendingCommits(t, mem, 2)
+	release()
+	require.NoError(t, <-put, "put")
+	require.NoError(t, <-del, "delete")
+
+	added, removed := mem.objectTotals(t, "bk")
+	require.Equal(t, [2]int64{1, 1}, [2]int64{added - addedBefore, removed - removedBefore}, "objects gained and lost by the put and its delete")
+	require.Equal(t, 1, pendingReleases(t, mem), "releases queued: want the deleted put's blob")
+}

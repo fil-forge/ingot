@@ -293,8 +293,9 @@ type Appended struct {
 
 // Append appends the staged blocks and an op-root of (bucket, root) to the
 // log in one fsynced batch and returns what the commit writes, or false
-// when no change moved the root. The append is what the segment will ship
-// whatever becomes of the commit, so the ship's authority is captured first:
+// when no change moved the root and the commit owes nothing else (owes). The
+// append is what the segment will ship whatever becomes of the commit, so
+// the ship's authority is captured first:
 // an append that fills the segment can seal it at once. A write with no body
 // (a delete, a tag change) captures none anywhere else.
 //
@@ -302,7 +303,7 @@ type Appended struct {
 // root the bucket never published; MarkSegmentShipped's guard skips it, so
 // a ship never advances forge_root_cid to it.
 func (tx *Tx) Append(ctx context.Context) (_ Appended, ok bool, err error) {
-	if tx.state.Root == tx.start {
+	if tx.state.Root == tx.start && !tx.owes() {
 		return Appended{}, false, nil
 	}
 	ctx, span := tracing.Start(ctx, "bucket.append")
@@ -317,6 +318,16 @@ func (tx *Tx) Append(ctx context.Context) (_ Appended, ok bool, err error) {
 	c := tx.commit
 	c.Journal = appended
 	return Appended{Expect: tx.start, Next: tx.state.Root, Commit: c, GC: tx.gc}, true, nil
+}
+
+// owes reports whether the commit carries anything to record besides the
+// root's advance. Changes can return the root to where it began and still
+// owe their counts, claims and drops: a put of a new key and its delete,
+// landed together.
+func (tx *Tx) owes() bool {
+	c := tx.commit
+	return c.ObjectsAdded != 0 || c.ObjectsRemoved != 0 || c.BytesAdded != 0 || c.BytesRemoved != 0 ||
+		len(c.Claims) > 0 || len(c.Drops) > 0 || len(tx.gc) > 0
 }
 
 // Discard drops the staged blocks without writing them. Idempotent, and a

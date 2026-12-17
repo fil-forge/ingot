@@ -192,9 +192,11 @@ type Outcome struct {
 // queue deeper than it drains in several.
 const commitBatchLimit = 64
 
-// Commit queues a queue-bucket.commit-batch of changes to st's bucket and
+// Commit queues a queue-bucket.commit-batch of a change to st's bucket and
 // waits for it. A worker lands it in one transaction with the bucket's other
-// commits queued around it, each with its own result. The commit fails as a
+// commits queued around it, each with its own result. A commit of several
+// changes (a DeleteObjects) runs alone instead, as a queue-bucket.commit in
+// the request, in its turn among the queued ones. The commit fails as a
 // whole only for a reason that is not one change's: the bucket gone
 // (bucketop.ErrBucketNotFound) or closing (ErrBucketClosing), or a storage
 // error. A put whose reference expired as the commit wrote fails alone
@@ -209,6 +211,12 @@ const commitBatchLimit = 64
 // (taskrunner.ErrExpired). If ctx ends first the commit stays queued and may
 // still land.
 func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, changes ...KeyChange) (_ Outcome, err error) {
+	// A commit of several changes is a batch already, and runs alone: 64 of
+	// a DeleteObjects' thousand keys each would outgrow what one append to
+	// the catalog log holds.
+	if len(changes) > 1 {
+		return q.commitWith(ctx, q.runner, st, auth, changes...)
+	}
 	// The span covers the commit's wait for its turn as well as its run.
 	ctx, span := tracing.Start(ctx, "bucket.commit")
 	defer func() { tracing.End(span, err) }()
