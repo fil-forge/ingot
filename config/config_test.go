@@ -389,7 +389,7 @@ func TestServerConfig_CompleteMultipartKeepalive(t *testing.T) {
 	}
 }
 
-func TestLoad_BucketQueueWorkersDefaultToTwo(t *testing.T) {
+func TestLoad_BucketQueueWorkersDefault(t *testing.T) {
 	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(cfgFile, []byte("data_dir: /any-dir\n"), 0o600), "write config")
 	cfg, err := Load(cfgFile)

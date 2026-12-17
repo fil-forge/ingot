@@ -324,3 +324,28 @@ func TestAPutAndItsDeleteInOneBatchAreBothRecorded(t *testing.T) {
 	require.Equal(t, [2]int64{1, 1}, [2]int64{added - addedBefore, removed - removedBefore}, "objects gained and lost by the put and its delete")
 	require.Equal(t, 1, releasesQueued(t, mem), "releases queued: want the deleted put's blob")
 }
+
+// TestACommitWhoseRequestGaveUpIsCancelled: a request that stops waiting for
+// its queued commit takes back the authority it lent, and nobody is left to
+// answer. The commit is cancelled, and does not land later.
+func TestACommitWhoseRequestGaveUpIsCancelled(t *testing.T) {
+	b, mem, _ := newRefTestBackend(t)
+	putObj(t, b, "kept", []byte("stays"))
+	release := mem.holdBucket(t, mem.bk())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	bucket, key := "bk", "kept"
+	gone := make(chan error, 1)
+	go func() {
+		_, err := b.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+		gone <- err
+	}()
+	awaitPendingCommits(t, mem, 1)
+	cancel()
+	require.Error(t, <-gone, "the delete whose request gave up")
+	release()
+
+	// A commit queued after it has landed, so the cancelled one had its turn.
+	putObj(t, b, "after", []byte("later"))
+	require.Equal(t, "stays", string(getBody(t, b, key)), "the object the abandoned delete named")
+}

@@ -208,8 +208,8 @@ const commitBatchLimit = 64
 // borrowed (reqscope.Borrowable) lends none.
 //
 // A ctx with a deadline is the latest the commit may start
-// (taskrunner.ErrExpired). If ctx ends first the commit stays queued and may
-// still land.
+// (taskrunner.ErrExpired). If ctx ends first the commit is cancelled, unless a
+// worker has started it, when it may still land.
 func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, changes ...KeyChange) (_ Outcome, err error) {
 	if !batches(changes) {
 		return q.commitWith(ctx, q.runner, st, auth, changes...)
@@ -237,10 +237,29 @@ func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, 
 	}
 	out, err := q.runner.Wait(ctx, Name, id)
 	if err != nil {
+		if ctx.Err() != nil {
+			q.abandon(ctx, id)
+		}
 		return Outcome{}, err
 	}
 	return decodeCommit(ctx, out)
 }
+
+// abandon cancels a queued commit whose request has stopped waiting for it.
+// The request's lend ends with its wait, so a worker reaching the commit
+// later would have no authority to read a catalog block that is only on the
+// network, and nobody is left to answer. A commit a worker has already
+// started is not cancelled and may still land. The cancel is best effort,
+// on a short time of its own since ctx has ended: a commit it misses runs
+// and lands or fails on its own.
+func (q *Queue) abandon(ctx context.Context, id taskrunner.TaskID) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
+	defer cancel()
+	_ = q.runner.Cancel(ctx, Name, id)
+}
+
+// abandonTimeout bounds the cancel of a commit whose request has gone.
+const abandonTimeout = 5 * time.Second
 
 // CommitChild is Commit run as a child of the task ex runs, so the commit's
 // writes land with the parent's.
