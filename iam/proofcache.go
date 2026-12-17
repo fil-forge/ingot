@@ -96,12 +96,13 @@ func NewDelegationCache(revocations *revocations) *DelegationCache {
 // expiration - now, no expiration → cached until restart, already expired →
 // skipped. In a key's store (see [KeyProofs.For]) the batch goes in all or
 // nothing: if any proof was revoked under the authority of a DID that issued
-// a delegation in the batch or the store, or under an unnamed authority, Add
-// caches none of them and reports false. A revocation under anyone else's
-// authority applies to no chain the store
-// could build, so the batch goes in. Either way, every revocation the batch
-// names is renewed once it has used up half its life: Hilt still serves the
-// delegation, so it must stay remembered.
+// it or a delegation above it, among the batch and the store, or under an
+// unnamed authority, Add caches none of them and reports false. A revocation
+// under anyone else's authority, one who only holds the proof or stands
+// below it, applies to no chain the proof is in (see
+// [DelegationCache.proofChain]), so the batch goes in. Either way, every
+// revocation the batch names is renewed once it has used up half its life:
+// Hilt still serves the delegation, so it must stay remembered.
 //
 // The check and the inserts hold d.mu, and [DelegationCache.Contains] takes
 // it too, which orders Add against [KeyProofs.InvalidateHolders]: that
@@ -109,8 +110,8 @@ func NewDelegationCache(revocations *revocations) *DelegationCache {
 // before (the check sees it) or after (the scan finds the CID and drops the
 // store), never between — where it would find the store without the CID,
 // clear nothing, and leave the revoked delegation cached until the horizon.
-// Both test the same thing: whether the store, with the batch in it, holds a
-// delegation the authority issued.
+// The scan drops any store holding a delegation the authority issued, which
+// is every store the check here would refuse and more.
 func (d *DelegationCache) Add(proofs ...ucan.Delegation) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -124,7 +125,7 @@ func (d *DelegationCache) Add(proofs ...ucan.Delegation) bool {
 			}
 			d.revoked.renew(link)
 			if anyApplies(authorities, func(r did.DID) bool {
-				return issuedBy(proofs, r) || d.holdsIssuedByLocked(r)
+				return d.issuedAtOrAboveLocked(proofs, p, r)
 			}) {
 				refused = true
 			}
@@ -221,9 +222,36 @@ func (d *DelegationCache) holdsIssuedByLocked(iss did.DID) bool {
 	return false
 }
 
-// issuedBy reports whether any of dlgs was issued by iss.
-func issuedBy(dlgs []ucan.Delegation, iss did.DID) bool {
-	return slices.ContainsFunc(dlgs, func(dlg ucan.Delegation) bool { return dlg.Issuer() == iss })
+// issuedAtOrAboveLocked reports whether iss issued p or a delegation above
+// it, among batch and the store, for a caller holding d.mu: whether a
+// revocation of p under iss's authority applies to a chain p is in. A
+// delegation is above another when its audience issued that one; commands
+// and subjects are not compared, which only widens what counts as above.
+func (d *DelegationCache) issuedAtOrAboveLocked(batch []ucan.Delegation, p ucan.Delegation, iss did.DID) bool {
+	seen := map[did.DID]bool{p.Issuer(): true}
+	frontier := []did.DID{p.Issuer()}
+	for len(frontier) > 0 {
+		at := frontier[0]
+		frontier = frontier[1:]
+		if at == iss {
+			return true
+		}
+		up := func(dlg ucan.Delegation) {
+			if dlg.Audience() == at && !seen[dlg.Issuer()] {
+				seen[dlg.Issuer()] = true
+				frontier = append(frontier, dlg.Issuer())
+			}
+		}
+		for _, dlg := range batch {
+			up(dlg)
+		}
+		for _, byLink := range d.index {
+			for _, dlg := range byLink {
+				up(dlg)
+			}
+		}
+	}
+	return false
 }
 
 // ProofChain assembles the root-first delegation chain granting cmd over sub

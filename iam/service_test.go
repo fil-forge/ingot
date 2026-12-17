@@ -346,6 +346,51 @@ func testRevokedResponseIsRefused(t *testing.T, revokeLeaf bool) {
 
 	// The request's store is the key's own, which holds none of them either.
 	require.Same(t, cache.For(keyDID), store)
+
+	// The request sent again is answered from after the change, with the
+	// grants that replaced the revoked ones, and is authorized and cached.
+	root2, mid2, leaf2, agent2 := mintRetrieveChain(t)
+	fake.proofs = []ucan.Delegation{root2, mid2, leaf2}
+	errs = nil
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "http://example.com/bkt/key", nil))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, []error{nil}, errs, "the request sent again is authorized")
+	chain, _, err := cache.For(keyDID).ProofChain(context.Background(), agent2.DID(), leaf2.Command(), leaf2.Subject())
+	require.NoError(t, err)
+	require.Len(t, chain, 3, "the fresh grants are cached")
+}
+
+// A revocation applies to a delegation only under the authority of its
+// issuer or of one above it. The tenant holds the bucket's root delegation
+// and stands below it, so a revocation of the root under the tenant's
+// authority applies to no chain: the response is authorized and cached, not
+// refused for a retry that would be answered the same.
+func TestResponseRevokedFromBelowIsAuthorized(t *testing.T) {
+	access, keyDID := newAccessKey(t)
+	sigv4 := s3.VerificationKey{Kind: s3.KeyKindSigV4, Data: []byte("dk")}
+	root, mid, leaf, agent := mintRetrieveChain(t)
+	cache := iam.NewKeyProofs()
+	keys, tenants := iam.NewVerificationKeyCache(), iam.NewTenantCache()
+	fake := &fakeAuthorizer{res: authorizeOK(t, keyDID, sigv4), proofs: []ucan.Delegation{root, mid, leaf}}
+	svc := iam.New(fake, cache, keys, tenants)
+	// mid's issuer is the tenant, the root's audience.
+	require.Empty(t, iam.NewRevoker(cache, keys, tenants, nil).Revoke(root.Link(), mid.Issuer()))
+
+	app := fiber.New()
+	var errs []error
+	app.Use(func(c fiber.Ctx) error {
+		_, err := svc.GetUserAccountForRequest(c, access)
+		errs = append(errs, err)
+		return nil
+	})
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "http://example.com/bkt/key", nil))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, []error{nil}, errs, "the request is authorized")
+	chain, _, err := cache.For(keyDID).ProofChain(context.Background(), agent.DID(), leaf.Command(), leaf.Subject())
+	require.NoError(t, err)
+	require.Len(t, chain, 3, "the response is cached, and its chain is usable")
 }
 
 // TestProofChainCapture covers the delegation plumbing: authorize-response
