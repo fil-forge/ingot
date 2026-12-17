@@ -4,18 +4,26 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/versitygw/s3err"
 	"github.com/fil-forge/versitygw/s3response"
+	block "github.com/ipfs/go-block-format"
+	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fil-forge/ingot/blockstore"
+	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/queue/bucketqueue"
 	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/tokenstore"
 	"github.com/fil-forge/libforge/taskrunner"
+	ucanlib "github.com/fil-forge/libforge/ucan"
 )
 
 // pendingCommits counts the bucket's commits queued and not yet run.
@@ -194,4 +202,63 @@ func TestEachBatchedCommitsReleasesRunWithItsOwnAuthority(t *testing.T) {
 		proofs = append(proofs, string(args.RemoveProofs))
 	}
 	require.ElementsMatch(t, []string{"proofs of a", "proofs of b"}, proofs, "the authority each blob's release was queued with")
+}
+
+// storeSeenReads records the proof store each catalog read's ctx carried.
+type storeSeenReads struct {
+	blockstore.ReadStore
+	mu     sync.Mutex
+	stores []ucanlib.ProofStore
+}
+
+func (r *storeSeenReads) saw(ctx context.Context) {
+	store, _ := reqscope.ProofStore(ctx)
+	r.mu.Lock()
+	r.stores = append(r.stores, store)
+	r.mu.Unlock()
+}
+
+func (r *storeSeenReads) Get(ctx context.Context, space did.DID, c cid.Cid, out any) error {
+	r.saw(ctx)
+	return r.ReadStore.Get(ctx, space, c, out)
+}
+
+func (r *storeSeenReads) GetBlock(ctx context.Context, space did.DID, c cid.Cid) (block.Block, error) {
+	r.saw(ctx)
+	return r.ReadStore.GetBlock(ctx, space, c)
+}
+
+// TestACommitReadsTheCatalogWithItsRequestsAuthority: a commit runs on a
+// worker, whose ctx carries no request, and a catalog block that is only on
+// the network is read with a request's authority. The worker reads with the
+// store of the request waiting on the commit.
+func TestACommitReadsTheCatalogWithItsRequestsAuthority(t *testing.T) {
+	mem := newTestStore(t)
+	reads := &storeSeenReads{}
+	dir := t.TempDir()
+	b, _, _ := newRefTestBackendOver(t, mem, newRetainedLog(t, mem), 0, func(d *Deps) {
+		// The streaming seam builds the read store, so it goes in first.
+		withStreaming(t, d, dir)
+		reads.ReadStore = d.Reads
+		d.Reads = reads
+	})
+	// The bucket's tree has a root for the next commit to read.
+	putObj(t, b, "first", []byte("one"))
+	reads.mu.Lock()
+	reads.stores = nil
+	reads.mu.Unlock()
+
+	store := ucanlib.ProofStore(tokenstore.NewMemStore())
+	ctx := context.WithValue(context.Background(), reqscope.ProofStoreKey(), store)
+	ctx = context.WithValue(ctx, reqscope.BorrowableKey(), true)
+	bucket, key := "bk", "first"
+	_, err := b.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+	require.NoError(t, err, "DeleteObject")
+
+	reads.mu.Lock()
+	defer reads.mu.Unlock()
+	require.NotEmpty(t, reads.stores, "catalog reads of the delete")
+	for i, got := range reads.stores {
+		require.Same(t, store, got, "catalog read %d of the delete: its ctx's proof store", i)
+	}
 }

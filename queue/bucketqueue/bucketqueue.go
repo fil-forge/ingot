@@ -200,6 +200,11 @@ const commitBatchLimit = 64
 // error. A put whose reference expired as the commit wrote fails alone
 // (registry.ErrReferenceExpired in its result).
 //
+// The worker reads catalog blocks that are only on the network with the
+// authority of a request waiting on one of the batch's commits, which each
+// lends for the space while it waits. A request whose store may not be
+// borrowed (reqscope.Borrowable) lends none.
+//
 // A ctx with a deadline is the latest the commit may start
 // (taskrunner.ErrExpired). If ctx ends first the commit stays queued and may
 // still land.
@@ -214,6 +219,9 @@ func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, 
 	// The worker's ctx carries no request for the append to capture the
 	// ship's authority from.
 	q.txns.CaptureShipAuthority(ctx, st.Space)
+	// Nor any to read with the catalog blocks that are only on the network:
+	// the worker borrows this request's while it waits.
+	defer q.proofs.Lend(ctx, st.Space)()
 	spec := q.bucketSpec(st.Space, CommitBatchAction, raw)
 	if d, ok := ctx.Deadline(); ok {
 		spec.Expires = &d
@@ -479,6 +487,11 @@ func (q *Queue) landBatch(ctx context.Context, ex *taskrunner.Exec, tasks []task
 	}
 	if tx.State().Closing {
 		_, err := failAll(FailBucketClosing)
+		return err
+	}
+	// A catalog block that is only on the network is read with the authority
+	// of a request waiting on one of the commits, lent for the space.
+	if ctx, err = q.proofs.WithProofs(ctx, tx.State().Space); err != nil {
 		return err
 	}
 
