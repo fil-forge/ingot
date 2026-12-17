@@ -303,7 +303,7 @@ Internal:
   access-key TTL caches of hilt-issued delegations that the uploader and the
   network read tier consume via `internal/reqscope`. `KeyProofs` also
   remembers every revoked CID for 48h past its last sighting; a response
-  carrying one is authorized but not cached. `AuthorizeSigned` authorizes a
+  carrying one is not cached and its request is refused with SlowDown, for the client to send again. `AuthorizeSigned` authorizes a
   request signed in process (the catalog walk's Forge reads) into a store of
   its own.
 - **`forgeclient/`** — carried-from-guppy sprue edge client: `/blob/add`
