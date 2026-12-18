@@ -100,6 +100,37 @@ func TestPutObjectSpans(t *testing.T) {
 	tree.requireChild(appended, tree.one("log.append"))
 }
 
+// A commit to a bucket that already holds an object reads the bucket's tree
+// from its catalog log. Each read has a span of its own, inside the commit's,
+// that says where the block was.
+func TestACommitsCatalogLogReadsHaveSpans(t *testing.T) {
+	b, _, _ := newRefTestBackend(t)
+	putObj(t, b, "k1", []byte("first"))
+	data := testBody(4 << 10)
+	bucket, key := "bk", "k2"
+
+	tree := traceOp(t, func(ctx context.Context) {
+		_, err := b.PutObject(ctx, s3response.PutObjectInput{
+			Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), ContentLength: byteLen(data),
+		})
+		require.NoError(t, err, "PutObject")
+	})
+
+	commit := tree.one("bucket.commit")
+	var found int
+	for _, sp := range tree.spans {
+		if sp.Name() != "log.get" || sp.Parent().SpanID() != commit.SpanContext().SpanID() {
+			continue
+		}
+		for _, a := range sp.Attributes() {
+			if a.Key == "ingot.log.found" && a.Value.AsString() == "open" {
+				found++
+			}
+		}
+	}
+	require.NotZero(t, found, "log.get spans under bucket.commit that found their block in the open segment")
+}
+
 // TestBatchedPutObjectSpans: a put that finds its bucket busy queues its
 // commit. The request's span covers its wait, and continues on the worker
 // that applies it. The append is the batch's, in the worker's own trace,

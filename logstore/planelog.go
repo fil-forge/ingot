@@ -208,8 +208,31 @@ func checkBatchFits(blocks []block.Block) error {
 }
 
 // Get returns the block from this plane's local segments (open first,
-// then sealed newest-first) or blockstore.ErrNotFound.
-func (pl *PlaneLog) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
+// then sealed newest-first) or blockstore.ErrNotFound. Its span times the
+// read and says where the block was: the open segment, a sealed one, or in
+// neither, which is how most reads of a block that has shipped end.
+func (pl *PlaneLog) Get(ctx context.Context, c cid.Cid) (_ block.Block, err error) {
+	ctx, span := tracing.Start(ctx, "log.get")
+	found := "none"
+	defer func() {
+		span.SetAttributes(attribute.String("ingot.log.found", found))
+		if errors.Is(err, blockstore.ErrNotFound) {
+			span.End()
+			return
+		}
+		tracing.End(span, err)
+	}()
+	blk, where, err := pl.get(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	found = where
+	span.SetAttributes(attribute.Int("ingot.log.bytes", len(blk.RawData())))
+	return blk, nil
+}
+
+// get is Get, and says which kind of segment held the block.
+func (pl *PlaneLog) get(ctx context.Context, c cid.Cid) (block.Block, string, error) {
 	pl.catMu.RLock()
 	open := pl.open
 	sealed := make([]*Segment, len(pl.sealed))
@@ -218,21 +241,21 @@ func (pl *PlaneLog) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
 
 	if open != nil {
 		if blk, err := open.get(ctx, c); err == nil {
-			return blk, nil
+			return blk, "open", nil
 		} else if !errors.Is(err, blockstore.ErrNotFound) {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	for _, seg := range sealed {
 		blk, err := seg.get(ctx, c)
 		if err == nil {
-			return blk, nil
+			return blk, "sealed", nil
 		}
 		if !errors.Is(err, blockstore.ErrNotFound) {
-			return nil, err
+			return nil, "", err
 		}
 	}
-	return nil, blockstore.ErrNotFound
+	return nil, "", blockstore.ErrNotFound
 }
 
 // Close seals the open segment and stops the seal ticker. A segment left
