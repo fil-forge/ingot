@@ -176,15 +176,14 @@ func TestDeleteBucket_RefusalLeavesBucketReadable(t *testing.T) {
 // must not wait with it: nothing the emptied bucket reads needs those blocks.
 func TestDeleteBucket_RefusalDropsTheJournal(t *testing.T) {
 	var auth *refusingAuthority
-	b, mem, _, _ := newJournalingBackend(t, func(d *Deps) {
+	b, mem := newUnsealedJournalingBackend(t, func(d *Deps) {
 		auth = &refusingAuthority{BucketAuthority: d.Authority}
 		d.Authority = auth
 	})
 	auth.refuse.Store(true)
 	ctx := context.WithValue(context.Background(), reqscope.RequestKey(), cmds3.Request{})
 
-	// The ship waits on the test, so the PUT's and DELETE's blocks stay
-	// journaled.
+	// Nothing ships, so the PUT's and DELETE's blocks stay journaled.
 	putObj(t, b, "obj", []byte("written then deleted"))
 	deleteObj(t, b, "obj")
 	st, err := mem.CatalogJournalStats(ctx)
@@ -279,7 +278,7 @@ func TestADeleteWhoseLeaseGoesBeforeTheRootCheckpointChangesNothing(t *testing.T
 		mem *testStore
 		log *releasableLog
 	)
-	b, mem, _, _ = newJournalingBackend(t, func(d *Deps) {
+	b, mem = newUnsealedJournalingBackend(t, func(d *Deps) {
 		log = &releasableLog{Log: d.Log, segment: digestOf(t, []byte("catalog segment"))}
 		d.Log = log
 		d.Remover = &catalogRemover{log: log, reg: d.Registry}
@@ -288,8 +287,8 @@ func TestADeleteWhoseLeaseGoesBeforeTheRootCheckpointChangesNothing(t *testing.T
 	ctx := context.WithValue(context.Background(), reqscope.RequestKey(), cmds3.Request{})
 
 	// The bucket held an object and is empty again: its root names an empty
-	// tree, and the ship waits on the test, so the PUT's and DELETE's
-	// blocks stay journaled.
+	// tree, and nothing ships, so the PUT's and DELETE's blocks stay
+	// journaled.
 	putObj(t, b, "obj", []byte("written then deleted"))
 	deleteObj(t, b, "obj")
 	before, err := mem.Get(ctx, "bk")

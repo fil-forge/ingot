@@ -23,9 +23,26 @@ import (
 
 // newJournalingBackend is a backend whose log ships: a segment seals once it
 // is 200ms old, and its ship waits until the test calls the returned release
-// func, so the test can read the journal before the ship and after it.
-// Each opt adjusts the Deps before the Backend is built.
+// func, so the test can read the journal before the ship and after it. The
+// waiting ship holds the bucket, so until the release no other task of the
+// bucket runs. Each opt adjusts the Deps before the Backend is built.
 func newJournalingBackend(t *testing.T, opts ...func(*Deps)) (*Backend, *testStore, *logstore.Store, func()) {
+	t.Helper()
+	return newJournalingBackendSealing(t, 200*time.Millisecond, opts...)
+}
+
+// newUnsealedJournalingBackend is newJournalingBackend whose segments never
+// grow old enough to seal, so nothing ships, the journal keeps every block
+// and the bucket stays free for the test's own requests.
+func newUnsealedJournalingBackend(t *testing.T, opts ...func(*Deps)) (*Backend, *testStore) {
+	t.Helper()
+	b, mem, _, _ := newJournalingBackendSealing(t, time.Hour, opts...)
+	return b, mem
+}
+
+// newJournalingBackendSealing is newJournalingBackend with a segment sealing
+// once it is sealAge old.
+func newJournalingBackendSealing(t *testing.T, sealAge time.Duration, opts ...func(*Deps)) (*Backend, *testStore, *logstore.Store, func()) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -40,7 +57,7 @@ func newJournalingBackend(t *testing.T, opts ...func(*Deps)) (*Backend, *testSto
 		Bucket: "bk",
 		Meta:   mem,
 		Catalog: logstore.PlaneConfig{
-			Ship: true, SealBytes: 1 << 30, SealAge: 200 * time.Millisecond, Retain: 6,
+			Ship: true, SealBytes: 1 << 30, SealAge: sealAge, Retain: 6,
 			Flush: func(ctx context.Context, _ *logstore.Segment) (multihash.Multihash, error) {
 				select {
 				case <-gate:
