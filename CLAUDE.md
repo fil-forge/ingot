@@ -355,6 +355,9 @@ Internal:
   calls with (`Resolver`): a store a request lends for the space while it
   waits on them, then the chain the task carries, then the space's captured
   ship authority.
+- **`internal/cause`** — tags an error with the step of a request that
+  failed (`blob_allocate`, `blob_put`, `blob_accept`, `forge_read`), without
+  changing its message; `requestmetrics.go` reads it as a 5xx's `reason`.
 - **`cars/`**, **`migrations/`**,
   **`internal/{reqscope,ucanexec,fasthttputil,cors,build}`**, **`gen/`**,
   **`testing/`** — CAR codec, goose SQL (`ingot` schema), request-scoped ctx
@@ -381,7 +384,9 @@ Internal:
   shipped catalog bytes and how much was dead on arrival, labeled by space
   DID, never bucket name), which a `server.go` sweep refreshes every five
   minutes from `registry.CatalogUsageStore`. The request counter
-  (`ingot.s3.requests`, by S3 action and status class) is versitygw's
+  (`ingot.s3.requests`, by S3 action and status class, and a 5xx by reason:
+  its S3 error code, the step `internal/cause` tagged its error with, or
+  postgres, canceled, timeout, panic or other) is versitygw's
   `metrics.Manager` (`requestmetrics.go`), which versitygw calls once per S3
   request, including the ones it rejects before routing. It also records a
   successful catalog write's network block reads

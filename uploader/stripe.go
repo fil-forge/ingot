@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/forgeclient"
+	"github.com/fil-forge/ingot/internal/cause"
 	"github.com/fil-forge/ingot/internal/reqscope"
 )
 
@@ -65,12 +66,12 @@ func (u *Forge) StartStripe(ctx context.Context, space did.DID, scheme stripecmd
 	adds, err := u.client.StripeAdd(ctx, space, scheme, size, forgeclient.WithProofStore(store))
 	if err != nil {
 		if forgeclient.IsStripeUnplaceable(err) {
-			return nil, fmt.Errorf("uploader: start stripe: %w: %w", ErrStripeUnplaceable, err)
+			return nil, cause.Tag(cause.BlobAllocate, fmt.Errorf("uploader: start stripe: %w: %w", ErrStripeUnplaceable, err))
 		}
 		if forgeclient.IsStripeCandidateUnavailable(err) {
-			return nil, fmt.Errorf("uploader: start stripe: %w: %w", ErrStripeNoCandidate, err)
+			return nil, cause.Tag(cause.BlobAllocate, fmt.Errorf("uploader: start stripe: %w: %w", ErrStripeNoCandidate, err))
 		}
-		return nil, fmt.Errorf("uploader: start stripe: %w", err)
+		return nil, cause.Tag(cause.BlobAllocate, fmt.Errorf("uploader: start stripe: %w", err))
 	}
 	pieces := make([]StreamedBlob, len(adds))
 	for i, add := range adds {
@@ -99,9 +100,9 @@ func (u *Forge) ConcludeStripe(ctx context.Context, pieces []UploadedBlob) (cid.
 	accepted, err := u.client.StripeConclude(ctx, req)
 	if err != nil {
 		if errors.Is(err, forgeclient.ErrStripeNotAccepted) {
-			return cid.Undef, nil, fmt.Errorf("uploader: conclude stripe: %w: %w", ErrStripeNotAccepted, err)
+			return cid.Undef, nil, cause.Tag(cause.BlobAccept, fmt.Errorf("uploader: conclude stripe: %w: %w", ErrStripeNotAccepted, err))
 		}
-		return cid.Undef, nil, fmt.Errorf("uploader: conclude stripe: %w", err)
+		return cid.Undef, nil, cause.Tag(cause.BlobAccept, fmt.Errorf("uploader: conclude stripe: %w", err))
 	}
 	locations := make([]BlobLocation, len(pieces))
 	for i, claim := range accepted.Locations {

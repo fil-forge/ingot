@@ -30,6 +30,7 @@ import (
 
 	"github.com/fil-forge/ingot/blockstore/locator"
 	"github.com/fil-forge/ingot/internal/blobhttp"
+	"github.com/fil-forge/ingot/internal/cause"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/internal/tracing"
 	"github.com/fil-forge/ingot/internal/ucanexec"
@@ -181,6 +182,7 @@ func (f *Forge) retrieve(ctx context.Context, space did.DID, digest mh.Multihash
 		if !errors.Is(err, ErrNotFound) {
 			f.logger.Warn("forge: retrieve failed",
 				zap.Stringer("space", space), zap.String("digest", digestutil.Format(digest)), zap.Error(err))
+			err = cause.Tag(cause.ForgeRead, err)
 		}
 		return nil, 0, err
 	}
@@ -332,10 +334,10 @@ func (f *Forge) GetBlock(ctx context.Context, space did.DID, c cid.Cid) (block.B
 
 	body, err := io.ReadAll(rc)
 	if err != nil {
-		return nil, fmt.Errorf("forge: read retrieve body for %s: %w", c, err)
+		return nil, cause.Tag(cause.ForgeRead, fmt.Errorf("forge: read retrieve body for %s: %w", c, err))
 	}
 	if int64(len(body)) != wantLen {
-		return nil, fmt.Errorf("forge: %s short read: got %d bytes, want %d", c, len(body), wantLen)
+		return nil, cause.Tag(cause.ForgeRead, fmt.Errorf("forge: %s short read: got %d bytes, want %d", c, len(body), wantLen))
 	}
 	// Counted here rather than in Cached, so the count holds with the block
 	// cache disabled.

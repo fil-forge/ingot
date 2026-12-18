@@ -10,6 +10,7 @@ import (
 	"github.com/multiformats/go-multihash"
 
 	"github.com/fil-forge/ingot/forgeclient"
+	"github.com/fil-forge/ingot/internal/cause"
 	"github.com/fil-forge/ingot/internal/reqscope"
 )
 
@@ -75,9 +76,9 @@ func (u *Forge) StartBlob(ctx context.Context, space did.DID, size int64) (Strea
 	add, err := u.client.BlobAddByDigestCode(ctx, space, uint64(size), forgeclient.WithProofStore(store))
 	if err != nil {
 		if forgeclient.IsUnsupportedDigestCode(err) {
-			return StreamedBlob{}, fmt.Errorf("uploader: start blob: the upload service cannot add a blob by digest code: %w", err)
+			return StreamedBlob{}, cause.Tag(cause.BlobAllocate, fmt.Errorf("uploader: start blob: the upload service cannot add a blob by digest code: %w", err))
 		}
-		return StreamedBlob{}, fmt.Errorf("uploader: start blob: %w", err)
+		return StreamedBlob{}, cause.Tag(cause.BlobAllocate, fmt.Errorf("uploader: start blob: %w", err))
 	}
 	return StreamedBlob{
 		Size:          size,
@@ -90,7 +91,7 @@ func (u *Forge) StartBlob(ctx context.Context, space did.DID, size int64) (Strea
 
 func (u *Forge) PutBlob(ctx context.Context, blob StreamedBlob, body io.Reader) error {
 	if err := u.client.PutStream(ctx, blob.add, body, forgeclient.WithPutClient(u.putClient)); err != nil {
-		return fmt.Errorf("uploader: put blob: %w", err)
+		return cause.Tag(cause.BlobPut, fmt.Errorf("uploader: put blob: %w", err))
 	}
 	return nil
 }

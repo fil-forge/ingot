@@ -3,12 +3,14 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/exaring/otelpgx"
 	"github.com/fil-forge/libforge/identity"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/fil-forge/ingot/config"
 )
@@ -59,7 +61,12 @@ func providePool(ctx context.Context, lc fx.Lifecycle, dsn string) (*pgxpool.Poo
 	return pool, nil
 }
 
-// buildLogger builds a production zap logger at the given level.
+// buildLogger builds a production zap logger at the given level, with two
+// changes. It writes no stack traces: an error's stack ends in the logging
+// call, such as the audit logger's, and tells nothing its message does not.
+// And it samples only entries below Error level (sampleBelowError), so a
+// burst of failed requests logs every one: zap's production sampling dropped
+// all but about 100 a second, and with them the request IDs of the rest.
 func buildLogger(level string) (*zap.Logger, error) {
 	var lvl zap.AtomicLevel
 	if err := lvl.UnmarshalText([]byte(level)); err != nil {
@@ -67,5 +74,52 @@ func buildLogger(level string) (*zap.Logger, error) {
 	}
 	cfg := zap.NewProductionConfig()
 	cfg.Level = lvl
-	return cfg.Build()
+	cfg.Sampling = nil
+	cfg.DisableStacktrace = true
+	return cfg.Build(zap.WrapCore(sampleBelowError))
+}
+
+// Sampling of entries below Error level, as in zap's production config: in
+// each second, the first logSampleInitial entries with the same level and
+// message, then every logSampleThereafter-th.
+const (
+	logSampleTick       = time.Second
+	logSampleInitial    = 100
+	logSampleThereafter = 100
+)
+
+// sampleBelowError samples core's entries below Error level and passes every
+// entry at Error level and above.
+func sampleBelowError(core zapcore.Core) zapcore.Core {
+	sampled := zapcore.NewSamplerWithOptions(core, logSampleTick, logSampleInitial, logSampleThereafter)
+	return zapcore.NewTee(
+		levelRange{Core: sampled, errors: false},
+		levelRange{Core: core, errors: true},
+	)
+}
+
+// levelRange is a core that handles only the entries at Error level and
+// above (errors), or only those below it.
+type levelRange struct {
+	zapcore.Core
+	errors bool
+}
+
+func (c levelRange) handles(l zapcore.Level) bool {
+	return (l >= zapcore.ErrorLevel) == c.errors
+}
+
+func (c levelRange) Enabled(l zapcore.Level) bool {
+	return c.handles(l) && c.Core.Enabled(l)
+}
+
+func (c levelRange) With(fields []zapcore.Field) zapcore.Core {
+	return levelRange{Core: c.Core.With(fields), errors: c.errors}
+}
+
+func (c levelRange) Check(e zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if !c.handles(e.Level) {
+		return ce
+	}
+	return c.Core.Check(e, ce)
 }

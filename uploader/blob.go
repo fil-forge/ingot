@@ -16,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/forgeclient"
+	"github.com/fil-forge/ingot/internal/cause"
 )
 
 // BlobLocation is where an accepted blob can be retrieved from, as resolved at
@@ -128,9 +129,9 @@ func (u *Forge) ConcludeBlobs(ctx context.Context, space did.DID, parked []Uploa
 	}
 	if err != nil {
 		if errors.Is(err, forgeclient.ErrAllocationGone) {
-			return locations, fmt.Errorf("uploader: conclude blobs: %w: %w", ErrAllocationGone, err)
+			return locations, cause.Tag(cause.BlobAccept, fmt.Errorf("uploader: conclude blobs: %w: %w", ErrAllocationGone, err))
 		}
-		return locations, fmt.Errorf("uploader: conclude blobs: %w", err)
+		return locations, cause.Tag(cause.BlobAccept, fmt.Errorf("uploader: conclude blobs: %w", err))
 	}
 	return locations, nil
 }
