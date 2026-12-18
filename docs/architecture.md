@@ -404,7 +404,7 @@ that holds the bucket's catalog log, so one change to a bucket runs at a time. A
 commits together, up to 64 in one transaction (one fsynced append, one root advance), applying them
 in the order queued and giving each its own result. A commit that fails leaves the transaction as it
 found it, and the rest land. A multipart Complete's commit runs alone, as a `queue-bucket.commit`
-sync child of its task, and so does a commit that stages many catalog blocks, in its request: one of several changes (a DeleteObjects), or a put of a body of more than 512 blobs. The root update is a **guarded root advance**: the
+sync child of its task, and so does a commit that stages many catalog blocks, in its request: one of several changes (a DeleteObjects), or a put of a body of more than 512 blobs. So does a commit that finds no other request committing to its bucket, which has nothing to share a transaction with. The root update is a **guarded root advance**: the
 bucket's MST root moves only if it still equals the root the commit started from; on mismatch the
 task runs again from the current root and repeats the (cheap) splice. A task finds its bucket by
 name and acts only while the bucket's space is still its subject: a bucket deleted and recreated
