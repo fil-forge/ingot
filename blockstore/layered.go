@@ -18,10 +18,13 @@ import (
 // Layered is the production ReadStore. It reads the two kinds of block through
 // separate methods, so neither is looked up where it is never stored:
 //
-//   - GetBlock and Get read catalog blocks (manifests, MST nodes): the local
-//     LSM log, then a base blockstore (typically *Forge, which resolves
-//     locations through its Locator and reads the bytes from piri). Get
-//     CBOR-decodes what GetBlock fetches.
+//   - GetBlock and Get read catalog blocks (manifests, MST nodes): the base's
+//     in-memory cache when it has one (*Cached), then the local LSM log, then
+//     the base blockstore (typically *Forge, which resolves locations through
+//     its Locator and reads the bytes from piri). A block read from the log
+//     is cached, and so is one a commit appends (Remember), so the tree's
+//     upper nodes, which every commit to a bucket reads, are read from disk
+//     once. Get CBOR-decodes what GetBlock fetches.
 //   - OpenBlob and OpenBlobRange read object-body blobs: the local blob copies
 //     (the BlobCache, holding copies of blobs written here, kept until evicted
 //     or released; network reads do not fill them), then the base.
@@ -32,6 +35,8 @@ type Layered struct {
 	local BlobReader // local blob copies; may be nil (then skipped)
 	log   Log
 	base  BlockReader
+	// cache is base's in-memory block cache, nil when base has none.
+	cache blockCache
 	// blobReads counts body-blob reads by the tier that served them; nil
 	// until CountBlobReads.
 	blobReads metric.Int64Counter
@@ -40,7 +45,23 @@ type Layered struct {
 // NewLayered wires the local blob copies and the log in front of a base
 // blockstore. local may be nil.
 func NewLayered(local BlobReader, log Log, base BlockReader) *Layered {
-	return &Layered{local: local, log: log, base: base}
+	l := &Layered{local: local, log: log, base: base}
+	l.cache, _ = base.(blockCache)
+	return l
+}
+
+// blockCache is the in-memory cache of a base reader that has one (*Cached).
+type blockCache interface {
+	Cached(k cid.Cid) (block.Block, bool)
+	Remember(blks ...block.Block)
+}
+
+// Remember caches catalog blocks a commit has appended to the log. The next
+// commit to the bucket starts from the root among them.
+func (l *Layered) Remember(blks ...block.Block) {
+	if l.cache != nil {
+		l.cache.Remember(blks...)
+	}
 }
 
 // CountBlobReads reports every body-blob read through meter as
@@ -86,10 +107,19 @@ func (l *Layered) Get(ctx context.Context, space did.DID, c cid.Cid, out any) er
 // lookup there for any other CID is a failed open, which leaves a negative
 // dentry in the kernel for every CID read.
 func (l *Layered) GetBlock(ctx context.Context, space did.DID, c cid.Cid) (blk block.Block, retErr error) {
+	// Blocks are content-addressed, so a cached one is the block wherever
+	// it is stored.
+	if l.cache != nil {
+		if b, ok := l.cache.Cached(c); ok {
+			tracing.CountRead(ctx, tracing.BlockCache)
+			return b, nil
+		}
+	}
 	if l.log != nil {
 		b, err := l.log.Get(ctx, c)
 		if err == nil {
 			tracing.CountRead(ctx, tracing.BlockLog)
+			l.Remember(b)
 			return b, nil
 		}
 		if !errors.Is(err, ErrNotFound) {

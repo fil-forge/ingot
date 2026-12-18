@@ -131,6 +131,12 @@ func (b *OpStaging) Commit(ctx context.Context, root cid.Cid) (Appended, error) 
 		return Appended{}, fmt.Errorf("opstaging: append: %w", err)
 	}
 
+	// The blocks are durable, and the next commit to the bucket reads the
+	// root among them and the path under it.
+	if r, ok := b.underlying.(interface{ Remember(...block.Block) }); ok {
+		r.Remember(cat...)
+	}
+
 	b.blocks = map[string]block.Block{}
 	b.order = nil
 	return Appended{Segment: seg, Blocks: cat}, nil
