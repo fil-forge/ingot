@@ -82,6 +82,28 @@ func (b *OpStaging) Put(_ context.Context, blk block.Block) error {
 	return nil
 }
 
+// Len returns how many blocks are staged, for Truncate.
+func (b *OpStaging) Len() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.order)
+}
+
+// Truncate drops the blocks staged since Len returned n: those of a change
+// that failed, which nothing staged before or after it references. A change
+// that stages one of them again puts it again.
+func (b *OpStaging) Truncate(n int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n < 0 || n >= len(b.order) {
+		return
+	}
+	for _, c := range b.order[n:] {
+		delete(b.blocks, string(c.Bytes()))
+	}
+	b.order = b.order[:n]
+}
+
 // Commit hands every staged block + (bucket, root) to the log in one
 // AppendBatch. After Commit returns nil, the blocks AND the op-root
 // are durable on disk; the caller may advance the bucket's published

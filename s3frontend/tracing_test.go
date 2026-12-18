@@ -93,9 +93,18 @@ func TestPutObjectSpans(t *testing.T) {
 
 	requireAttr(t, tree.one("blob.upload"), attribute.String("ingot.blob.result", "streamed"))
 
+	// The request's span covers its wait for the commit, and continues on
+	// the worker that applies it. The append is the batch's, in the worker's
+	// own trace, which the apply links to.
 	commit := tree.one("bucket.commit")
+	tree.requireInTrace(commit)
+	apply := tree.one("bucket.commit.apply")
+	tree.requireChild(commit, apply)
+	batch := tree.one("bucket.commit_batch")
+	require.Len(t, apply.Links(), 1, "links of bucket.commit.apply")
+	require.Equal(t, batch.SpanContext().SpanID(), apply.Links()[0].SpanContext.SpanID(), "bucket.commit.apply links to its batch")
 	appended := tree.one("bucket.append")
-	tree.requireChild(commit, appended)
+	tree.requireChild(batch, appended)
 	tree.requireChild(appended, tree.one("log.append"))
 }
 

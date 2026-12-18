@@ -9,9 +9,9 @@ import (
 	"github.com/fil-forge/ingot/registry"
 )
 
-// commit runs a queue-bucket.commit of changes to st's bucket and waits for
-// it, with the request's authority for the tasks the commit spawns: the
-// releases of the claims it drops.
+// commit queues a commit of changes to st's bucket and waits for it, with
+// the request's authority for the tasks the commit spawns: the releases of
+// the claims it drops.
 func (b *Backend) commit(ctx context.Context, st *registry.State, changes ...bucketqueue.KeyChange) (bucketqueue.Outcome, error) {
 	out, err := b.buckets.Commit(ctx, st, b.commitAuthority(ctx, st.Space), changes...)
 	if err != nil {

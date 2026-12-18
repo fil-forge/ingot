@@ -22,6 +22,9 @@ type BucketCommitTask struct {
 	// Release is the authority the releases of dropped claims remove their
 	// blobs and stripes with.
 	Release spacequeuelib.Authority
+	// Trace is the request's span (tracing.Carry), which a commit run on a
+	// worker continues; empty for none.
+	Trace string `cborgen:"omitempty"`
 }
 
 // KeyChange is one change to one key: exactly one of Put, Delete and
@@ -153,6 +156,14 @@ type BucketCommitResult struct {
 	Versioning string
 	// Results are the changes' outcomes, in order.
 	Results []ChangeResult
+	// Fail, when set, is why the commit failed as a whole for a reason its
+	// request answers by name, one of the Fail constants, and nothing of it
+	// was written. A commit that ran on a worker reports it here: a task's
+	// error reaches the request that waits for it as text alone.
+	Fail string `cborgen:"omitempty"`
+	// Reads are the reads a commit run on a worker made for its changes
+	// (tracing.ReadCounts), for its request to count as its own.
+	Reads []int64 `cborgen:"omitempty"`
 }
 
 // ChangeResult is one change's outcome.

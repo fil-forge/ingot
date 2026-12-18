@@ -46,9 +46,15 @@ Bucket encryption). The upload service must be able to add a blob by
 digest code (the hash function, before the digest is known); a request
 fails otherwise. A failed PUT fails the request, and its allocation is
 aborted, so the client retries. Only then does the commit run, as a
-`queue-bucket.commit` task on the bucket's subject (its space DID), run sync
-for the request and placed on the instance that holds the bucket's catalog
-log, so one change to a bucket runs at a time: allocate the version seq,
+`queue-bucket.commit-batch` task on the bucket's subject (its space DID),
+which the request queues and waits for, placed on the instance that holds
+the bucket's catalog log, so one change to a bucket runs at a time. A worker
+lands the bucket's queued commits together, up to 64 in one transaction, each
+with its own result and applied in the order queued; a Complete's commit
+runs alone, as a `queue-bucket.commit` sync child of its task, and so does a
+commit that stages many catalog blocks, in its request: one of several
+changes (a DeleteObjects), or a put of a body of more than 512 blobs. A commit is:
+allocate the version seq,
 write the manifest, splice the MST, fsync one `AppendBatch` of the new
 catalog blocks, and advance the bucket root in Postgres, guarded on the root
 the commit started from, with the reference index (`blob_refs`) written in

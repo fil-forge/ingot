@@ -470,13 +470,18 @@ type IdentityConfig struct {
 // TaskWorkerConfig sets how many tasks of a queue one instance runs at once.
 type TaskWorkerConfig struct {
 	// Bucket is the bucket queue's worker count; the queue serializes each
-	// bucket's commits, settings changes and catalog ships. Zero takes
-	// DefaultBucketWorkers.
+	// bucket's commits, settings changes and catalog ships. A worker lands a
+	// bucket's queued commits together, so it is how many buckets commit or
+	// ship at once. A ship keeps its worker for the whole upload, so a count
+	// no larger than the buckets shipping at once leaves commits on every
+	// other bucket waiting. Zero takes DefaultBucketWorkers.
 	Bucket int `mapstructure:"bucket" yaml:"bucket"`
 }
 
-// DefaultBucketWorkers is the bucket queue's worker count when none is set.
-const DefaultBucketWorkers = 2
+// DefaultBucketWorkers is the bucket queue's worker count when none is set:
+// enough that the buckets shipping their catalog at once rarely take them
+// all from the buckets committing.
+const DefaultBucketWorkers = 32
 
 // BucketWorkers returns Bucket, or DefaultBucketWorkers when it is zero.
 func (c TaskWorkerConfig) BucketWorkers() int {
