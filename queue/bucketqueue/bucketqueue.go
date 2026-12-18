@@ -83,6 +83,14 @@ type Deps struct {
 	// BlobList is the sizes of the blob lists commits write; the zero value
 	// for the default.
 	BlobList msbucket.BlobListSizes
+	// BatchCommits queues a commit that finds its bucket busy for a worker
+	// to land with the bucket's other queued commits (Commit). It is off in
+	// every deployment: a commit's cost in production is mostly the applying
+	// of its changes, which a batch does once per commit and in turn, so a
+	// batch saved little and made each request wait for all of it. The
+	// worker stays registered either way, to land commits an instance that
+	// batched left queued.
+	BatchCommits bool
 	// ShipRetryFirst is the first wait before a ship that could not be
 	// queued is queued again; zero for a second.
 	ShipRetryFirst time.Duration
@@ -115,6 +123,7 @@ type Queue struct {
 	stripes        *spacestripequeue.Queue
 	releaseGrace   time.Duration
 	blobList       msbucket.BlobListSizes
+	batchCommits   bool
 	logger         *zap.Logger
 	ships          ships
 	commits        inFlight
@@ -169,6 +178,7 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		stripes:        d.Stripes,
 		releaseGrace:   d.ReleaseGrace,
 		blobList:       d.BlobList,
+		batchCommits:   d.BatchCommits,
 		logger:         d.Logger,
 		ships:          ships{retryFirst: d.ShipRetryFirst, retryMax: d.ShipRetryMax},
 	}
@@ -221,14 +231,18 @@ type Outcome struct {
 // queue deeper than it drains in several.
 const commitBatchLimit = 64
 
-// Commit queues a queue-bucket.commit-batch of a change to st's bucket and
-// waits for it. A worker lands it in one transaction with the bucket's other
-// commits queued around it, each with its own result. Two kinds of commit run
-// alone instead, as a queue-bucket.commit in the request, in their turn among
-// the queued ones: one that stages many catalog blocks (batches), and one
-// that finds no other request of this process committing to the bucket,
-// which has nothing to share a transaction with and would only pay for the
-// queue. The commit fails as a
+// Commit runs a queue-bucket.commit of changes to st's bucket in the request,
+// in its turn among the bucket's tasks, and waits for it.
+//
+// With Deps.BatchCommits it instead queues a queue-bucket.commit-batch and
+// waits for that: a worker lands it in one transaction with the bucket's
+// other commits queued around it, each with its own result. Two kinds of
+// commit still run alone in the request: one that stages many catalog blocks
+// (batches), and one that finds no other request of this process committing
+// to the bucket, which has nothing to share a transaction with and would
+// only pay for the queue.
+//
+// The commit fails as a
 // whole only for a reason that is not one change's: the bucket gone
 // (bucketop.ErrBucketNotFound) or closing (ErrBucketClosing), or a storage
 // error. A put whose reference expired as the commit wrote fails alone
@@ -243,6 +257,9 @@ const commitBatchLimit = 64
 // (taskrunner.ErrExpired). If ctx ends first the commit is cancelled, unless a
 // worker has started it, when it may still land.
 func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, changes ...KeyChange) (_ Outcome, err error) {
+	if !q.batchCommits {
+		return q.commitWith(ctx, q.runner, st, auth, changes...)
+	}
 	alone, done := q.commits.enter(Subject(st.Space))
 	defer done()
 	if alone || !batches(changes) {
