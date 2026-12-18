@@ -2,10 +2,12 @@ package s3frontend
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/fil-forge/libforge/testutil"
 	"github.com/fil-forge/versitygw/s3response"
 
+	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/internal/testfakes"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ucantone/did"
@@ -273,6 +276,92 @@ func TestEvictToBudget_ReportsWhyItStopped(t *testing.T) {
 		require.NoError(t, err, "evictToBudget")
 		require.Equal(t, budgetPass{files: 1, bytes: size, stop: stopWatermark}, pass, "want one eviction, stopped at the watermark")
 	})
+}
+
+// sweepFiles lists the cached blobs with digests, in their order, as the
+// budget pass's scan does.
+func sweepFiles(t *testing.T, b *Backend, digests []multihash.Multihash) []blockstore.BlobFile {
+	t.Helper()
+	var files []blockstore.BlobFile
+	for _, d := range digests {
+		files = append(files, blockstore.BlobFile{Digest: d, Size: blobSize(t, b, d)})
+	}
+	return files
+}
+
+// TestEvictFiles_RunsEvictionsTogether: the pass has budgetPassConcurrency
+// evictions running at once, and starts no more than it needs to reach the
+// low watermark.
+func TestEvictFiles_RunsEvictionsTogether(t *testing.T) {
+	b, _ := newSweepBackend(t)
+	toEvict := budgetPassConcurrency + 2
+	digests := putSweepObjects(t, b, toEvict+2)
+	size := blobSize(t, b, digests[0])
+	budgetToEvict(b, toEvict, size)
+
+	var mu sync.Mutex
+	var running, most, started int
+	var once sync.Once
+	together := make(chan struct{})
+	evict := func(ctx context.Context, d multihash.Multihash) (int64, error) {
+		mu.Lock()
+		running++
+		started++
+		most = max(most, running)
+		if running == budgetPassConcurrency {
+			once.Do(func() { close(together) })
+		}
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			running--
+			mu.Unlock()
+		}()
+		// The first evictions finish only once that many are running.
+		select {
+		case <-together:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+		return b.cache.Remove(d)
+	}
+
+	pass, err := b.evictFiles(t.Context(), sweepFiles(t, b, digests), time.Minute, evict)
+
+	require.NoError(t, err, "evictFiles")
+	onDiskWant := make([]bool, len(digests))
+	onDiskWant[toEvict], onDiskWant[toEvict+1] = true, true
+	got := fmt.Sprint(pass, most, started, onDisk(t, b, digests))
+	want := fmt.Sprint(budgetPass{files: int64(toEvict), bytes: int64(toEvict) * size, stop: stopWatermark}, budgetPassConcurrency, toEvict, onDiskWant)
+	require.Equal(t, want, got, "[pass] [most at once] [started] [on disk]")
+}
+
+// TestEvictFiles_SkipsAFileWhoseEvictionIsHeldUp: an eviction that does not
+// finish within budgetEvictionTimeLimit is given up on, counted as busy, and
+// the pass evicts the next file instead.
+func TestEvictFiles_SkipsAFileWhoseEvictionIsHeldUp(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	b, _ := newSweepBackend(t, func(d *Deps) { d.Logger = zap.New(core) })
+	digests := putSweepObjects(t, b, 3)
+	size := blobSize(t, b, digests[0])
+	budgetToEvict(b, 1, size)
+	defer func(d time.Duration) { budgetEvictionTimeLimit = d }(budgetEvictionTimeLimit)
+	budgetEvictionTimeLimit = 20 * time.Millisecond
+	evict := func(ctx context.Context, d multihash.Multihash) (int64, error) {
+		if bytes.Equal(d, digests[0]) {
+			// Held up behind the digest's other tasks.
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		return b.cache.Remove(d)
+	}
+
+	pass, err := b.evictFiles(t.Context(), sweepFiles(t, b, digests), time.Minute, evict)
+
+	require.NoError(t, err, "evictFiles")
+	got := fmt.Sprint(pass, onDisk(t, b, digests), logs.FilterMessageSnippet("could not remove some files").Len())
+	want := fmt.Sprint(budgetPass{files: 1, bytes: size, busy: 1, stop: stopWatermark}, []bool{true, false, true}, 0)
+	require.Equal(t, want, got, "[pass] [on disk] [failure logs]")
 }
 
 // TestSweepLocalBlobs_OrphanPassRunsHourly: a sweep within the hour after an
