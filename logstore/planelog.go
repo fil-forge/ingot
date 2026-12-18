@@ -11,6 +11,8 @@ import (
 	block "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/blockstore"
@@ -56,6 +58,31 @@ type PlaneLog struct {
 	// notifyReq is a coalesced "report a seal to the owner" signal, for a
 	// seal made under appMu.
 	notifyReq chan struct{}
+
+	// appendDuration records each append's write and fsync. It records
+	// nothing when the plane has no meter.
+	appendDuration metric.Float64Histogram
+}
+
+// appendDurationBounds are the upper bounds, in seconds, of
+// ingot.catalog.append.duration: an fsync takes a millisecond or two on an
+// idle drive and tens to hundreds on a busy one.
+var appendDurationBounds = []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+
+// newAppendDuration returns the append histogram on meter, or one that
+// records nothing when meter is nil or refuses it.
+func newAppendDuration(meter metric.Meter, logger *zap.Logger) metric.Float64Histogram {
+	if meter == nil {
+		return noop.Float64Histogram{}
+	}
+	h, err := meter.Float64Histogram("ingot.catalog.append.duration", metric.WithUnit("s"),
+		metric.WithDescription("Time to write one batch of catalog blocks to its bucket's log and fsync it, after the wait for the log's lock"),
+		metric.WithExplicitBucketBoundaries(appendDurationBounds...))
+	if err != nil {
+		logger.Warn("catalog append metric not created", zap.Error(err))
+		return noop.Float64Histogram{}
+	}
+	return h
 }
 
 // openPlaneLog initializes one plane's pipeline: scans its subdir,
@@ -75,6 +102,8 @@ func openPlaneLog(ctx context.Context, plane blockstore.Plane, bucket, dir strin
 		closing:   make(chan struct{}),
 		sealReq:   make(chan struct{}, 1),
 		notifyReq: make(chan struct{}, 1),
+
+		appendDuration: newAppendDuration(pc.Meter, logger),
 	}
 	if err := pl.recover(ctx); err != nil {
 		return nil, err
@@ -145,9 +174,11 @@ func (pl *PlaneLog) Append(ctx context.Context, blocks []block.Block, opRoots ..
 			return 0, err
 		}
 	}
+	start := time.Now()
 	if err := open.append(blocks, opRoots); err != nil {
 		return 0, err
 	}
+	pl.appendDuration.Record(ctx, time.Since(start).Seconds())
 	if open.Size() >= pl.pc.SealBytes || open.Blocks() >= pl.pc.SealBlocks {
 		pl.requestSeal()
 	}
