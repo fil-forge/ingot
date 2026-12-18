@@ -53,13 +53,13 @@ func (r *recordingRemover) removedDigests() map[string]int {
 // newRefTestBackend builds a Backend over real in-process collaborators (a
 // MemStore, an on-disk cache, a catalog log) plus a recording remover, so a
 // test can drive PutObject/DeleteObject and inspect blob_refs + releases.
-func newRefTestBackend(t *testing.T, maxBlob ...int64) (*Backend, *testStore, *recordingRemover) {
+func newRefTestBackend(t testing.TB, maxBlob ...int64) (*Backend, *testStore, *recordingRemover) {
 	t.Helper()
 	return newRefTestBackendOn(t, newTestStore(t), maxBlob...)
 }
 
 // newRefTestBackendOn is newRefTestBackend over a given store.
-func newRefTestBackendOn(t *testing.T, mem *testStore, maxBlob ...int64) (*Backend, *testStore, *recordingRemover) {
+func newRefTestBackendOn(t testing.TB, mem *testStore, maxBlob ...int64) (*Backend, *testStore, *recordingRemover) {
 	t.Helper()
 	var mbs int64
 	if len(maxBlob) > 0 {
@@ -70,7 +70,7 @@ func newRefTestBackendOn(t *testing.T, mem *testStore, maxBlob ...int64) (*Backe
 
 // newRetainedLog is a catalog log over mem that retains its segments
 // locally, closed with the test.
-func newRetainedLog(t *testing.T, mem *testStore) blockstore.Log {
+func newRetainedLog(t testing.TB, mem *testStore) blockstore.Log {
 	t.Helper()
 	ctx := context.Background()
 	log, err := logstore.Open(ctx, logstore.Config{
@@ -86,7 +86,7 @@ func newRetainedLog(t *testing.T, mem *testStore) blockstore.Log {
 
 // newRefTestBackendOver is newRefTestBackend over a given catalog log. Each
 // opt adjusts the Deps before the Backend is built.
-func newRefTestBackendOver(t *testing.T, mem *testStore, log blockstore.Log, mbs int64, opts ...func(*Deps)) (*Backend, *testStore, *recordingRemover) {
+func newRefTestBackendOver(t testing.TB, mem *testStore, log blockstore.Log, mbs int64, opts ...func(*Deps)) (*Backend, *testStore, *recordingRemover) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()

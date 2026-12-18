@@ -110,6 +110,16 @@ func (c *Coordinator) Begin(ctx context.Context, bucket string) (*Tx, error) {
 	}, nil
 }
 
+// CaptureShipAuthority records ctx's request as the authority space's
+// catalog ships sign with (Deps.Ships), if it carries any. A request whose
+// commit runs on a worker calls it before it queues the commit: the worker's
+// ctx carries none for Append to capture.
+func (c *Coordinator) CaptureShipAuthority(ctx context.Context, space did.DID) {
+	if c.deps.Ships != nil {
+		c.deps.Ships.CaptureShipAuthority(ctx, space)
+	}
+}
+
 // Close shuts down the underlying log — with the per-bucket
 // manager, every bucket's log: each seals its open segment and stops
 // its seal ticker. Close is one-shot at process shutdown; subsequent
@@ -141,25 +151,25 @@ type Tx struct {
 	gc []cid.Cid
 }
 
-// Mark is a point in a Tx to return to: the working root and what the
-// commit carries at that point.
+// Mark is a point in a Tx to return to: the working root, what the commit
+// carries and the blocks staged at that point.
 type Mark struct {
-	root              cid.Cid
-	added, removed    int64
-	bytesAdded        int64
-	bytesRemoved      int64
-	claims, drops, gc int
+	root                      cid.Cid
+	added, removed            int64
+	bytesAdded                int64
+	bytesRemoved              int64
+	claims, drops, gc, staged int
 }
 
 // Mark returns the transaction's current point, for Restore.
 func (tx *Tx) Mark() Mark {
 	return Mark{tx.state.Root, tx.commit.ObjectsAdded, tx.commit.ObjectsRemoved, tx.commit.BytesAdded, tx.commit.BytesRemoved,
-		len(tx.commit.Claims), len(tx.commit.Drops), len(tx.gc)}
+		len(tx.commit.Claims), len(tx.commit.Drops), len(tx.gc), tx.staging.Len()}
 }
 
 // Restore returns the transaction to m, dropping what the commit gained
-// since: a change that failed on its own terms leaves nothing behind but the
-// blocks it staged, which nothing references.
+// since and the blocks staged since: a change that failed on its own terms
+// leaves nothing behind.
 func (tx *Tx) Restore(m Mark) {
 	tx.state.Root = m.root
 	tx.commit.ObjectsAdded, tx.commit.ObjectsRemoved = m.added, m.removed
@@ -167,7 +177,12 @@ func (tx *Tx) Restore(m Mark) {
 	tx.commit.Claims = tx.commit.Claims[:m.claims]
 	tx.commit.Drops = tx.commit.Drops[:m.drops]
 	tx.gc = tx.gc[:m.gc]
+	tx.staging.Truncate(m.staged)
 }
+
+// Drops returns the claims the commit drops so far, in the order the changes
+// dropped them. The caller must not change it.
+func (tx *Tx) Drops() []registry.ClaimDrop { return tx.commit.Drops }
 
 // Advance makes root the working root, which the next change's LoadTree
 // starts from.
@@ -279,8 +294,9 @@ type Appended struct {
 
 // Append appends the staged blocks and an op-root of (bucket, root) to the
 // log in one fsynced batch and returns what the commit writes, or false
-// when no change moved the root. The append is what the segment will ship
-// whatever becomes of the commit, so the ship's authority is captured first:
+// when no change moved the root and the commit owes nothing else (owes). The
+// append is what the segment will ship whatever becomes of the commit, so
+// the ship's authority is captured first:
 // an append that fills the segment can seal it at once. A write with no body
 // (a delete, a tag change) captures none anywhere else.
 //
@@ -288,7 +304,7 @@ type Appended struct {
 // root the bucket never published; MarkSegmentShipped's guard skips it, so
 // a ship never advances forge_root_cid to it.
 func (tx *Tx) Append(ctx context.Context) (_ Appended, ok bool, err error) {
-	if tx.state.Root == tx.start {
+	if tx.state.Root == tx.start && !tx.owes() {
 		return Appended{}, false, nil
 	}
 	ctx, span := tracing.Start(ctx, "bucket.append")
@@ -303,6 +319,16 @@ func (tx *Tx) Append(ctx context.Context) (_ Appended, ok bool, err error) {
 	c := tx.commit
 	c.Journal = appended
 	return Appended{Expect: tx.start, Next: tx.state.Root, Commit: c, GC: tx.gc}, true, nil
+}
+
+// owes reports whether the commit carries anything to record besides the
+// root's advance. Changes can return the root to where it began and still
+// owe their counts, claims and drops: a put of a new key and its delete,
+// landed together.
+func (tx *Tx) owes() bool {
+	c := tx.commit
+	return c.ObjectsAdded != 0 || c.ObjectsRemoved != 0 || c.BytesAdded != 0 || c.BytesRemoved != 0 ||
+		len(c.Claims) > 0 || len(c.Drops) > 0 || len(tx.gc) > 0
 }
 
 // Discard drops the staged blocks without writing them. Idempotent, and a

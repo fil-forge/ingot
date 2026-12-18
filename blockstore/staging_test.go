@@ -227,3 +227,33 @@ func TestStagingDiscardLeavesLogUntouched(t *testing.T) {
 	_, err = log.Get(context.Background(), blk.Cid())
 	require.ErrorIs(t, err, blockstore.ErrNotFound, "Discard should leave log empty")
 }
+
+// TestOpStagingTruncateDropsLaterBlocks: a change that fails after staging
+// blocks has them dropped, so the commit appends only the blocks of the
+// changes that held.
+func TestOpStagingTruncateDropsLaterBlocks(t *testing.T) {
+	log, err := logstore.Open(context.Background(), logstore.Config{
+		Dir:     t.TempDir(),
+		Meta:    newFakeMeta(),
+		Catalog: logstore.PlaneConfig{SealBytes: 1 << 30, SealAge: time.Hour, Ship: true, Flush: nopFlush, Retain: 6},
+		Logger:  zaptest.NewLogger(t),
+	})
+	require.NoError(t, err, "logstore Open")
+	t.Cleanup(func() { _ = log.Close(context.Background()) })
+	stage := blockstore.NewOpStaging(blockstore.NewLayered(nil, log, noopBase{}), log, "alpha", did.Undef)
+
+	kept, dropped, later := makeBlock(t, []byte("kept")), makeBlock(t, []byte("dropped")), makeBlock(t, []byte("later"))
+	require.NoError(t, stage.Put(context.Background(), kept))
+	mark := stage.Len()
+	require.NoError(t, stage.Put(context.Background(), dropped))
+	stage.Truncate(mark)
+	_, err = stage.Get(context.Background(), dropped.Cid())
+	require.Error(t, err, "a dropped block is still read from staging")
+	require.NoError(t, stage.Put(context.Background(), later))
+
+	appended, err := stage.Commit(context.Background(), makeRoot(t, "alpha"))
+	require.NoError(t, err, "Commit")
+	require.Len(t, appended.Blocks, 2, "blocks appended")
+	require.Equal(t, kept.Cid(), appended.Blocks[0].Cid())
+	require.Equal(t, later.Cid(), appended.Blocks[1].Cid())
+}

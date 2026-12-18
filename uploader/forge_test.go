@@ -267,8 +267,7 @@ func TestForgeCaptureShipAuthority(t *testing.T) {
 	require.True(t, ok)
 	require.Same(t, committed, got, "a ctx without a store must not replace the capture")
 
-	// A store the IAM layer didn't mark borrowable, such as the one-off store
-	// of a response carrying a revoked delegation, isn't captured either.
+	// A store the IAM layer didn't mark borrowable isn't captured either.
 	fg.CaptureShipAuthority(context.WithValue(ctx, reqscope.ProofStoreKey(), ucanlib.ProofStore(shippingStore(t))), space)
 	got, ok = fg.catalogShipStore(ctx, space)
 	require.True(t, ok)

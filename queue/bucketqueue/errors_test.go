@@ -8,7 +8,9 @@ import (
 	"time"
 
 	msbucket "github.com/fil-forge/ingot/bucket"
+	"github.com/fil-forge/ingot/bucketop"
 	"github.com/fil-forge/ingot/registry"
+	"github.com/fil-forge/libforge/blobindex/datamodel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -108,4 +110,42 @@ func TestPutPreconditionsCheck(t *testing.T) {
 			assert.Equal(t, tc.condition, ce.Condition, "%s: condition", tc.name)
 		}
 	}
+}
+
+// TestACommitThatFailedAsAWholeReturnsItsError: a commit run on a worker
+// reports why it failed as a whole in its result, and the request gets the
+// error it answers by.
+func TestACommitThatFailedAsAWholeReturnsItsError(t *testing.T) {
+	for fail, want := range map[string]error{
+		FailBucketNotFound: bucketop.ErrBucketNotFound,
+		FailBucketClosing:  ErrBucketClosing,
+	} {
+		raw, err := encodeResult(BucketCommitResult{Fail: fail})
+		require.NoError(t, err, "encode %s", fail)
+		_, err = decodeCommit(t.Context(), raw)
+		require.ErrorIs(t, err, want, "a commit that failed with %s", fail)
+	}
+	raw, err := encodeResult(BucketCommitResult{Versioning: "Enabled", Results: []ChangeResult{{VersionID: "v"}}})
+	require.NoError(t, err, "encode")
+	out, err := decodeCommit(t.Context(), raw)
+	require.NoError(t, err, "a commit that landed")
+	require.Equal(t, "v", out.Results[0].VersionID, "the landed commit's result")
+}
+
+// A commit that stages many catalog blocks runs alone: a batch of them would
+// outgrow one append to the catalog log, which would fail every commit in
+// it.
+func TestOnlyASmallSingleChangeBatches(t *testing.T) {
+	put := func(blobs int) KeyChange {
+		return KeyChange{Key: "k", Put: &PutChange{Blobs: make([]msbucket.BlobRef, blobs)}}
+	}
+	require.True(t, batches([]KeyChange{{Key: "k", Delete: &DeleteChange{}}}), "one delete")
+	require.True(t, batches([]KeyChange{put(commitBatchMaxBlobs)}), "a put of the most blobs a batch takes")
+	require.False(t, batches([]KeyChange{put(commitBatchMaxBlobs + 1)}), "a put of more blobs than a batch takes")
+	require.False(t, batches([]KeyChange{put(1), put(1)}), "two changes")
+	// A full batch of the largest commits it takes fits one append: each
+	// stages at most a stripe record and an extent per blob, and the blocks
+	// of its manifest and its path in the tree.
+	const perCommitOverhead = 64
+	require.Less(t, commitBatchLimit*(2*commitBatchMaxBlobs+perCommitOverhead), datamodel.MaxSlices, "a full batch's blocks")
 }

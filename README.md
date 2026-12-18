@@ -373,9 +373,13 @@ whenever `auth_service_url` is set.
 
 ### Catalog storage on Forge
 
-`task_workers.bucket` (default 2, `INGOT_TASK_WORKERS_BUCKET`) is the bucket
+`task_workers.bucket` (default 32, `INGOT_TASK_WORKERS_BUCKET`) is the bucket
 queue's worker count; the queue serializes each bucket's commits, settings
-changes and catalog ships. Zero takes the default.
+changes and catalog ships. Zero takes the default. A worker lands a bucket's
+queued commits together, so the count is how many buckets commit or ship at
+once: size it to the buckets written at the same time. A ship keeps its
+worker for the whole upload, so leave room above that for the buckets
+shipping: with every worker on a ship, commits to the other buckets wait.
 
 Nothing collects dead catalog blocks yet: each shipped catalog segment stays
 on Forge until its bucket is deleted, retired segments included. With metrics

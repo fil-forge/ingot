@@ -286,7 +286,16 @@ func TestKeyStoreIsBorrowable(t *testing.T) {
 	require.Same(t, cache.For(keyDID), store, "the borrowable store is the key's own")
 }
 
-func TestRevokedResponseIsNotCached(t *testing.T) {
+// A response naming a delegation the consumer saw revoked was built before a
+// change to the key's grants: the request is refused as one to send again,
+// and nothing from the response is cached or left on the request to act
+// with. The tenant's grant to the key is what a change revokes.
+func TestRevokedResponseIsRefusedForARetry(t *testing.T) {
+	t.Run("the key's grant", func(t *testing.T) { testRevokedResponseIsRefused(t, false) })
+	t.Run("the delegation under it", func(t *testing.T) { testRevokedResponseIsRefused(t, true) })
+}
+
+func testRevokedResponseIsRefused(t *testing.T, revokeLeaf bool) {
 	access, keyDID := newAccessKey(t)
 	sigv4 := s3.VerificationKey{Kind: s3.KeyKindSigV4, Data: []byte("dk")}
 	root, mid, leaf, agent := mintRetrieveChain(t)
@@ -295,22 +304,21 @@ func TestRevokedResponseIsNotCached(t *testing.T) {
 	fake := &fakeAuthorizer{res: authorizeOK(t, keyDID, sigv4), proofs: []ucan.Delegation{root, mid, leaf}}
 	svc := iam.New(fake, cache, keys, tenants)
 
-	// The consumer saw leaf revoked, but Hilt's write did not commit: its
-	// next response still carries leaf.
-	require.Empty(t, iam.NewRevoker(cache, keys, tenants, nil).Revoke(leaf.Link(), leaf.Issuer()))
+	// The consumer saw one of them revoked, and the response still carries
+	// it.
+	revoked := mid
+	if revokeLeaf {
+		revoked = leaf
+	}
+	require.Empty(t, iam.NewRevoker(cache, keys, tenants, nil).Revoke(revoked.Link(), revoked.Issuer()))
 
 	app := fiber.New()
-	var scoped ucanlib.ProofStore
-	var acct auth.Account
-	var calls int
-	borrowable := true
+	var store ucanlib.ProofStore
+	var errs []error
 	app.Use(func(c fiber.Ctx) error {
-		var err error
-		acct, err = svc.GetUserAccountForRequest(c, access)
-		require.NoError(t, err)
-		scoped, _ = c.Locals(reqscope.ProofStoreKey()).(ucanlib.ProofStore)
-		borrowable = c.Locals(reqscope.BorrowableKey()).(bool)
-		calls++
+		_, err := svc.GetUserAccountForRequest(c, access)
+		errs = append(errs, err)
+		store, _ = c.Locals(reqscope.ProofStoreKey()).(ucanlib.ProofStore)
 		return nil
 	})
 	for range 2 {
@@ -318,9 +326,11 @@ func TestRevokedResponseIsNotCached(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, resp.Body.Close())
 	}
-	require.Equal(t, 2, calls)
+	require.Len(t, errs, 2)
+	for _, err := range errs {
+		require.Equal(t, s3err.GetAPIError(s3err.ErrSlowDown), err, "the request is refused as one to send again")
+	}
 	require.Equal(t, 2, fake.calls, "every request reaches Hilt while the response carries a revoked delegation")
-	require.Equal(t, auth.Account{Access: access, SigningKey: []byte("dk"), Role: auth.RoleAdmin}, acct, "the request is authorized")
 
 	// Nothing is cached for the key: no signing key, no tenant, no action set,
 	// no delegations in its store.
@@ -334,59 +344,53 @@ func TestRevokedResponseIsNotCached(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, held)
 
-	// The request itself still had a chain for its onward retrieval, in a
-	// store nothing may borrow past the request.
-	require.False(t, borrowable, "a store holding a revoked delegation is not borrowable")
-	require.NotNil(t, scoped)
-	chain, _, err := scoped.ProofChain(context.Background(), agent.DID(), leaf.Command(), leaf.Subject())
+	// The request's store is the key's own, which holds none of them either.
+	require.Same(t, cache.For(keyDID), store)
+
+	// The request sent again is answered from after the change, with the
+	// grants that replaced the revoked ones, and is authorized and cached.
+	root2, mid2, leaf2, agent2 := mintRetrieveChain(t)
+	fake.proofs = []ucan.Delegation{root2, mid2, leaf2}
+	errs = nil
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "http://example.com/bkt/key", nil))
 	require.NoError(t, err)
-	require.Len(t, chain, 3)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, []error{nil}, errs, "the request sent again is authorized")
+	chain, _, err := cache.For(keyDID).ProofChain(context.Background(), agent2.DID(), leaf2.Command(), leaf2.Subject())
+	require.NoError(t, err)
+	require.Len(t, chain, 3, "the fresh grants are cached")
 }
 
-// TestOutOfDateResponseIsNotCached: a response built just before a change to
-// what the key may do carries the key's grants as they were, and the change
-// revokes them. One arriving after the revocation authorizes its request
-// and is not cached.
-func TestOutOfDateResponseIsNotCached(t *testing.T) {
+// A revocation applies to a delegation only under the authority of its
+// issuer or of one above it. The tenant holds the bucket's root delegation
+// and stands below it, so a revocation of the root under the tenant's
+// authority applies to no chain: the response is authorized and cached, not
+// refused for a retry that would be answered the same.
+func TestResponseRevokedFromBelowIsAuthorized(t *testing.T) {
 	access, keyDID := newAccessKey(t)
 	sigv4 := s3.VerificationKey{Kind: s3.KeyKindSigV4, Data: []byte("dk")}
 	root, mid, leaf, agent := mintRetrieveChain(t)
 	cache := iam.NewKeyProofs()
 	keys, tenants := iam.NewVerificationKeyCache(), iam.NewTenantCache()
-	// mid is the tenant's grant to the key, which the change revoked.
 	fake := &fakeAuthorizer{res: authorizeOK(t, keyDID, sigv4), proofs: []ucan.Delegation{root, mid, leaf}}
 	svc := iam.New(fake, cache, keys, tenants)
-	require.Empty(t, iam.NewRevoker(cache, keys, tenants, nil).Revoke(mid.Link(), mid.Issuer()))
+	// mid's issuer is the tenant, the root's audience.
+	require.Empty(t, iam.NewRevoker(cache, keys, tenants, nil).Revoke(root.Link(), mid.Issuer()))
 
 	app := fiber.New()
-	var scoped ucanlib.ProofStore
+	var errs []error
 	app.Use(func(c fiber.Ctx) error {
 		_, err := svc.GetUserAccountForRequest(c, access)
-		require.NoError(t, err)
-		scoped, _ = c.Locals(reqscope.ProofStoreKey()).(ucanlib.ProofStore)
+		errs = append(errs, err)
 		return nil
 	})
-	for range 2 {
-		resp, err := app.Test(httptest.NewRequest(http.MethodGet, "http://example.com/bkt/key", nil))
-		require.NoError(t, err)
-		require.NoError(t, resp.Body.Close())
-	}
-	require.Equal(t, 2, fake.calls, "every request reaches Hilt while its responses carry a revoked grant")
-
-	_, found := keys.Get(access, s3.KeyKindSigV4)
-	require.False(t, found)
-	_, found = tenants.Get(access)
-	require.False(t, found)
-	_, known := cache.For(keyDID).Permits(*fake.res.Bucket, "s3:GetObject")
-	require.False(t, known)
-	held, _, err := cache.For(keyDID).ProofChain(context.Background(), agent.DID(), leaf.Command(), leaf.Subject())
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "http://example.com/bkt/key", nil))
 	require.NoError(t, err)
-	require.Empty(t, held)
-
-	require.NotNil(t, scoped)
-	chain, _, err := scoped.ProofChain(context.Background(), agent.DID(), leaf.Command(), leaf.Subject())
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, []error{nil}, errs, "the request is authorized")
+	chain, _, err := cache.For(keyDID).ProofChain(context.Background(), agent.DID(), leaf.Command(), leaf.Subject())
 	require.NoError(t, err)
-	require.Len(t, chain, 3)
+	require.Len(t, chain, 3, "the response is cached, and its chain is usable")
 }
 
 // TestProofChainCapture covers the delegation plumbing: authorize-response

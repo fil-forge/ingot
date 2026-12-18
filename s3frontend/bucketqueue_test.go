@@ -13,14 +13,14 @@ import (
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
-// commitTasks counts the queue-bucket.commit tasks run so far.
+// commitTasks counts the commits queued on queue-bucket so far.
 func commitTasks(t *testing.T, mem *testStore) int {
 	t.Helper()
 	tasks, err := mem.queued(context.Background(), bucketqueue.Name)
 	require.NoError(t, err, "queued")
 	n := 0
 	for _, task := range tasks {
-		if task.Action == bucketqueue.CommitAction {
+		if task.Action == bucketqueue.CommitAction || task.Action == bucketqueue.CommitBatchAction {
 			n++
 		}
 	}

@@ -105,14 +105,14 @@ func newEncFixture(t *testing.T, plaintext []byte, blobSize int) *encFixture {
 // testRegionKeys returns an in-process region key provider over a random KEK
 // — the required RegionKeys dependency for any test Backend that serves
 // object reads.
-func testRegionKeys(t *testing.T) regionkey.Provider {
+func testRegionKeys(t testing.TB) regionkey.Provider {
 	t.Helper()
 	p, err := regionkey.NewInProcessProvider("v1", randBytes(t, regionkey.KEKLen))
 	require.NoError(t, err, "NewInProcessProvider")
 	return p
 }
 
-func randBytes(t *testing.T, n int) []byte {
+func randBytes(t testing.TB, n int) []byte {
 	t.Helper()
 	b := make([]byte, n)
 	_, err := rand.Read(b)
