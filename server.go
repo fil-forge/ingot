@@ -225,6 +225,9 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 			Ship:      cfg.ShipCatalog,
 			Retain:    cfg.RetainCatalog,
 			Stripes:   newSegmentStripesFunc(deps.Uploader),
+			// The global meter provider is a no-op until a host (the
+			// daemon) installs one.
+			Meter: otel.Meter("github.com/fil-forge/ingot/logstore"),
 		},
 		FlushFor: func(bucket string) logstore.FlushFunc {
 			return newBucketFlushFunc(deps.Uploader, deps.Registry, deps.Locations, deps.Inclusions, bucket, logger)

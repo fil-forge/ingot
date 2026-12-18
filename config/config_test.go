@@ -389,12 +389,12 @@ func TestServerConfig_CompleteMultipartKeepalive(t *testing.T) {
 	}
 }
 
-func TestLoad_BucketQueueWorkersDefaultToTwo(t *testing.T) {
+func TestLoad_BucketQueueWorkersDefault(t *testing.T) {
 	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(cfgFile, []byte("data_dir: /any-dir\n"), 0o600), "write config")
 	cfg, err := Load(cfgFile)
 	require.NoError(t, err, "Load")
-	require.Equal(t, 2, cfg.TaskWorkers.Bucket, "task_workers.bucket")
+	require.Equal(t, 32, cfg.TaskWorkers.Bucket, "task_workers.bucket")
 }
 
 func TestLoad_BucketQueueWorkersFromEnv(t *testing.T) {

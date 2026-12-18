@@ -165,11 +165,11 @@ Internal:
   cursor), `egress.go` (`EgressUsageStore`: the egress counted for each
   space and hour, and what of it hilt has acknowledged), `objects.go`
   (`ObjectCountWrites`, which a bucket commit writes with its root: the
-  objects it adds and takes away go onto the bucket's two totals, gained and
-  lost, and the totals into the hour's row; and `ObjectUsageStore`, the
-  hourly rows and what of them hilt has acknowledged), `stripe.go`
-  (`StripeStore`: a stripe's pieces in `stripe_pieces`, and the put state
-  of a parked stripe's),
+  objects it adds and takes away, and their bytes, go onto the bucket's
+  totals, gained and lost, and the totals into the hour's row; and
+  `ObjectUsageStore`, the hourly rows and what of them hilt has
+  acknowledged), `stripe.go` (`StripeStore`: a stripe's pieces in
+  `stripe_pieces`, and the put state of a parked stripe's),
   `locallocator.go` (the read tier's `Locator`). One `*Postgres` satisfies
   all of them.
 - **`queue/`** — one package per task queue, and `spacequeuelib` for what
@@ -272,7 +272,7 @@ Internal:
   a task a request queues runs with later); captures the per-space
   ship authority (1h TTL) from in-request writes: `shipProofs` from body
   uploads (also the background releases' and aborts' fallback), and
-  `commitProofs` from every `queue-bucket.commit` append (`CaptureShipAuthority`), which
+  `commitProofs` from every request that queues a commit (`CaptureShipAuthority`), which
   the ship prefers. Both take only stores `reqscope.BorrowableProofStore`
   returns, and their chains skip revoked delegations.
 - **`usage/`** — the usage counts only the gateway knows, reported to hilt:
@@ -285,7 +285,10 @@ Internal:
   count is one per version, delete markers included, plus one per part of
   each multipart upload in progress (counted by `PartWrites`, taken away by
   the upload's Complete or Abort); Ingot registers nothing with the upload
-  service for it. The usage sweeper in `server.go`
+  service for it. The same writes count the bucket's stored bytes, reported
+  beside the object counts: each version's and part's size as S3 bills it,
+  whatever the region's scheme, never its blobs' or pieces' bytes on Forge.
+  A part uploaded again keeps the object count and changes the bytes. The usage sweeper in `server.go`
   runs both. Its instruments (`ingot.usage.*`) are created on the global
   meter provider.
 - **`bucketauthority/`** — hilt bucket ops: forwards CreateBucket /
@@ -300,7 +303,7 @@ Internal:
   access-key TTL caches of hilt-issued delegations that the uploader and the
   network read tier consume via `internal/reqscope`. `KeyProofs` also
   remembers every revoked CID for 48h past its last sighting; a response
-  carrying one is authorized but not cached. `AuthorizeSigned` authorizes a
+  carrying one is not cached and its request is refused with SlowDown, for the client to send again. `AuthorizeSigned` authorizes a
   request signed in process (the catalog walk's Forge reads) into a store of
   its own.
 - **`forgeclient/`** — carried-from-guppy sprue edge client: `/blob/add`
@@ -526,7 +529,7 @@ forge-mode daemon. Two tiers:
     (`forge_catalog_usage`), the read-after-eviction network tier and the
     local blob budget sweeper (`forge_eviction`), a real `aws s3 cp`
     multipart round trip from the official CLI image (`forge_awscli`), and
-    encryption, authorization, object counts, bucket deletes and the
+    encryption, authorization, object counts, stored bytes, bucket deletes and the
     Complete keepalive in the other `forge_*_test.go` files.
   - **`forge_s3compat_test.go`** — the S3 compatibility corpus behind
     `make s3compat` (skips unless `INGOT_S3COMPAT` is set).

@@ -113,7 +113,7 @@ func (r *Postgres) RootCommitWrites(ctx context.Context, name string, expect, ne
 		SQL:  `UPDATE ingot.buckets SET root_cid = $1 WHERE name = $2 AND root_cid IS NOT DISTINCT FROM $3`,
 		Args: []any{next.Bytes(), name, expectBytes},
 	})
-	w.Statements = append(w.Statements, ObjectCountWrites(name, c.ObjectsAdded, c.ObjectsRemoved)...)
+	w.Statements = append(w.Statements, ObjectCountWrites(name, c.usage())...)
 	if err := r.claimWrites(ctx, &w, c.Claims); err != nil {
 		return CommitWrites{}, err
 	}
@@ -186,7 +186,8 @@ func (r *Postgres) claimWrites(ctx context.Context, w *CommitWrites, claims []Bl
 
 // dropWrites adds the writes that delete c's drops, and queues a release for
 // each dropped digest the space claims nothing else on once the commit lands:
-// no claim outside the drops, and none among c's own claims. The release is
+// no claim outside the drops, and none among c's own claims that it does not
+// drop too. The release is
 // listed by the kind its drop names: a stripe's in w.StripeReleases, a
 // blob's in w.Releases.
 func (r *Postgres) dropWrites(ctx context.Context, w *CommitWrites, c RootCommit) error {
@@ -225,7 +226,18 @@ func (r *Postgres) dropWrites(ctx context.Context, w *CommitWrites, c RootCommit
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("registry: drop claims: remaining claims: %w", err)
 	}
+	// A claim the commit also drops is gone when it lands: a generation
+	// written and superseded in one commit, as two writes to a key landed
+	// together are. It keeps no digest claimed.
+	type claimRow struct{ digest, bucket, key, version string }
+	droppedRows := make(map[claimRow]bool, n)
+	for _, d := range c.Drops {
+		droppedRows[claimRow{string(d.Digest), d.Bucket, d.ObjectKey, d.VersionID}] = true
+	}
 	for _, cl := range c.Claims {
+		if droppedRows[claimRow{string(cl.Digest), cl.Bucket, cl.ObjectKey, cl.VersionID}] {
+			continue
+		}
 		claimed[cl.Space.String()+"\x00"+string(cl.Digest)] = true
 	}
 	w.Statements = append(w.Statements, Statement{

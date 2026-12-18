@@ -400,7 +400,11 @@ cannot name what to remove.
 The layers above are static structure; here is how requests flow through them. Every change to a
 bucket runs as a task on `queue-bucket`, whose subject is the bucket's space, placed on the instance
 that holds the bucket's catalog log, so one change to a bucket runs at a time. An object write is a
-`queue-bucket.commit` run sync for the request. Its root update is a **guarded root advance**: the
+`queue-bucket.commit-batch` the request queues and waits for: a worker lands the bucket's queued
+commits together, up to 64 in one transaction (one fsynced append, one root advance), applying them
+in the order queued and giving each its own result. A commit that fails leaves the transaction as it
+found it, and the rest land. A multipart Complete's commit runs alone, as a `queue-bucket.commit`
+sync child of its task, and so does a commit that stages many catalog blocks, in its request: one of several changes (a DeleteObjects), or a put of a body of more than 512 blobs. So does a commit that finds no other request committing to its bucket, which has nothing to share a transaction with. The root update is a **guarded root advance**: the
 bucket's MST root moves only if it still equals the root the commit started from; on mismatch the
 task runs again from the current root and repeats the (cheap) splice. A task finds its bucket by
 name and acts only while the bucket's space is still its subject: a bucket deleted and recreated
@@ -800,8 +804,12 @@ CREATE TABLE ingot.buckets (
     closing            boolean NOT NULL DEFAULT false,   -- set by DeleteBucket's queue-bucket.close (§7.3)
     objects_added      bigint NOT NULL DEFAULT 0 CHECK (objects_added >= 0),
                                                          -- versions and delete markers ever committed
-    objects_removed    bigint NOT NULL DEFAULT 0 CHECK (objects_removed >= 0)
+    objects_removed    bigint NOT NULL DEFAULT 0 CHECK (objects_removed >= 0),
                                                          -- versions and delete markers ever discarded
+    bytes_added        bigint NOT NULL DEFAULT 0 CHECK (bytes_added >= 0),
+                                                         -- sizes of the versions and parts ever stored
+    bytes_removed      bigint NOT NULL DEFAULT 0 CHECK (bytes_removed >= 0)
+                                                         -- sizes of the versions and parts ever removed
 );
 -- A bucket is its own space: the commits that drop a space's claims are one
 -- bucket's, which run one at a time, so a release queued only once no claim
@@ -1119,7 +1127,8 @@ CREATE TABLE ingot.egress_flushes (
     added_at timestamptz NOT NULL DEFAULT now()          -- deleted with the acknowledged counts
 );
 
--- A bucket's object totals (buckets.objects_added, objects_removed) as of
+-- A bucket's object and byte totals (buckets.objects_added, objects_removed,
+-- bytes_added, bytes_removed) as of
 -- each hour in which they changed, by its space, and the totals the auth
 -- service last acknowledged. A commit copies the bucket's totals to the
 -- current hour's row in its own transaction. A row is due for reporting
@@ -1131,10 +1140,15 @@ CREATE TABLE ingot.object_usage (
     removed          bigint      NOT NULL CHECK (removed >= 0),
     added_reported   bigint      NOT NULL DEFAULT 0 CHECK (added_reported >= 0),
     removed_reported bigint      NOT NULL DEFAULT 0 CHECK (removed_reported >= 0),
+    bytes_added      bigint      NOT NULL DEFAULT 0 CHECK (bytes_added >= 0),
+    bytes_removed    bigint      NOT NULL DEFAULT 0 CHECK (bytes_removed >= 0),
+    bytes_added_reported   bigint NOT NULL DEFAULT 0 CHECK (bytes_added_reported >= 0),
+    bytes_removed_reported bigint NOT NULL DEFAULT 0 CHECK (bytes_removed_reported >= 0),
     dirty_since      timestamptz,                        -- when its unreported part became due; NULL when up to date
     reported_at      timestamptz,                        -- when it was last acknowledged
     PRIMARY KEY (space, hour),
-    CHECK ((dirty_since IS NULL) = (added = added_reported AND removed = removed_reported))
+    CHECK ((dirty_since IS NULL) = (added = added_reported AND removed = removed_reported AND
+                                    bytes_added = bytes_added_reported AND bytes_removed = bytes_removed_reported))
 );
 ```
 

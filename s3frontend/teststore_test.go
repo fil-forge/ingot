@@ -48,6 +48,8 @@ type testStore struct {
 	// blobList is the sizes of the blob lists the backend's commits write,
 	// which a test sets before it builds the backend.
 	blobList msbucket.BlobListSizes
+	// holds are the bucket subjects tests hold (holdBucket), by subject.
+	holds sync.Map
 }
 
 // stores maps each test backend to the store it runs on, for helpers that
@@ -87,7 +89,7 @@ func newTestStoreWithLease(t testing.TB, ttl time.Duration) *testStore {
 			// one (runAccepts) or Complete does. The blobs' accepts an
 			// upload's accept queues run on queue-space-shard's workers.
 			{Name: multipartqueue.Name, Workers: 2},
-			// Commits run sync, in the request; the workers run ships.
+			// The workers run the requests' commits and the ships.
 			{Name: bucketqueue.Name, Workers: 2},
 			{Name: spaceshardqueue.Name, Workers: 2},
 			{Name: spacestripequeue.Name, Workers: 2},
@@ -139,10 +141,64 @@ func (s *testStore) newBackend(t testing.TB, deps Deps) *Backend {
 	require.NoError(t, s.tasks.Handle(shardqueue.Name, shardFlush, func(context.Context, *taskrunner.Exec, taskrunner.Task) ([]byte, error) {
 		return nil, nil
 	}), "register shard flush")
+	require.NoError(t, s.tasks.Handle(bucketqueue.Name, bucketHold, s.runBucketHold), "register bucket hold")
 	require.NoError(t, s.tasks.Start(context.Background()), "start task queues")
 	stores.Store(b, s)
 	t.Cleanup(func() { _ = s.tasks.Stop(context.Background()) })
 	return b
+}
+
+// bucketHold is a queue-bucket action that occupies its bucket's subject until
+// the test lets go (holdBucket), so that what the test queues meanwhile is
+// all due when a worker next takes the subject.
+const bucketHold = "hold"
+
+// A bucketHolding is one holdBucket's task: held is closed once it runs, and
+// it runs until release is closed.
+type bucketHolding struct{ held, release chan struct{} }
+
+func (s *testStore) runBucketHold(ctx context.Context, _ *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
+	v, ok := s.holds.Load(t.Subject)
+	if !ok {
+		return nil, nil
+	}
+	h := v.(*bucketHolding)
+	close(h.held)
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+	}
+	return nil, nil
+}
+
+// holdBucket occupies space's bucket's subject and returns once it does. The
+// bucket's tasks queue behind it until the returned function is called.
+func (s *testStore) holdBucket(t *testing.T, space did.DID) (release func()) {
+	t.Helper()
+	h := &bucketHolding{held: make(chan struct{}), release: make(chan struct{})}
+	subject := bucketqueue.Subject(space)
+	s.holds.Store(subject, h)
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.tasks.Run(context.Background(), taskrunner.Spec{Queue: bucketqueue.Name, Subject: subject, Action: bucketHold})
+		done <- err
+	}()
+	select {
+	case <-h.held:
+	case err := <-done:
+		require.FailNow(t, "the hold ended before it ran", "%v", err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the hold never ran")
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			close(h.release)
+			require.NoError(t, <-done, "hold")
+		})
+	}
+	t.Cleanup(release)
+	return release
 }
 
 // shardFlush is a queue-shard action that does nothing, which settleCache
@@ -198,6 +254,16 @@ func (s *testStore) objectTotals(t testing.TB, bucket string) (added, removed in
 	require.NoError(t, s.pool.QueryRow(context.Background(),
 		`SELECT objects_added, objects_removed FROM ingot.buckets WHERE name = $1`, bucket,
 	).Scan(&added, &removed), "read object totals")
+	return added, removed
+}
+
+// byteTotals returns the bytes the bucket has gained and lost over its life,
+// as its commits and its uploads' parts counted them.
+func (s *testStore) byteTotals(t testing.TB, bucket string) (added, removed int64) {
+	t.Helper()
+	require.NoError(t, s.pool.QueryRow(context.Background(),
+		`SELECT bytes_added, bytes_removed FROM ingot.buckets WHERE name = $1`, bucket,
+	).Scan(&added, &removed), "read byte totals")
 	return added, removed
 }
 

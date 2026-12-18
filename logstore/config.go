@@ -3,6 +3,7 @@ package logstore
 import (
 	"context"
 	"errors"
+	"go.opentelemetry.io/otel/metric"
 	"time"
 
 	"github.com/fil-forge/libforge/blobindex/datamodel"
@@ -81,6 +82,11 @@ type PlaneConfig struct {
 	// keep on local disk as a read tier. Older shipped CARs are unlinked.
 	// 0 → 6. Ignored when Ship is false.
 	Retain int
+
+	// Meter, when set, reports how long each append took to write and fsync
+	// as ingot.catalog.append.duration. A commit acks only after that fsync,
+	// so it is the part of a write the node's disk decides.
+	Meter metric.Meter
 }
 
 // FlushFunc is the contract for shipping one sealed segment's CAR to

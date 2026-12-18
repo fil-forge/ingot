@@ -202,6 +202,9 @@ type RootCommit struct {
 	// ObjectsRemoved is how many objects the commit takes from the bucket:
 	// the versions it discards. It is counted as ObjectsAdded is.
 	ObjectsRemoved int64
+	// BytesAdded and BytesRemoved are the sizes of those versions, as S3
+	// bills them, counted as the objects are.
+	BytesAdded, BytesRemoved int64
 	// Claims are the new generation's claims, one per body digest. A claim
 	// with a Ref takes over the write's pending reference to the blob, and
 	// cancels the reference's expiry, in the same transaction; a reference
@@ -232,8 +235,13 @@ type RootCommit struct {
 
 // Empty reports whether the commit carries nothing besides the root.
 func (c RootCommit) Empty() bool {
-	return c.ObjectsAdded == 0 && c.ObjectsRemoved == 0 && len(c.Claims) == 0 && len(c.Drops) == 0 &&
+	return c.usage().IsZero() && len(c.Claims) == 0 && len(c.Drops) == 0 &&
 		len(c.Journal.Blocks) == 0
+}
+
+// usage is what the commit adds to its bucket's totals.
+func (c RootCommit) usage() UsageChange {
+	return UsageChange{c.ObjectsAdded, c.ObjectsRemoved, c.BytesAdded, c.BytesRemoved}
 }
 
 // CatalogJournalStats is the size of the catalog journal (RootCommit.Journal).

@@ -540,6 +540,20 @@ func TestGetObjectReadsAStripeOfCopiesFromAnotherNodeWhenOneSendsWrongBytes(t *t
 	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
 }
 
+func TestGetObjectReadsAStripeOfCopiesFromAThirdNodeWhenTheCopyFailedOverToSendsWrongBytes(t *testing.T) {
+	b, _, nodes := newStripeBackend(t)
+	body := testBody(70_000)
+	putObjV(t, b, "any-key", body)
+	digest := nodes.sent()[0].digests(t)[0]
+	nodes.failOver(digest, 1000) // the first copy's node goes away part way
+	nodes.sendWrong(digest, 1)   // and the copy read in its place is wrong
+
+	_, got, err := getObjV(t, b, "any-key", "")
+
+	require.NoError(t, err, "GetObject")
+	require.True(t, bytes.Equal(body, got), "the body read back differs from the one stored")
+}
+
 func TestGetObjectAnswersServiceUnavailableWhenEveryCopySendsWrongBytes(t *testing.T) {
 	b, _, nodes := newStripeBackend(t)
 	putObjV(t, b, "any-key", testBody(70_000))

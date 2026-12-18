@@ -252,7 +252,7 @@ type copiesReader struct {
 	off, end int64 // end inclusive
 	cur      io.ReadCloser
 	read     *stripeRead
-	// readFrom records the node the copy is read from.
+	// readFrom records the node the copy is read from, or last read from.
 	readFrom func(node did.DID)
 }
 
@@ -266,11 +266,12 @@ func (r *copiesReader) Read(p []byte) (int, error) {
 			r.cur = nil
 			return 0, r.unreadable(err)
 		}
-		if node, ok := blockstore.NodeOf(r.cur); ok && r.readFrom != nil {
-			r.readFrom(node)
-		}
 	}
 	n, err := r.cur.Read(p)
+	// After every read: the read tier moves to the next copy when one fails.
+	if node, ok := blockstore.NodeOf(r.cur); ok && r.readFrom != nil {
+		r.readFrom(node)
+	}
 	r.off += int64(n)
 	if err != nil && err != io.EOF {
 		err = r.unreadable(err)

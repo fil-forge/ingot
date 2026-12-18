@@ -243,6 +243,13 @@ every one it finds.
 | `ingot.local_blobs.removals`, `ingot.local_blobs.removed_bytes` | Files and bytes removed, by `reason`: `released`, `expired` (its `cache_ttl` ran out), `budget`, `orphan` (an unfinished write's temporary file) |
 | `ingot.local_blobs.reads` | Body-blob reads, by `tier`: `local` or `network` (the local hit ratio) |
 
+Every commit waits for its catalog blocks to be written to the bucket's log
+and fsynced:
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.catalog.append.duration` | Time to write one batch of catalog blocks to its bucket's log and fsync it, after the wait for the log's lock. Bounds run from 0.5 ms to 10 s. It rises when the drive holding the segments is busy |
+
 Multipart uploads' parts are accepted while the client uploads them, each
 blob by a `queue-space-shard.accept` task and each stripe of a part stored
 as stripes by a `queue-space-stripe.accept` task, which the upload's
@@ -367,9 +374,13 @@ whenever `auth_service_url` is set.
 
 ### Catalog storage on Forge
 
-`task_workers.bucket` (default 2, `INGOT_TASK_WORKERS_BUCKET`) is the bucket
+`task_workers.bucket` (default 32, `INGOT_TASK_WORKERS_BUCKET`) is the bucket
 queue's worker count; the queue serializes each bucket's commits, settings
-changes and catalog ships. Zero takes the default.
+changes and catalog ships. Zero takes the default. A worker lands a bucket's
+queued commits together, so the count is how many buckets commit or ship at
+once: size it to the buckets written at the same time. A ship keeps its
+worker for the whole upload, so leave room above that for the buckets
+shipping: with every worker on a ship, commits to the other buckets wait.
 
 Nothing collects dead catalog blocks yet: each shipped catalog segment stays
 on Forge until its bucket is deleted, retired segments included. With metrics
