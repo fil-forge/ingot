@@ -22,7 +22,7 @@ import (
 //     in-memory cache when it has one (*Cached), then the local LSM log, then
 //     the base blockstore (typically *Forge, which resolves locations through
 //     its Locator and reads the bytes from piri). A block read from the log
-//     is cached, and so is one a commit appends (Remember), so the tree's
+//     is cached, and so is one a commit appends (CacheBlock), so the tree's
 //     upper nodes, which every commit to a bucket reads, are read from disk
 //     once. Get CBOR-decodes what GetBlock fetches.
 //   - OpenBlob and OpenBlobRange read object-body blobs: the local blob copies
@@ -52,15 +52,15 @@ func NewLayered(local BlobReader, log Log, base BlockReader) *Layered {
 
 // blockCache is the in-memory cache of a base reader that has one (*Cached).
 type blockCache interface {
-	Cached(k cid.Cid) (block.Block, bool)
-	Remember(blks ...block.Block)
+	GetCachedBlock(k cid.Cid) (block.Block, bool)
+	CacheBlock(blk block.Block)
 }
 
-// Remember caches catalog blocks a commit has appended to the log. The next
-// commit to the bucket starts from the root among them.
-func (l *Layered) Remember(blks ...block.Block) {
+// CacheBlock caches a catalog block, as one a commit has appended to the
+// log: the next commit to the bucket starts from the root among them.
+func (l *Layered) CacheBlock(blk block.Block) {
 	if l.cache != nil {
-		l.cache.Remember(blks...)
+		l.cache.CacheBlock(blk)
 	}
 }
 
@@ -110,7 +110,7 @@ func (l *Layered) GetBlock(ctx context.Context, space did.DID, c cid.Cid) (blk b
 	// Blocks are content-addressed, so a cached one is the block wherever
 	// it is stored.
 	if l.cache != nil {
-		if b, ok := l.cache.Cached(c); ok {
+		if b, ok := l.cache.GetCachedBlock(c); ok {
 			tracing.CountRead(ctx, tracing.BlockCache)
 			return b, nil
 		}
@@ -119,7 +119,7 @@ func (l *Layered) GetBlock(ctx context.Context, space did.DID, c cid.Cid) (blk b
 		b, err := l.log.Get(ctx, c)
 		if err == nil {
 			tracing.CountRead(ctx, tracing.BlockLog)
-			l.Remember(b)
+			l.CacheBlock(b)
 			return b, nil
 		}
 		if !errors.Is(err, ErrNotFound) {

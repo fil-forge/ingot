@@ -81,18 +81,17 @@ func (c *Cached) OpenBlobRange(ctx context.Context, space did.DID, digest mh.Mul
 	return nil, ErrNotFound
 }
 
-// Cached reports the block if the cache holds it, and marks it used.
-func (c *Cached) Cached(k cid.Cid) (block.Block, bool) {
+// GetCachedBlock returns the block if the cache holds it, and marks it used.
+// Unlike GetBlock it never reads the base.
+func (c *Cached) GetCachedBlock(k cid.Cid) (block.Block, bool) {
 	return c.get(k.KeyString())
 }
 
-// Remember caches blocks read or written somewhere else than the base
+// CacheBlock caches a block read or written somewhere else than the base
 // reader: a catalog block read from the local log, or one a commit has just
 // appended, which the next commit to the bucket reads first.
-func (c *Cached) Remember(blks ...block.Block) {
-	for _, blk := range blks {
-		c.add(blk.Cid().KeyString(), blk)
-	}
+func (c *Cached) CacheBlock(blk block.Block) {
+	c.add(blk.Cid().KeyString(), blk)
 }
 
 // GetBlock returns the cached block if present, otherwise fetches it from the

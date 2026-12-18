@@ -133,8 +133,10 @@ func (b *OpStaging) Commit(ctx context.Context, root cid.Cid) (Appended, error) 
 
 	// The blocks are durable, and the next commit to the bucket reads the
 	// root among them and the path under it.
-	if r, ok := b.underlying.(interface{ Remember(...block.Block) }); ok {
-		r.Remember(cat...)
+	if cache, ok := b.underlying.(interface{ CacheBlock(block.Block) }); ok {
+		for _, blk := range cat {
+			cache.CacheBlock(blk)
+		}
 	}
 
 	b.blocks = map[string]block.Block{}
