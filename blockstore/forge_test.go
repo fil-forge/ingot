@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
@@ -170,6 +172,12 @@ func noAnswer(u string) error {
 	return &url.Error{Op: "Get", URL: u, Err: errors.New("connection refused")}
 }
 
+// proxyAnswer is an answer a proxy in front of the node gave for it, with no
+// UCAN container.
+func proxyAnswer(status int) error {
+	return fmt.Errorf("forge: retrieve: %w", &AnswerError{StatusCode: status, ContentType: "text/html"})
+}
+
 // answered is a failure the node answered with, named name.
 func answered(name string) error {
 	return fmt.Errorf("forge: retrieve: %w", edm.ErrorModel{ErrorName: name, Message: "any message"})
@@ -225,6 +233,7 @@ func TestForgeReadsTheNextLocationWhenANodeFailsInAWayItMovesOnFrom(t *testing.T
 		"does not answer":                               noAnswer("http://node-a/blob"),
 		"answers NotAllocated":                          answered("NotAllocated"),
 		"answers InternalServerError":                   answered("InternalServerError"),
+		"has its proxy answer 502 for it":               proxyAnswer(http.StatusBadGateway),
 		"does not answer before the first-byte timeout": hang,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -242,6 +251,7 @@ func TestForgeFailsAtOnceOnAnErrorEveryLocationWouldGive(t *testing.T) {
 	for name, failure := range map[string]error{
 		"a failure name it does not know": answered("Unauthorized"),
 		"an error of its own":             errors.New("any local error"),
+		"a proxy's 404":                   proxyAnswer(http.StatusNotFound),
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newCopiesForge(t, map[string]any{"http://node-a/blob": failure, "http://node-b/blob": "blob"}, "http://node-a/blob", "http://node-b/blob")
@@ -371,4 +381,29 @@ func TestForgeReportsEachLocationThatFailsARead(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, []report{{f.nodes[0], FailureNoAnswer}, {f.nodes[1], FailureNotAllocated}}, got)
+}
+
+func TestForgeRetrieveNamesTheStatusOfAnAnswerWithNoUCANContainer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "<html>502 Bad Gateway</html>")
+	}))
+	t.Cleanup(srv.Close)
+	target, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	signer, err := ed25519.GenerateIssuer()
+	require.NoError(t, err)
+	f, err := NewForge(ForgeConfig{Locator: &copiesLocator{}, Signer: signer})
+	require.NoError(t, err)
+	loc := locator.Location{
+		Commitment: locator.Commitment{Node: testutil.RandomDID(t), Content: mh.Multihash("any")},
+		Range:      blobindex.Range{Start: 0, End: 3},
+	}
+
+	_, err = f.retrieveAt(t.Context(), retrievalAuthority{space: testutil.RandomDID(t)}, loc, commands.CborURL(*target))
+
+	var answer *AnswerError
+	require.ErrorAs(t, err, &answer)
+	require.Equal(t, AnswerError{StatusCode: http.StatusBadGateway, ContentType: "text/html"}, *answer)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,8 @@ var ErrNoLocationAnswered = errors.New("blockstore: no location of the blob coul
 type Failure string
 
 const (
-	// FailureNoAnswer is a node that did not answer, or broke off its answer.
+	// FailureNoAnswer is a node that did not answer, or broke off its answer,
+	// or whose proxy answered for it with a 5xx and no UCAN container.
 	FailureNoAnswer Failure = "no_answer"
 	// FailureStall is a node that kept the read waiting past its timeout.
 	FailureStall Failure = "stall"
@@ -43,6 +45,16 @@ const (
 func failureOf(err error, timedOut bool) (Failure, bool) {
 	if timedOut {
 		return FailureStall, true
+	}
+	// A proxy answering for a node whose UCAN handler is down (502, 503 or
+	// 504 while it restarts) means the node did not answer; another node
+	// may. A non-UCAN 4xx is a wrong request, the same at every location.
+	var answer *AnswerError
+	if errors.As(err, &answer) {
+		if answer.StatusCode >= http.StatusInternalServerError {
+			return FailureNoAnswer, true
+		}
+		return "", false
 	}
 	var named interface{ Name() string }
 	if errors.As(err, &named) {
