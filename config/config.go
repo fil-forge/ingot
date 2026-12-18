@@ -87,8 +87,9 @@ type Config struct {
 	SealBytes int64  `mapstructure:"seal_bytes" yaml:"seal_bytes"`
 	SealAge   string `mapstructure:"seal_age" yaml:"seal_age"`
 	Retain    int    `mapstructure:"retain" yaml:"retain"`
-	// ReadCacheBytes bounds the in-memory block cache fronting the
-	// network-backed read tier. 0 -> default (256 MiB); negative -> disabled.
+	// ReadCacheBytes bounds the in-memory cache of catalog blocks: those read
+	// from the network, those read from the local catalog log, and those a
+	// commit appends. 0 -> default (256 MiB); negative -> disabled.
 	ReadCacheBytes int64 `mapstructure:"read_cache_bytes" yaml:"read_cache_bytes"`
 	// BlobMaxIdleConnsPerHost is how many idle connections the blob client
 	// keeps to each host, that is to each storage provider's hostname, for
