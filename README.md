@@ -242,6 +242,13 @@ every one it finds.
 | `ingot.local_blobs.removals`, `ingot.local_blobs.removed_bytes` | Files and bytes removed, by `reason`: `released`, `expired` (its `cache_ttl` ran out), `budget`, `orphan` (an unfinished write's temporary file) |
 | `ingot.local_blobs.reads` | Body-blob reads, by `tier`: `local` or `network` (the local hit ratio) |
 
+Every commit waits for its catalog blocks to be written to the bucket's log
+and fsynced:
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.catalog.append.duration` | Time to write one batch of catalog blocks to its bucket's log and fsync it, after the wait for the log's lock. Bounds run from 0.5 ms to 10 s. It rises when the drive holding the segments is busy |
+
 Multipart uploads' parts are accepted while the client uploads them, each
 blob by a `queue-space-shard.accept` task and each stripe of a part stored
 as stripes by a `queue-space-stripe.accept` task, which the upload's
