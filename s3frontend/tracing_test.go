@@ -93,16 +93,18 @@ func TestPutObjectSpans(t *testing.T) {
 
 	requireAttr(t, tree.one("blob.upload"), attribute.String("ingot.blob.result", "streamed"))
 
-	// A put that finds its bucket idle commits in its own request.
+	// A put that finds its bucket idle commits in its own request: it
+	// applies its change, then appends.
 	commit := tree.one("bucket.commit")
+	tree.requireChild(commit, tree.one("bucket.commit.apply"))
 	appended := tree.one("bucket.append")
 	tree.requireChild(commit, appended)
 	tree.requireChild(appended, tree.one("log.append"))
 }
 
 // A commit to a bucket that already holds an object reads the bucket's tree
-// from its catalog log. Each read has a span of its own, inside the commit's,
-// that says where the block was.
+// from its catalog log as it applies its change. Each read has a span of its
+// own, inside the apply's, that says where the block was.
 func TestACommitsCatalogLogReadsHaveSpans(t *testing.T) {
 	b, _, _ := newRefTestBackend(t)
 	putObj(t, b, "k1", []byte("first"))
@@ -116,10 +118,10 @@ func TestACommitsCatalogLogReadsHaveSpans(t *testing.T) {
 		require.NoError(t, err, "PutObject")
 	})
 
-	commit := tree.one("bucket.commit")
+	apply := tree.one("bucket.commit.apply")
 	var found int
 	for _, sp := range tree.spans {
-		if sp.Name() != "log.get" || sp.Parent().SpanID() != commit.SpanContext().SpanID() {
+		if sp.Name() != "log.get" || sp.Parent().SpanID() != apply.SpanContext().SpanID() {
 			continue
 		}
 		for _, a := range sp.Attributes() {
@@ -128,7 +130,7 @@ func TestACommitsCatalogLogReadsHaveSpans(t *testing.T) {
 			}
 		}
 	}
-	require.NotZero(t, found, "log.get spans under bucket.commit that found their block in the open segment")
+	require.NotZero(t, found, "log.get spans under bucket.commit.apply that found their block in the open segment")
 }
 
 // TestBatchedPutObjectSpans: a put that finds its bucket busy queues its
@@ -154,8 +156,17 @@ func TestBatchedPutObjectSpans(t *testing.T) {
 		require.NoError(t, <-done, "PutObject")
 	})
 
-	apply := tree.one("bucket.commit.apply")
-	tree.requireInTrace(apply)
+	// The leading put, which keeps the bucket busy, runs alone in a trace of
+	// its own and has an apply span too. The request's is the one in its
+	// trace.
+	var applies []sdktrace.ReadOnlySpan
+	for _, sp := range tree.spans {
+		if sp.Name() == "bucket.commit.apply" && sp.SpanContext().TraceID() == tree.root.TraceID() {
+			applies = append(applies, sp)
+		}
+	}
+	require.Len(t, applies, 1, "bucket.commit.apply spans in the request's trace")
+	apply := applies[0]
 	var commit sdktrace.ReadOnlySpan
 	for _, sp := range tree.spans {
 		if sp.Name() == "bucket.commit" && sp.SpanContext().SpanID() == apply.Parent().SpanID() {
