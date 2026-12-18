@@ -1057,8 +1057,7 @@ flowchart TB
 - The ship authority holds a request's store past the request only when the
   IAM layer marked it borrowable (`reqscope.BorrowableKey`, read through
   `reqscope.BorrowableProofStore`), which it does for the key's own
-  `DelegationCache` only. A request authorized off a response carrying a
-  revoked delegation spends a store of its own, marked not borrowable.
+  `DelegationCache` only.
 - A revocation drops the key's store from `KeyProofs`, but a captured store
   stays in use: no chain it assembles uses a delegation the revocation named,
   so the spaces its other grants cover keep shipping.
@@ -1143,7 +1142,8 @@ sequenceDiagram
         I->>H: /s3/request/authorize (the signed request)
         H-->>I: account, derived SigV4 key,<br/>effective action set, fresh delegations<br/>and the chain from each bucket they rest on
         alt response names a revoked delegation
-            I->>I: authorize this request from it,<br/>cache nothing
+            I-->>G: SlowDown, nothing cached
+            G-->>C: 503, the client sends it again
         else
             I->>K: delegations + the action set, keyed by each bucket hilt named<br/>(the addressed bucket and a copy's source)
         end
