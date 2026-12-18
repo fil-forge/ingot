@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fil-forge/ucantone/did"
@@ -116,6 +117,34 @@ type Queue struct {
 	blobList       msbucket.BlobListSizes
 	logger         *zap.Logger
 	ships          ships
+	commits        inFlight
+}
+
+// inFlight counts, by bucket subject, the requests of this process that are
+// in Commit. It is a hint for choosing how a commit runs and orders nothing:
+// the bucket's lease does that, here and across processes.
+type inFlight struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+// enter counts one more commit on subject until done is called, and reports
+// whether it found none there.
+func (f *inFlight) enter(subject string) (alone bool, done func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.n == nil {
+		f.n = map[string]int{}
+	}
+	alone = f.n[subject] == 0
+	f.n[subject]++
+	return alone, func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.n[subject]--; f.n[subject] == 0 {
+			delete(f.n, subject)
+		}
+	}
 }
 
 // New returns the queue and registers the queue-bucket handlers with r.
@@ -194,9 +223,12 @@ const commitBatchLimit = 64
 
 // Commit queues a queue-bucket.commit-batch of a change to st's bucket and
 // waits for it. A worker lands it in one transaction with the bucket's other
-// commits queued around it, each with its own result. A commit that stages
-// many catalog blocks (batches) runs alone instead, as a queue-bucket.commit
-// in the request, in its turn among the queued ones. The commit fails as a
+// commits queued around it, each with its own result. Two kinds of commit run
+// alone instead, as a queue-bucket.commit in the request, in their turn among
+// the queued ones: one that stages many catalog blocks (batches), and one
+// that finds no other request of this process committing to the bucket,
+// which has nothing to share a transaction with and would only pay for the
+// queue. The commit fails as a
 // whole only for a reason that is not one change's: the bucket gone
 // (bucketop.ErrBucketNotFound) or closing (ErrBucketClosing), or a storage
 // error. A put whose reference expired as the commit wrote fails alone
@@ -211,7 +243,9 @@ const commitBatchLimit = 64
 // (taskrunner.ErrExpired). If ctx ends first the commit is cancelled, unless a
 // worker has started it, when it may still land.
 func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, changes ...KeyChange) (_ Outcome, err error) {
-	if !batches(changes) {
+	alone, done := q.commits.enter(Subject(st.Space))
+	defer done()
+	if alone || !batches(changes) {
 		return q.commitWith(ctx, q.runner, st, auth, changes...)
 	}
 	// The span covers the commit's wait for its turn as well as its run.

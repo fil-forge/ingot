@@ -53,7 +53,9 @@ lands the bucket's queued commits together, up to 64 in one transaction, each
 with its own result and applied in the order queued; a Complete's commit
 runs alone, as a `queue-bucket.commit` sync child of its task, and so does a
 commit that stages many catalog blocks, in its request: one of several
-changes (a DeleteObjects), or a put of a body of more than 512 blobs. A commit is:
+changes (a DeleteObjects), or a put of a body of more than 512 blobs. So does a
+commit that finds no other request committing to its bucket, which has
+nothing to share a transaction with. A commit is:
 allocate the version seq,
 write the manifest, splice the MST, fsync one `AppendBatch` of the new
 catalog blocks, and advance the bucket root in Postgres, guarded on the root

@@ -3,6 +3,7 @@ package s3frontend
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -59,6 +60,48 @@ func commitLandings(t *testing.T, mem *testStore) int {
 	return n
 }
 
+// holdBusyBucket holds the bucket and starts one PutObject behind the hold, so
+// that the commits a test queues next find the bucket busy and batch: a
+// commit that finds no other on its bucket runs alone, in its request. The
+// leading put writes key "lead", and release lets go and waits for it.
+func holdBusyBucket(t *testing.T, b *Backend, mem *testStore) (release func()) {
+	t.Helper()
+	letGo := mem.holdBucket(t, mem.bk())
+	bucket, key := "bk", "lead"
+	data := []byte("lead")
+	lead := make(chan error, 1)
+	go func() {
+		_, err := b.PutObject(context.Background(), s3response.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), ContentLength: byteLen(data)})
+		lead <- err
+	}()
+	require.Eventually(t, func() bool { return commitsWaiting(t, mem, bucketqueue.CommitAction) == 1 }, 10*time.Second, 5*time.Millisecond,
+		"the leading put's commit never waited behind the hold")
+	return func() {
+		t.Helper()
+		letGo()
+		select {
+		case err := <-lead:
+			require.NoError(t, err, "leading PutObject")
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the leading put never finished")
+		}
+	}
+}
+
+// commitsWaiting counts the bucket's tasks of action that have not run.
+func commitsWaiting(t *testing.T, mem *testStore, action string) int {
+	t.Helper()
+	tasks, err := mem.queued(context.Background(), bucketqueue.Name)
+	require.NoError(t, err, "queued")
+	n := 0
+	for _, task := range tasks {
+		if task.Action == action && task.State == "pending" {
+			n++
+		}
+	}
+	return n
+}
+
 // putBehind starts a PutObject of key and returns once its commit is queued,
 // the n-th behind a held bucket. The put's error arrives on the channel.
 func putBehind(t *testing.T, b *Backend, mem *testStore, n int, in s3response.PutObjectInput, data []byte) <-chan error {
@@ -90,7 +133,7 @@ func getBody(t *testing.T, b *Backend, key string) []byte {
 // busy land in one transaction, and each request gets its own answer.
 func TestQueuedCommitsLandTogether(t *testing.T) {
 	b, mem, _ := newRefTestBackend(t)
-	release := mem.holdBucket(t, mem.bk())
+	release := holdBusyBucket(t, b, mem)
 	before := commitLandings(t, mem)
 
 	keys := []string{"a", "b", "c", "d", "e"}
@@ -115,7 +158,7 @@ func TestQueuedCommitsLandTogether(t *testing.T) {
 // a batchmate has written it.
 func TestBatchedCommitsApplyInTheOrderQueued(t *testing.T) {
 	b, mem, _ := newRefTestBackend(t)
-	release := mem.holdBucket(t, mem.bk())
+	release := holdBusyBucket(t, b, mem)
 
 	key, other, none := "k", "other", "*"
 	first := putBehind(t, b, mem, 1, s3response.PutObjectInput{Key: &key}, []byte("first"))
@@ -140,7 +183,7 @@ func TestBatchedCommitsApplyInTheOrderQueued(t *testing.T) {
 func TestACommitThatFailsLeavesItsBatchmatesToLand(t *testing.T) {
 	b, mem, _ := newRefTestBackend(t)
 	ctx := context.Background()
-	release := mem.holdBucket(t, mem.bk())
+	release := holdBusyBucket(t, b, mem)
 
 	before, after := "before", "after"
 	node := testNode
@@ -172,7 +215,7 @@ func TestEachBatchedCommitsReleasesRunWithItsOwnAuthority(t *testing.T) {
 	putObj(t, b, "b", []byte("body of b"))
 	st, err := mem.Get(ctx, "bk")
 	require.NoError(t, err, "bucket")
-	release := mem.holdBucket(t, mem.bk())
+	release := holdBusyBucket(t, b, mem)
 
 	deletes := map[string]chan error{"a": make(chan error, 1), "b": make(chan error, 1)}
 	for n, key := range []string{"a", "b"} {
@@ -283,7 +326,7 @@ func releasesQueued(t *testing.T, mem *testStore) int {
 // commit. Its blob is released, as it is when the writes land apart.
 func TestAWriteSupersededInItsOwnBatchHasItsBlobReleased(t *testing.T) {
 	b, mem, _ := newRefTestBackend(t)
-	release := mem.holdBucket(t, mem.bk())
+	release := holdBusyBucket(t, b, mem)
 	before := commitLandings(t, mem)
 
 	key := "k"
@@ -306,7 +349,7 @@ func TestAPutAndItsDeleteInOneBatchAreBothRecorded(t *testing.T) {
 	ctx := context.Background()
 	putObj(t, b, "other", []byte("stays"))
 	addedBefore, removedBefore := mem.objectTotals(t, "bk")
-	release := mem.holdBucket(t, mem.bk())
+	release := holdBusyBucket(t, b, mem)
 
 	bucket, key := "bk", "k"
 	put := putBehind(t, b, mem, 1, s3response.PutObjectInput{Key: &key}, []byte("gone at once"))
@@ -321,7 +364,8 @@ func TestAPutAndItsDeleteInOneBatchAreBothRecorded(t *testing.T) {
 	require.NoError(t, <-del, "delete")
 
 	added, removed := mem.objectTotals(t, "bk")
-	require.Equal(t, [2]int64{1, 1}, [2]int64{added - addedBefore, removed - removedBefore}, "objects gained and lost by the put and its delete")
+	// The leading put that kept the bucket busy gained one more.
+	require.Equal(t, [2]int64{2, 1}, [2]int64{added - addedBefore, removed - removedBefore}, "objects gained and lost by the leading put, the put and its delete")
 	require.Equal(t, 1, releasesQueued(t, mem), "releases queued: want the deleted put's blob")
 }
 
@@ -331,7 +375,7 @@ func TestAPutAndItsDeleteInOneBatchAreBothRecorded(t *testing.T) {
 func TestACommitWhoseRequestGaveUpIsCancelled(t *testing.T) {
 	b, mem, _ := newRefTestBackend(t)
 	putObj(t, b, "kept", []byte("stays"))
-	release := mem.holdBucket(t, mem.bk())
+	release := holdBusyBucket(t, b, mem)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	bucket, key := "bk", "kept"
@@ -348,4 +392,69 @@ func TestACommitWhoseRequestGaveUpIsCancelled(t *testing.T) {
 	// A commit queued after it has landed, so the cancelled one had its turn.
 	putObj(t, b, "after", []byte("later"))
 	require.Equal(t, "stays", string(getBody(t, b, key)), "the object the abandoned delete named")
+}
+
+// commitsByPath counts the bucket's finished commits by how they ran: alone in
+// their requests, and queued for a worker.
+func commitsByPath(t *testing.T, mem *testStore) (alone, queued int) {
+	t.Helper()
+	err := mem.pool.QueryRow(context.Background(),
+		`SELECT count(*) FILTER (WHERE action = $1), count(*) FILTER (WHERE action = $2)
+		   FROM ingot.queue_bucket_tasks WHERE state = 'succeeded'`,
+		bucketqueue.CommitAction, bucketqueue.CommitBatchAction).Scan(&alone, &queued)
+	require.NoError(t, err, "count commits")
+	return alone, queued
+}
+
+// TestACommitOnAnIdleBucketRunsInItsRequest: a commit with no other on its
+// bucket has nothing to share a transaction with, so it is not queued for a
+// worker.
+func TestACommitOnAnIdleBucketRunsInItsRequest(t *testing.T) {
+	b, mem, _ := newRefTestBackend(t)
+	aloneBefore, queuedBefore := commitsByPath(t, mem)
+	for _, k := range []string{"a", "b", "c"} {
+		putObj(t, b, k, []byte("body of "+k))
+	}
+	alone, queued := commitsByPath(t, mem)
+	require.Equal(t, 3, alone-aloneBefore, "commits run in their requests")
+	require.Equal(t, 0, queued-queuedBefore, "commits queued for a worker")
+}
+
+// TestCommitsAloneAndQueuedOnOneBucketAllLand: writers that start on an idle
+// bucket and keep it busy mix both kinds of commit on it, and every write is
+// there afterwards.
+func TestCommitsAloneAndQueuedOnOneBucketAllLand(t *testing.T) {
+	b, mem, _ := newRefTestBackend(t)
+	aloneBefore, queuedBefore := commitsByPath(t, mem)
+	const writers, each = 8, 6
+	var wg sync.WaitGroup
+	errs := make(chan error, writers*each)
+	for w := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bucket := "bk"
+			for i := range each {
+				key := fmt.Sprintf("w%d-%d", w, i)
+				data := []byte("body of " + key)
+				_, err := b.PutObject(context.Background(), s3response.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), ContentLength: byteLen(data)})
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err, "PutObject")
+	}
+	for w := range writers {
+		for i := range each {
+			key := fmt.Sprintf("w%d-%d", w, i)
+			require.Equal(t, "body of "+key, string(getBody(t, b, key)), "body of %s", key)
+		}
+	}
+	alone, queued := commitsByPath(t, mem)
+	require.Equal(t, writers*each, alone-aloneBefore+queued-queuedBefore, "commits landed")
+	require.Positive(t, alone-aloneBefore, "commits run in their requests")
+	require.Positive(t, queued-queuedBefore, "commits queued for a worker")
 }
