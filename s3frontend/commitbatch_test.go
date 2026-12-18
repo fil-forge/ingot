@@ -66,12 +66,18 @@ func commitLandings(t *testing.T, mem *testStore) int {
 // leading put writes key "lead", and release lets go and waits for it.
 func holdBusyBucket(t *testing.T, b *Backend, mem *testStore) (release func()) {
 	t.Helper()
+	return holdBusyBucketAs(t, context.Background(), b, mem)
+}
+
+// holdBusyBucketAs is holdBusyBucket whose leading put is ctx's request.
+func holdBusyBucketAs(t *testing.T, ctx context.Context, b *Backend, mem *testStore) (release func()) {
+	t.Helper()
 	letGo := mem.holdBucket(t, mem.bk())
 	bucket, key := "bk", "lead"
 	data := []byte("lead")
 	lead := make(chan error, 1)
 	go func() {
-		_, err := b.PutObject(context.Background(), s3response.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), ContentLength: byteLen(data)})
+		_, err := b.PutObject(ctx, s3response.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), ContentLength: byteLen(data)})
 		lead <- err
 	}()
 	require.Eventually(t, func() bool { return commitsWaiting(t, mem, bucketqueue.CommitAction) == 1 }, 10*time.Second, 5*time.Millisecond,
@@ -291,19 +297,36 @@ func TestACommitReadsTheCatalogWithItsRequestsAuthority(t *testing.T) {
 	reads.stores = nil
 	reads.mu.Unlock()
 
+	// A commit that finds its bucket idle runs in its own request, with its
+	// own ctx. The delete has to find the bucket busy to be queued for a
+	// worker, so a put leads it, reading with a store of its own.
+	leadStore := ucanlib.ProofStore(tokenstore.NewMemStore())
+	release := holdBusyBucketAs(t, context.WithValue(context.Background(), reqscope.ProofStoreKey(), leadStore), b, mem)
+
 	store := ucanlib.ProofStore(tokenstore.NewMemStore())
 	ctx := context.WithValue(context.Background(), reqscope.ProofStoreKey(), store)
 	ctx = context.WithValue(ctx, reqscope.BorrowableKey(), true)
 	bucket, key := "bk", "first"
-	_, err := b.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
-	require.NoError(t, err, "DeleteObject")
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := b.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+		deleted <- err
+	}()
+	awaitPendingCommits(t, mem, 1)
+	release()
+	require.NoError(t, <-deleted, "DeleteObject")
 
 	reads.mu.Lock()
 	defer reads.mu.Unlock()
-	require.NotEmpty(t, reads.stores, "catalog reads of the delete")
+	var mine int
 	for i, got := range reads.stores {
-		require.Same(t, store, got, "catalog read %d of the delete: its ctx's proof store", i)
+		if got == leadStore {
+			continue
+		}
+		mine++
+		require.Same(t, store, got, "catalog read %d, of the delete: its ctx's proof store", i)
 	}
+	require.NotZero(t, mine, "catalog reads of the delete")
 }
 
 // releasesQueued counts the blob releases queued, run or not: the fixture's
