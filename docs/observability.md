@@ -35,6 +35,14 @@ Ingot runs on the appliances, where it pushes traces and metrics over OTLP to Al
   sweep (`sweep.catalog_usage`). Postgres queries are traced only under a recording span. A new
   outbound HTTP client uses `tracing.NewHTTPClient()`, or `tracing.NewHTTPClientWithTransport` over
   a transport of its own (`blobhttp.NewClient`, HTTP/1.1 only, for blob PUTs and retrieval GETs).
+- **Errors.** A request that ends in an InternalError counts in `ingot.s3.requests` under a
+  `reason`. An error from a new network step that can fail requests in bulk should be tagged
+  with `cause.Tag` (`internal/cause`) where it leaves that step, with a new `Cause` when no
+  existing one fits; otherwise it counts as `other`.
+- **Logs.** The daemon logs JSON through zap. Entries at Error level and above are never sampled,
+  so a burst of failed requests logs one "S3 request failed" line each, with its request ID;
+  entries below Error are sampled as in zap's production config (per second and message, the
+  first 100, then every 100th). No entry carries a stack trace.
 - **Alerts and dashboard panels** live in fil-forge/infra-central, under `terraform/envs/grafana/`:
   the Forge Regions rule groups (the main Forge Regions group holds the Ingot rules) and the
   `forge-regions` dashboard. Its `docs/observability.md` ("Adding an alert or panel") says how

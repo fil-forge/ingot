@@ -3,6 +3,7 @@ package ingot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/fil-forge/versitygw/s3err"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -22,16 +24,18 @@ import (
 
 	"github.com/fil-forge/ingot/config"
 	"github.com/fil-forge/ingot/iam"
+	"github.com/fil-forge/ingot/internal/cause"
 	"github.com/fil-forge/ingot/internal/tracing"
 )
 
-// requestCounts reads ingot.s3.requests, keyed by its action and
-// status_class attributes.
-func requestCounts(t *testing.T, reader *sdkmetric.ManualReader) map[[2]string]int64 {
+// requestCounts reads ingot.s3.requests, keyed by its action, status_class
+// and reason attributes; reason is empty when absent, as it is for every
+// class but 5xx.
+func requestCounts(t *testing.T, reader *sdkmetric.ManualReader) map[[3]string]int64 {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(context.Background(), &rm), "collect")
-	got := map[[2]string]int64{}
+	got := map[[3]string]int64{}
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
 			if m.Name != "ingot.s3.requests" {
@@ -41,10 +45,16 @@ func requestCounts(t *testing.T, reader *sdkmetric.ManualReader) map[[2]string]i
 			require.True(t, ok, "ingot.s3.requests is a sum")
 			require.True(t, sum.IsMonotonic, "ingot.s3.requests is a counter")
 			for _, dp := range sum.DataPoints {
-				require.Equal(t, 2, dp.Attributes.Len(), "attributes on %v", dp.Attributes.ToSlice())
 				action, _ := dp.Attributes.Value(attribute.Key("action"))
 				class, _ := dp.Attributes.Value(attribute.Key("status_class"))
-				got[[2]string{action.AsString(), class.AsString()}] = dp.Value
+				reason, hasReason := dp.Attributes.Value(attribute.Key("reason"))
+				require.Equal(t, class.AsString() == "5xx", hasReason, "reason on %v", dp.Attributes.ToSlice())
+				want := 2
+				if hasReason {
+					want = 3
+				}
+				require.Equal(t, want, dp.Attributes.Len(), "attributes on %v", dp.Attributes.ToSlice())
+				got[[3]string{action.AsString(), class.AsString(), reason.AsString()}] = dp.Value
 			}
 		}
 	}
@@ -78,12 +88,12 @@ func TestRequestMetrics_CountUnsent(t *testing.T) {
 	tests := []struct {
 		name    string
 		handler func(m requestMetrics) fiber.Handler
-		want    map[[2]string]int64
+		want    map[[3]string]int64
 	}{
 		{
 			name:    "panic before Send",
 			handler: func(requestMetrics) fiber.Handler { return func(fiber.Ctx) error { panic("backend bug") } },
-			want:    map[[2]string]int64{{unknownAction, "5xx"}: 1},
+			want:    map[[3]string]int64{{unknownAction, "5xx", "panic"}: 1},
 		},
 		{
 			name: "panic after Send",
@@ -93,19 +103,19 @@ func TestRequestMetrics_CountUnsent(t *testing.T) {
 					panic("late bug")
 				}
 			},
-			want: map[[2]string]int64{{"GetObject", "2xx"}: 1},
+			want: map[[3]string]int64{{"GetObject", "2xx", ""}: 1},
 		},
 		{
 			name:    "error before Send",
 			handler: func(requestMetrics) fiber.Handler { return func(fiber.Ctx) error { return errors.New("unhandled") } },
-			want:    map[[2]string]int64{{unknownAction, "5xx"}: 1},
+			want:    map[[3]string]int64{{unknownAction, "5xx", "other"}: 1},
 		},
 		{
 			name: "success without Send",
 			handler: func(requestMetrics) fiber.Handler {
 				return func(c fiber.Ctx) error { return c.SendStatus(http.StatusOK) }
 			},
-			want: map[[2]string]int64{},
+			want: map[[3]string]int64{},
 		},
 	}
 	for _, tt := range tests {
@@ -163,28 +173,30 @@ func TestBuildS3API_CountsRequests(t *testing.T) {
 		require.NoError(t, res.Body.Close())
 	}
 
-	require.Equal(t, map[[2]string]int64{{"GetObject", "4xx"}: 2}, requestCounts(t, reader))
+	require.Equal(t, map[[3]string]int64{{"GetObject", "4xx", ""}: 2}, requestCounts(t, reader))
 }
 
 // TestRequestMetrics_Send: Send counts a request under the S3 operation's
-// name and the class of the status its response carries.
+// name and the class of the status its response carries, and a 5xx under
+// its reason.
 func TestRequestMetrics_Send(t *testing.T) {
 	tests := []struct {
-		name      string
-		err       error
-		action    string
-		status    int
-		wantName  string
-		wantClass string
+		name       string
+		err        error
+		action     string
+		status     int
+		wantName   string
+		wantClass  string
+		wantReason string
 	}{
 		{name: "success, default status", action: metrics.ActionPutObject, wantName: "PutObject", wantClass: "2xx"},
 		{name: "success, explicit status", action: metrics.ActionDeleteObject, status: http.StatusNoContent, wantName: "DeleteObject", wantClass: "2xx"},
 		{name: "S3 client error", err: s3err.GetAPIError(s3err.ErrNoSuchKey), action: metrics.ActionGetObject, wantName: "GetObject", wantClass: "4xx"},
 		{name: "S3 not modified", err: s3err.GetAPIError(s3err.ErrNotModified), action: metrics.ActionHeadObject, wantName: "HeadObject", wantClass: "3xx"},
-		{name: "S3 server error", err: s3err.GetAPIError(s3err.ErrSlowDown), action: metrics.ActionUploadPart, wantName: "UploadPart", wantClass: "5xx"},
+		{name: "S3 server error", err: s3err.GetAPIError(s3err.ErrSlowDown), action: metrics.ActionUploadPart, wantName: "UploadPart", wantClass: "5xx", wantReason: "SlowDown"},
 		{name: "wrapped S3 error", err: errors.Join(errors.New("context"), s3err.GetAPIError(s3err.ErrNoSuchBucket)), action: metrics.ActionListObjectsV2, wantName: "ListObjectsV2", wantClass: "4xx"},
-		{name: "other error", err: errors.New("hilt: connection refused"), action: metrics.ActionCompleteMultipartUpload, wantName: "CompleteMultipartUpload", wantClass: "5xx"},
-		{name: "rejected before routing", err: s3err.GetAPIError(s3err.ErrSlowDown), action: metrics.ActionUndetected, wantName: unknownAction, wantClass: "5xx"},
+		{name: "other error", err: errors.New("hilt: connection refused"), action: metrics.ActionCompleteMultipartUpload, wantName: "CompleteMultipartUpload", wantClass: "5xx", wantReason: "other"},
+		{name: "rejected before routing", err: s3err.GetAPIError(s3err.ErrSlowDown), action: metrics.ActionUndetected, wantName: unknownAction, wantClass: "5xx", wantReason: "SlowDown"},
 		{name: "no action", action: "", wantName: unknownAction, wantClass: "2xx"},
 		{name: "unlisted action", action: "s3_NotAnAction", wantName: unknownAction, wantClass: "2xx"},
 	}
@@ -193,7 +205,34 @@ func TestRequestMetrics_Send(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			m := newRequestMetrics(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), zap.NewNop())
 			sendThroughFiber(t, m, tt.err, tt.action, tt.status, 0)
-			require.Equal(t, map[[2]string]int64{{tt.wantName, tt.wantClass}: 1}, requestCounts(t, reader))
+			require.Equal(t, map[[3]string]int64{{tt.wantName, tt.wantClass, tt.wantReason}: 1}, requestCounts(t, reader))
+		})
+	}
+}
+
+// TestFailureReason: a 5xx's reason names the S3 error code, the step a
+// cause tag names, Postgres, or a context's end, through any wrapping.
+func TestFailureReason(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "S3 server error", err: s3err.GetAPIError(s3err.ErrSlowDown), want: "SlowDown"},
+		{name: "Ingot's ServiceUnavailable", err: s3err.APIError{Code: "ServiceUnavailable", HTTPStatusCode: http.StatusServiceUnavailable}, want: "ServiceUnavailable"},
+		{name: "blob allocation", err: fmt.Errorf("put ingest: %w", cause.Tag(cause.BlobAllocate, errors.New("no storage providers available"))), want: "blob_allocate"},
+		{name: "blob PUT", err: fmt.Errorf("split body: %w", cause.Tag(cause.BlobPut, errors.New("uploading blob: 502 Bad Gateway"))), want: "blob_put"},
+		{name: "blob accept", err: cause.Tag(cause.BlobAccept, errors.New("failure in accept receipt")), want: "blob_accept"},
+		{name: "Forge read", err: fmt.Errorf("tree lookup: %w", cause.Tag(cause.ForgeRead, errors.New("no location of the blob could be read"))), want: "forge_read"},
+		{name: "Postgres error", err: fmt.Errorf("registry: get bucket: %w", &pgconn.PgError{Code: "53300", Message: "sorry, too many clients already"}), want: "postgres"},
+		{name: "Postgres connect error", err: fmt.Errorf("acquire: %w", &pgconn.ConnectError{}), want: "postgres"},
+		{name: "context canceled", err: fmt.Errorf("commit: %w", context.Canceled), want: "canceled"},
+		{name: "deadline exceeded", err: fmt.Errorf("authorize: %w", context.DeadlineExceeded), want: "timeout"},
+		{name: "other error", err: errors.New("hilt: connection refused"), want: "other"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, failureReason(tt.err))
 		})
 	}
 }

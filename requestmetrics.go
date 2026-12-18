@@ -1,17 +1,20 @@
 package ingot
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"github.com/fil-forge/versitygw/metrics"
 	"github.com/fil-forge/versitygw/s3err"
 	"github.com/gofiber/fiber/v3"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
 
+	"github.com/fil-forge/ingot/internal/cause"
 	"github.com/fil-forge/ingot/internal/tracing"
 )
 
@@ -28,10 +31,11 @@ const unknownAction = "unknown"
 // requests it rejects before routing. It counts them as ingot.s3.requests by
 // action (PutObject, UploadPart, ...) and status class (2xx, 3xx, 4xx, 5xx),
 // which Caddy's metrics cannot tell apart: several operations share an HTTP
-// method. For a successful write that changes a bucket's catalog it also
-// records how many catalog blocks (MST nodes and manifests) the request
-// fetched from Forge, the round trips the write waited on: a block served
-// from memory or local disk costs none.
+// method. A 5xx also carries a reason (failureReason), so every server error
+// is accounted for by cause without its log line. For a successful write
+// that changes a bucket's catalog it also records how many catalog blocks
+// (MST nodes and manifests) the request fetched from Forge, the round trips
+// the write waited on: a block served from memory or local disk costs none.
 //
 // versitygw does not call Send for a request whose handler panics, which its
 // recover middleware answers 500; countUnsent, one of Ingot's middlewares,
@@ -99,7 +103,7 @@ func newRequestMetrics(mp metric.MeterProvider, logger *zap.Logger) requestMetri
 func (m requestMetrics) Send(ctx fiber.Ctx, err error, action string, _ int64, status int) {
 	ctx.RequestCtx().SetUserValue(sentKey{}, true)
 	name := actionName(action)
-	m.count(ctx, name, statusClass(err, status))
+	m.count(ctx, name, statusClass(err, status), err)
 	if err == nil && catalogWrites[action] {
 		// The read counts live on the fasthttp request, not on fiber's
 		// user context.
@@ -112,8 +116,8 @@ func (m requestMetrics) Send(ctx fiber.Ctx, err error, action string, _ int64, s
 // Send because it panicked, or returned an error past versitygw's own
 // handling. Both reach versitygw's global error handler, which answers 500,
 // so the request counts as 5xx, with action unknownAction: versitygw does not
-// report the action then. A panic carries on to versitygw's recover
-// middleware.
+// report the action then. Its reason is panic, or the error's reason. A
+// panic carries on to versitygw's recover middleware.
 func (m requestMetrics) countUnsent(c fiber.Ctx) (err error) {
 	defer func() {
 		r := recover()
@@ -121,7 +125,11 @@ func (m requestMetrics) countUnsent(c fiber.Ctx) (err error) {
 			return
 		}
 		if c.RequestCtx().UserValue(sentKey{}) == nil {
-			m.count(c, unknownAction, "5xx")
+			if r != nil {
+				m.countPanic(c)
+			} else {
+				m.count(c, unknownAction, "5xx", err)
+			}
 		}
 		if r != nil {
 			panic(r)
@@ -130,11 +138,29 @@ func (m requestMetrics) countUnsent(c fiber.Ctx) (err error) {
 	return c.Next()
 }
 
-// count adds one request to the counter.
-func (m requestMetrics) count(ctx fiber.Ctx, action, class string) {
+// count adds one request to the counter. A 5xx carries the reason err
+// failed it; no other class has a reason attribute.
+func (m requestMetrics) count(ctx fiber.Ctx, action, class string, err error) {
+	if class != "5xx" {
+		m.requests.Add(ctx.Context(), 1, metric.WithAttributes(
+			attribute.String("action", action),
+			attribute.String("status_class", class),
+		))
+		return
+	}
+	m.add5xx(ctx, action, failureReason(err))
+}
+
+// countPanic counts a request whose handler panicked before Send.
+func (m requestMetrics) countPanic(ctx fiber.Ctx) {
+	m.add5xx(ctx, unknownAction, reasonPanic)
+}
+
+func (m requestMetrics) add5xx(ctx fiber.Ctx, action, reason string) {
 	m.requests.Add(ctx.Context(), 1, metric.WithAttributes(
 		attribute.String("action", action),
-		attribute.String("status_class", class),
+		attribute.String("status_class", "5xx"),
+		attribute.String("reason", reason),
 	))
 }
 
@@ -176,4 +202,42 @@ func statusClass(err error, status int) string {
 	default:
 		return "5xx"
 	}
+}
+
+// The reasons of a 5xx that no cause tag names.
+const (
+	reasonPostgres = "postgres"
+	reasonCanceled = "canceled"
+	reasonTimeout  = "timeout"
+	reasonPanic    = "panic"
+	reasonOther    = "other"
+)
+
+// failureReason is the reason label of a request that ended in a 5xx: the S3
+// error code of a server error from the S3 error table (SlowDown,
+// ServiceUnavailable, ...); the step a cause tag names (blob_allocate,
+// blob_put, blob_accept, forge_read); postgres for an error from Postgres or
+// from connecting to it; canceled or timeout for a context's end; and other
+// for the rest. Every value comes from a fixed set, so the label adds a
+// handful of series per action.
+func failureReason(err error) string {
+	var s3e s3err.S3Error
+	if errors.As(err, &s3e) {
+		return s3e.BaseError().Code
+	}
+	if c, ok := cause.Of(err); ok {
+		return string(c)
+	}
+	var pgErr *pgconn.PgError
+	var connectErr *pgconn.ConnectError
+	if errors.As(err, &pgErr) || errors.As(err, &connectErr) {
+		return reasonPostgres
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return reasonCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return reasonTimeout
+	}
+	return reasonOther
 }
