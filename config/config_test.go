@@ -541,3 +541,16 @@ func TestValidate_SchemeSetting(t *testing.T) {
 		})
 	}
 }
+
+// Commits batch only when batch_commits is set.
+func TestBatchCommitsIsOffUnlessSet(t *testing.T) {
+	c := validConfig(t)
+	sc, err := c.ServerConfig()
+	require.NoError(t, err, "ServerConfig")
+	require.False(t, sc.BatchCommits, "BatchCommits by default")
+
+	c.BatchCommits = true
+	sc, err = c.ServerConfig()
+	require.NoError(t, err, "ServerConfig")
+	require.True(t, sc.BatchCommits, "BatchCommits when batch_commits is set")
+}

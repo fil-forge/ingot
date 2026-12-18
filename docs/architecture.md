@@ -400,10 +400,10 @@ cannot name what to remove.
 The layers above are static structure; here is how requests flow through them. Every change to a
 bucket runs as a task on `queue-bucket`, whose subject is the bucket's space, placed on the instance
 that holds the bucket's catalog log, so one change to a bucket runs at a time. An object write is a
-`queue-bucket.commit` run in its request, in its turn. Batching a bucket's commits is built and
-switched off (`bucketqueue.Deps.BatchCommits`): in production a commit's time goes mostly to applying
-its changes, which a batch still does once per commit, so batches saved little and each request
-waited for the whole of its batch. With it on, an object write is a
+`queue-bucket.commit` run in its request, in its turn. Batching a bucket's commits is a setting,
+`batch_commits`, off by default. It pays when a commit's time is mostly its append, which a batch
+shares, and costs when it is mostly applying its changes, which a batch still does once per commit.
+With it on, an object write to a busy bucket is a
 `queue-bucket.commit-batch` the request queues and waits for: a worker lands the bucket's queued
 commits together, up to 64 in one transaction (one fsynced append, one root advance), applying them
 in the order queued and giving each its own result. A commit that fails leaves the transaction as it

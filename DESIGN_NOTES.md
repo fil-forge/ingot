@@ -47,8 +47,8 @@ digest code (the hash function, before the digest is known); a request
 fails otherwise. A failed PUT fails the request, and its allocation is
 aborted, so the client retries. Only then does the commit run, as a
 `queue-bucket.commit` in the request, in its turn on the bucket's subject.
-Batching commits is built and switched off (`bucketqueue.Deps.BatchCommits`),
-since in production it made commits slower. With it on the commit runs as a
+Batching commits is a setting, `batch_commits`, off by default. With it on,
+a commit that finds its bucket busy runs as a
 `queue-bucket.commit-batch` task on the bucket's subject (its space DID),
 which the request queues and waits for, placed on the instance that holds
 the bucket's catalog log, so one change to a bucket runs at a time. A worker

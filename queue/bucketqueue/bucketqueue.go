@@ -26,6 +26,9 @@ import (
 
 	"github.com/fil-forge/ucantone/did"
 	"github.com/ipfs/go-cid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/blockstore"
@@ -84,13 +87,14 @@ type Deps struct {
 	// for the default.
 	BlobList msbucket.BlobListSizes
 	// BatchCommits queues a commit that finds its bucket busy for a worker
-	// to land with the bucket's other queued commits (Commit). It is off in
-	// every deployment: a commit's cost in production is mostly the applying
-	// of its changes, which a batch does once per commit and in turn, so a
-	// batch saved little and made each request wait for all of it. The
-	// worker stays registered either way, to land commits an instance that
-	// batched left queued.
+	// to land with the bucket's other queued commits (Commit). It pays when
+	// a commit's time is mostly its append, which a batch shares, and costs
+	// when it is mostly the applying of its changes, which a batch does once
+	// per commit and in turn. The worker is registered either way, to land
+	// commits an instance that batched left queued.
 	BatchCommits bool
+	// Meter reports ingot.bucket.commit.duration. Optional.
+	Meter metric.Meter
 	// ShipRetryFirst is the first wait before a ship that could not be
 	// queued is queued again; zero for a second.
 	ShipRetryFirst time.Duration
@@ -124,6 +128,7 @@ type Queue struct {
 	releaseGrace   time.Duration
 	blobList       msbucket.BlobListSizes
 	batchCommits   bool
+	commitDuration metric.Float64Histogram
 	logger         *zap.Logger
 	ships          ships
 	commits        inFlight
@@ -179,6 +184,7 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		releaseGrace:   d.ReleaseGrace,
 		blobList:       d.BlobList,
 		batchCommits:   d.BatchCommits,
+		commitDuration: newCommitDuration(d.Meter, d.Logger),
 		logger:         d.Logger,
 		ships:          ships{retryFirst: d.ShipRetryFirst, retryMax: d.ShipRetryMax},
 	}
@@ -257,6 +263,12 @@ const commitBatchLimit = 64
 // (taskrunner.ErrExpired). If ctx ends first the commit is cancelled, unless a
 // worker has started it, when it may still land.
 func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, changes ...KeyChange) (_ Outcome, err error) {
+	// The time a request spends on its commit, its wait for the bucket
+	// included, measured the same whichever way the commit runs.
+	start, path := time.Now(), commitInRequest
+	defer func() {
+		q.commitDuration.Record(context.WithoutCancel(ctx), time.Since(start).Seconds(), path)
+	}()
 	if !q.batchCommits {
 		return q.commitWith(ctx, q.runner, st, auth, changes...)
 	}
@@ -265,6 +277,7 @@ func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, 
 	if alone || !batches(changes) {
 		return q.commitWith(ctx, q.runner, st, auth, changes...)
 	}
+	path = commitInBatch
 	// The span covers the commit's wait for its turn as well as its run.
 	ctx, span := tracing.Start(ctx, "bucket.commit")
 	defer func() { tracing.End(span, err) }()
@@ -294,6 +307,35 @@ func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, 
 		return Outcome{}, err
 	}
 	return decodeCommit(ctx, out)
+}
+
+// The ways a request's commit runs, as ingot.bucket.commit.duration's path.
+var (
+	commitInRequest = metric.WithAttributes(attribute.String("path", "request"))
+	commitInBatch   = metric.WithAttributes(attribute.String("path", "batch"))
+)
+
+// commitDurationBounds are the upper bounds, in seconds, of
+// ingot.bucket.commit.duration: a commit on an idle bucket takes tens of
+// milliseconds to about a second, and one that waits behind others many.
+var commitDurationBounds = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}
+
+// newCommitDuration returns the commit histogram on meter, or one that
+// records nothing when meter is nil or refuses it.
+func newCommitDuration(meter metric.Meter, logger *zap.Logger) metric.Float64Histogram {
+	if meter == nil {
+		return noop.Float64Histogram{}
+	}
+	h, err := meter.Float64Histogram("ingot.bucket.commit.duration", metric.WithUnit("s"),
+		metric.WithDescription("Time a request spends on its commit to a bucket, from asking until it has landed or failed, its wait for the bucket's turn included"),
+		metric.WithExplicitBucketBoundaries(commitDurationBounds...))
+	if err != nil {
+		if logger != nil {
+			logger.Warn("commit duration metric not created", zap.Error(err))
+		}
+		return noop.Float64Histogram{}
+	}
+	return h
 }
 
 // abandon cancels a queued commit whose request has stopped waiting for it.

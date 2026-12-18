@@ -60,8 +60,8 @@ import (
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
-// batchCommits is whether a backend's commits batch (bucketqueue.Deps.
-// BatchCommits). It is off, and only tests of the batch worker set it.
+// batchCommits makes every backend's commits batch, whatever its
+// Deps.BatchCommits. Only this package's tests set it.
 var batchCommits = false
 
 // Backend implements versitygw's backend.Backend directly over the
@@ -239,6 +239,12 @@ type Deps struct {
 	// before construction; tests use zero so releases run as soon as they are
 	// queued).
 	ReleaseGrace time.Duration
+	// BatchCommits lands the commits queued on a busy bucket together
+	// (bucketqueue.Deps.BatchCommits).
+	BatchCommits bool
+	// CommitMeter reports each commit's time, its wait included
+	// (bucketqueue.Deps.Meter). Optional.
+	CommitMeter metric.Meter
 	// MultipartSessionTTL bounds a multipart upload: an open one is aborted
 	// this long after its creation, and a completed one kept this long after
 	// its Complete. Zero means 7 days; negative, never.
@@ -444,7 +450,8 @@ func New(d Deps) (*Backend, error) {
 			Blobs:        b.blobs,
 			Stripes:      b.stripes,
 			ReleaseGrace: d.ReleaseGrace,
-			BatchCommits: batchCommits,
+			BatchCommits: d.BatchCommits || batchCommits,
+			Meter:        d.CommitMeter,
 			Logger:       logger,
 		}
 		// Whatever StripeK is: rows written while the region coded name
