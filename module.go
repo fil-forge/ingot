@@ -287,7 +287,8 @@ func provideTokenStore(cfg config.Config) (tokenstore.Store, error) {
 
 // provideForgeClient builds the edge-client to the upload service (sprue):
 // the agent identity issues invocations, the token store supplies proofs.
-// Invocations and receipt polls go through the tracing HTTP client.
+// Invocations and receipt polls go through the tracing HTTP client, which
+// gives each invocation a body it can resend (forgeclient.ReplayableBody).
 func provideForgeClient(cfg config.Config, id identity.Identity, store tokenstore.Store, logger *zap.Logger) (*forgeclient.Client, error) {
 	sprueURL, err := url.Parse(cfg.UploadServiceURL)
 	if err != nil {
@@ -304,7 +305,7 @@ func provideForgeClient(cfg config.Config, id identity.Identity, store tokenstor
 			return nil, fmt.Errorf("ingot: parse upload_receipts_url: %w", err)
 		}
 	}
-	httpClient := tracing.NewHTTPClient()
+	httpClient := tracing.NewHTTPClientWithTransport(forgeclient.ReplayableBody(http.DefaultTransport))
 	return forgeclient.New(id, sprueDID, *sprueURL,
 		forgeclient.WithTokenStore(store),
 		forgeclient.WithLogger(logger),

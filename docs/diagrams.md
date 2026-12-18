@@ -463,7 +463,7 @@ sequenceDiagram
             loop one location at a time, each once, until the range is read
                 LY->>P: content/retrieve (UCAN, audience = the commitment's provider,<br/>proofs from reqscope.ProofStore#59;<br/>from the byte reached, narrowed to the ciphertext span for an encrypted blob)
                 P-->>LY: ranged bytes, length-checked
-                opt no answer, broken off, stalled (5s first byte, 15s after), NotAllocated or InternalServerError
+                opt no answer (or a proxy's 5xx without UCAN), broken off, stalled (5s first byte, 15s after), NotAllocated or InternalServerError
                     Note over LY: next location from the byte reached#59; the node is remembered<br/>for the request unless NotAllocated#59; any other error fails the read
                 end
             end

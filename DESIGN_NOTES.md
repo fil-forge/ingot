@@ -90,7 +90,8 @@ A coded stripe is read from its data pieces, opened in parallel
 locations once, carrying on from the byte reached, and skips nodes the
 request saw fail (see "the read tier" below). When it gives up on a piece
 (`blockstore.ErrNoLocationAnswered`: every location failed by not
-answering, stalling, or answering `NotAllocated` or `InternalServerError`;
+answering (a proxy's 5xx with no UCAN container counts), stalling, or
+answering `NotAllocated` or `InternalServerError`;
 or the piece has no location) the rest of the stripe is read from k of the
 pieces left, data before parity, and decoded, without asking the failed
 piece again. Any other error fails the read with that error: it would be
@@ -777,7 +778,9 @@ checks run once; then it shuffles the digest's locations, so the reads of a
 stripe of copies spread over its nodes, and reads from one at a time, each
 tried once. A location that fails in one of four ways is left for the next,
 and the read carries on there from the byte it reached: the node did not
-answer or broke off, kept the read waiting (`read_first_byte_timeout`, 5s,
+answer or broke off (or a proxy in front of it answered a 5xx with no UCAN
+container, as Caddy does while Piri restarts; the error,
+`blockstore.AnswerError`, keeps the status), kept the read waiting (`read_first_byte_timeout`, 5s,
 for the answer and first byte, `read_stall_timeout`, 15s, for each read
 after, counting only time spent waiting on the node), or answered
 `NotAllocated` or `InternalServerError`. Any other error fails the read at

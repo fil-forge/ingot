@@ -77,10 +77,16 @@ func (w *bodyWriter) WriteSizedBlob(ctx context.Context, r io.Reader, n int64) (
 	got, err := io.Copy(io.MultiWriter(pw, hasher, local), body)
 	if err != nil {
 		pw.CloseWithError(err)
-		<-putDone
+		putErr := <-putDone
 		local.discard()
 		// The request may have ended with the body; the abort should not.
 		w.abandon(context.WithoutCancel(ctx), sb)
+		// net/http closes a failed PUT's body before PutBlob returns, so the
+		// copy can fail on the closed pipe first and hide the PUT's own
+		// error, a provider's 502 among them.
+		if putErr != nil && errors.Is(err, io.ErrClosedPipe) {
+			return nil, fmt.Errorf("s3frontend: put blob: %w", putErr)
+		}
 		return nil, fmt.Errorf("s3frontend: stream blob: %w", err)
 	}
 	pw.Close()

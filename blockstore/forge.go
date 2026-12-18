@@ -20,6 +20,7 @@ import (
 	"github.com/fil-forge/libforge/ucan/retrieval"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/execution"
+	"github.com/fil-forge/ucantone/transport"
 	"github.com/fil-forge/ucantone/ucan"
 	"github.com/fil-forge/ucantone/ucan/delegation"
 	"github.com/fil-forge/ucantone/ucan/invocation"
@@ -304,6 +305,7 @@ func (f *Forge) retrieveAt(ctx context.Context, auth retrievalAuthority, loc loc
 	if err != nil {
 		return nil, fmt.Errorf("forge: build retrieval client: %w", err)
 	}
+	rclient.Codec = answerCodec{rclient.Codec}
 
 	_, _, meta, err := ucanexec.Execute[*contentcmds.RetrieveOK](
 		ctx, rclient, inv,
@@ -399,4 +401,34 @@ func newAuthorizeRetrieval(signer ucan.Issuer, indexerDID did.DID) locator.Autho
 		}
 		return dlgs, nil
 	}
+}
+
+// AnswerError is an answer from a node's URL that carries no UCAN container:
+// a proxy in front of the node answering for it, such as Caddy's 502 while
+// Piri restarts.
+type AnswerError struct {
+	StatusCode  int
+	ContentType string
+}
+
+func (e *AnswerError) Error() string {
+	return fmt.Sprintf("forge: node answered HTTP %d (content type %q) with no UCAN container", e.StatusCode, e.ContentType)
+}
+
+// answerCodec is the retrieval codec, except that an answer with no UCAN
+// container fails with an AnswerError, which keeps its status, and has its
+// body closed, which the retrieval codec leaves open.
+type answerCodec struct {
+	transport.OutboundCodec[*http.Request, *http.Response]
+}
+
+func (c answerCodec) Decode(res *http.Response) (ucan.Container, error) {
+	if res.Header.Get(retrieval.HTTPHeaderName) == "" {
+		if res.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4<<10))
+			_ = res.Body.Close()
+		}
+		return nil, &AnswerError{StatusCode: res.StatusCode, ContentType: res.Header.Get("Content-Type")}
+	}
+	return c.OutboundCodec.Decode(res)
 }
