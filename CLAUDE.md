@@ -109,6 +109,12 @@ Internal:
   `footprint` (the `ingot` schema's tables, the WAL position, `data_dir`'s
   entries, and the release queue's timings and backlog, as JSON); those two
   are left out of the help unless `INGOT_DEV_COMMANDS` is true;
+  `usage backfill` (adds to each bucket's object and byte totals what it
+  held before they counted it: snapshots every bucket's root, totals and
+  open parts in one statement into a temporary table, walks each catalog at
+  its root with `s3frontend.CountVersions`, reading retired segments from
+  Forge with an access key from the environment, and adds the difference;
+  dry run without `--apply`, and a second run adds nothing);
   `deps.go` (agent identity from the PEM key + optional did:web, pgx pool).
 - **`cmd/ingot-preload/`** + **`internal/preload`** — a separate binary, a
   plain S3 client that loads a gateway's catalog to estate scale for
@@ -529,7 +535,7 @@ forge-mode daemon. Two tiers:
     (`forge_catalog_usage`), the read-after-eviction network tier and the
     local blob budget sweeper (`forge_eviction`), a real `aws s3 cp`
     multipart round trip from the official CLI image (`forge_awscli`), and
-    encryption, authorization, object counts, stored bytes, bucket deletes and the
+    encryption, authorization, object counts, stored bytes and their backfill, bucket deletes and the
     Complete keepalive in the other `forge_*_test.go` files.
   - **`forge_s3compat_test.go`** — the S3 compatibility corpus behind
     `make s3compat` (skips unless `INGOT_S3COMPAT` is set).
