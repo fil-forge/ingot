@@ -3,6 +3,7 @@ package blockstore_test
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -256,4 +257,86 @@ func TestOpStagingTruncateDropsLaterBlocks(t *testing.T) {
 	require.Len(t, appended.Blocks, 2, "blocks appended")
 	require.Equal(t, kept.Cid(), appended.Blocks[0].Cid())
 	require.Equal(t, later.Cid(), appended.Blocks[1].Cid())
+}
+
+// countingLog counts the block reads that reach the log.
+type countingLog struct {
+	blockstore.Log
+	gets atomic.Int64
+}
+
+func (l *countingLog) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
+	l.gets.Add(1)
+	return l.Log.Get(ctx, c)
+}
+
+func newCountingLog(t *testing.T) *countingLog {
+	t.Helper()
+	log, err := logstore.Open(context.Background(), logstore.Config{
+		Dir:     t.TempDir(),
+		Meta:    newFakeMeta(),
+		Catalog: logstore.PlaneConfig{SealBytes: 1 << 30, SealAge: time.Hour, Ship: true, Flush: nopFlush, Retain: 6},
+		Logger:  zaptest.NewLogger(t),
+	})
+	require.NoError(t, err, "logstore Open")
+	t.Cleanup(func() { _ = log.Close(context.Background()) })
+	return &countingLog{Log: log}
+}
+
+// A catalog block a commit appends is cached as it lands, so the next commit
+// reads it, the new root among them, without going to the log.
+func TestABlockACommitAppendsIsReadFromMemory(t *testing.T) {
+	ctx := context.Background()
+	log := newCountingLog(t)
+	bs := blockstore.NewLayered(nil, log, blockstore.NewCached(noopBase{}, 1<<20))
+
+	stage := blockstore.NewOpStaging(bs, log, "alpha", did.Undef)
+	blk := makeBlock(t, []byte("a tree node"))
+	require.NoError(t, stage.Put(ctx, blk), "stage.Put")
+	_, err := stage.Commit(ctx, makeRoot(t, "alpha"))
+	require.NoError(t, err, "Commit")
+
+	got, err := bs.GetBlock(ctx, did.Undef, blk.Cid())
+	require.NoError(t, err, "GetBlock")
+	require.Equal(t, blk.RawData(), got.RawData(), "the block read back")
+	require.Zero(t, log.gets.Load(), "reads of the appended block that reached the log")
+}
+
+// A catalog block the cache does not hold is read from the log once, and
+// from memory after that.
+func TestABlockReadFromTheLogIsReadFromItOnce(t *testing.T) {
+	ctx := context.Background()
+	log := newCountingLog(t)
+	// The block is appended through a store with no cache, as one written
+	// before the process started is.
+	stage := blockstore.NewOpStaging(blockstore.NewLayered(nil, log, noopBase{}), log, "alpha", did.Undef)
+	blk := makeBlock(t, []byte("an older tree node"))
+	require.NoError(t, stage.Put(ctx, blk), "stage.Put")
+	_, err := stage.Commit(ctx, makeRoot(t, "alpha"))
+	require.NoError(t, err, "Commit")
+
+	bs := blockstore.NewLayered(nil, log, blockstore.NewCached(noopBase{}, 1<<20))
+	for i := range 3 {
+		got, err := bs.GetBlock(ctx, did.Undef, blk.Cid())
+		require.NoError(t, err, "GetBlock %d", i)
+		require.Equal(t, blk.RawData(), got.RawData(), "the block read back, read %d", i)
+	}
+	require.EqualValues(t, 1, log.gets.Load(), "reads of the block that reached the log")
+}
+
+// With no cache configured, every read of a logged block goes to the log.
+func TestWithoutACacheEveryReadGoesToTheLog(t *testing.T) {
+	ctx := context.Background()
+	log := newCountingLog(t)
+	bs := blockstore.NewLayered(nil, log, blockstore.NewCached(noopBase{}, 0))
+	stage := blockstore.NewOpStaging(bs, log, "alpha", did.Undef)
+	blk := makeBlock(t, []byte("a tree node"))
+	require.NoError(t, stage.Put(ctx, blk), "stage.Put")
+	_, err := stage.Commit(ctx, makeRoot(t, "alpha"))
+	require.NoError(t, err, "Commit")
+	for i := range 2 {
+		_, err := bs.GetBlock(ctx, did.Undef, blk.Cid())
+		require.NoError(t, err, "GetBlock %d", i)
+	}
+	require.EqualValues(t, 2, log.gets.Load(), "reads that reached the log")
 }
