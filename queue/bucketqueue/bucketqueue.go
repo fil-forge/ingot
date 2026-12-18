@@ -397,7 +397,7 @@ func (q *Queue) runCommit(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 	if tx.State().Closing {
 		return nil, ErrBucketClosing
 	}
-	res, err := q.applyChanges(ctx, &commitScope{tx: tx, args: &args})
+	res, err := q.applyAlone(ctx, &commitScope{tx: tx, args: &args})
 	if err != nil {
 		return nil, err
 	}
@@ -411,6 +411,15 @@ func (q *Queue) runCommit(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 		return nil, err
 	}
 	return encodeResult(res)
+}
+
+// applyAlone applies the changes of a commit that runs alone, under a span
+// named as a batched commit's is (applyTask), so the time a commit spends
+// applying its changes reads the same on either path, apart from its append.
+func (q *Queue) applyAlone(ctx context.Context, sc *commitScope) (_ BucketCommitResult, err error) {
+	ctx, span := tracing.Start(ctx, "bucket.commit.apply")
+	defer func() { tracing.End(span, err) }()
+	return q.applyChanges(ctx, sc)
 }
 
 // applyChanges applies sc's commit's changes to its transaction in turn. A
