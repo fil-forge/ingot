@@ -46,6 +46,9 @@ Bucket encryption). The upload service must be able to add a blob by
 digest code (the hash function, before the digest is known); a request
 fails otherwise. A failed PUT fails the request, and its allocation is
 aborted, so the client retries. Only then does the commit run, as a
+`queue-bucket.commit` in the request, in its turn on the bucket's subject.
+Batching commits is built and switched off (`bucketqueue.Deps.BatchCommits`),
+since in production it made commits slower. With it on the commit runs as a
 `queue-bucket.commit-batch` task on the bucket's subject (its space DID),
 which the request queues and waits for, placed on the instance that holds
 the bucket's catalog log, so one change to a bucket runs at a time. A worker

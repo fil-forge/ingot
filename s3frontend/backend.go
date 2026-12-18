@@ -60,6 +60,10 @@ import (
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
+// batchCommits is whether a backend's commits batch (bucketqueue.Deps.
+// BatchCommits). It is off, and only tests of the batch worker set it.
+var batchCommits = false
+
 // Backend implements versitygw's backend.Backend directly over the
 // ingot domain primitives. The embedded BackendUnsupported supplies
 // ErrNotImplemented defaults for every operation; we override only
@@ -440,6 +444,7 @@ func New(d Deps) (*Backend, error) {
 			Blobs:        b.blobs,
 			Stripes:      b.stripes,
 			ReleaseGrace: d.ReleaseGrace,
+			BatchCommits: batchCommits,
 			Logger:       logger,
 		}
 		// Whatever StripeK is: rows written while the region coded name
