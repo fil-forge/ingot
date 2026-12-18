@@ -49,10 +49,10 @@ func TestTaskQueuesGiveTheBucketQueueItsWorkerCount(t *testing.T) {
 	require.FailNow(t, "no bucket queue")
 }
 
-func TestTaskQueuesGiveTheBucketQueueTwoWorkersWhenTheConfigLeavesItUnset(t *testing.T) {
+func TestTaskQueuesGiveTheBucketQueueTheDefaultWorkersWhenTheConfigLeavesItUnset(t *testing.T) {
 	for _, q := range taskQueues(config.Config{}) {
 		if q.Name == bucketqueue.Name {
-			require.Equal(t, 2, q.Workers, "bucket queue workers")
+			require.Equal(t, config.DefaultBucketWorkers, q.Workers, "bucket queue workers")
 			return
 		}
 	}

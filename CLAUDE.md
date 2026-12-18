@@ -272,7 +272,7 @@ Internal:
   a task a request queues runs with later); captures the per-space
   ship authority (1h TTL) from in-request writes: `shipProofs` from body
   uploads (also the background releases' and aborts' fallback), and
-  `commitProofs` from every `queue-bucket.commit` append (`CaptureShipAuthority`), which
+  `commitProofs` from every request that queues a commit (`CaptureShipAuthority`), which
   the ship prefers. Both take only stores `reqscope.BorrowableProofStore`
   returns, and their chains skip revoked delegations.
 - **`usage/`** — the usage counts only the gateway knows, reported to hilt:
@@ -303,7 +303,7 @@ Internal:
   access-key TTL caches of hilt-issued delegations that the uploader and the
   network read tier consume via `internal/reqscope`. `KeyProofs` also
   remembers every revoked CID for 48h past its last sighting; a response
-  carrying one is authorized but not cached. `AuthorizeSigned` authorizes a
+  carrying one is not cached and its request is refused with SlowDown, for the client to send again. `AuthorizeSigned` authorizes a
   request signed in process (the catalog walk's Forge reads) into a store of
   its own.
 - **`forgeclient/`** — carried-from-guppy sprue edge client: `/blob/add`
