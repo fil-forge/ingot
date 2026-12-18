@@ -648,9 +648,13 @@ func TestForgeMultipartExpiryShred(t *testing.T) {
 		require.False(t, time.Now().After(deadline), "session or enc-params rows survived %s past the 30s TTL — the sweeper did not shred", time.Since(deadline.Add(-3*time.Minute)))
 		time.Sleep(5 * time.Second)
 	}
+	// The sweep removes the session and the key rows itself. The blobs'
+	// intent and park rows go with their releases, which it queues, so they
+	// can outlast the session by a moment.
 	for _, tbl := range []string{"ingot.upload_intents", "ingot.blob_parks"} {
-		n := countRowsForDigests(t, ctx, s, tbl, "digest", digests)
-		require.Zero(t, n, "%d %s rows survived the expiry sweep", n, tbl)
+		require.Eventually(t, func() bool {
+			return countRowsForDigests(t, ctx, s, tbl, "digest", digests) == 0
+		}, time.Minute, 2*time.Second, "%s rows survived the expiry sweep", tbl)
 	}
 	t.Logf("expiry sweep shredded %d part-blob key rows and the session", len(digests))
 }
