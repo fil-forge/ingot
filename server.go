@@ -291,6 +291,8 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 		TenantKeys:   tenantKeySource(cfg, deps.TenantKeys),
 		Claims:       deps.Claims,
 		ReleaseGrace: cfg.ReleaseGrace,
+		BatchCommits: cfg.BatchCommits,
+		CommitMeter:  otel.Meter("github.com/fil-forge/ingot/queue/bucketqueue"),
 
 		MultipartSessionTTL: cfg.MultipartSessionTTL,
 

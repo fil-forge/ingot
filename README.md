@@ -249,6 +249,7 @@ and fsynced:
 | Metric | Meaning |
 | -- | -- |
 | `ingot.catalog.append.duration` | Time to write one batch of catalog blocks to its bucket's log and fsync it, after the wait for the log's lock. Bounds run from 0.5 ms to 10 s. It rises when the drive holding the segments is busy |
+| `ingot.bucket.commit.duration` | Time a request spends on its commit to a bucket, from asking until it has landed or failed, with its wait for the bucket's turn. `path` is `request` for a commit run in its request and `batch` for one a worker landed with others (`batch_commits`). Bounds run from 10 ms to 60 s. |
 
 Multipart uploads' parts are accepted while the client uploads them, each
 blob by a `queue-space-shard.accept` task and each stripe of a part stored

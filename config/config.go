@@ -165,6 +165,14 @@ type Config struct {
 	// immediately.
 	ReleaseGrace string `mapstructure:"release_grace" yaml:"release_grace"`
 
+	// BatchCommits lands the commits queued on a busy bucket together, in
+	// one append to its catalog log and one set of writes. A commit that
+	// finds its bucket idle still runs in its own request. Off by default.
+	// It pays when a commit's time is mostly its append and commits queue
+	// behind each other; ingot.bucket.commit.duration shows a commit's time
+	// with its wait, either way.
+	BatchCommits bool `mapstructure:"batch_commits" yaml:"batch_commits"`
+
 	// UsageReportInterval is how often the gateway reports its usage counts
 	// to the auth service (Go duration string): the bytes of object data
 	// GetObject sent to clients from each bucket in each hour. A report
@@ -377,6 +385,7 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 		MultipartSessionTTL:        mpTTL,
 		CompleteMultipartKeepalive: mpKeepalive,
 		ReleaseGrace:               releaseGrace,
+		BatchCommits:               c.BatchCommits,
 		UsageReportInterval:        usageReportInterval,
 
 		LocalBlobMaxBytes:  c.LocalBlobMaxBytes,

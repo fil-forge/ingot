@@ -78,6 +78,10 @@ type ServerConfig struct {
 	// means releases are due immediately.
 	ReleaseGrace time.Duration
 
+	// BatchCommits lands the commits queued on a busy bucket together
+	// (Config.BatchCommits).
+	BatchCommits bool
+
 	// UsageReportInterval is how often usage counts are reported to the auth
 	// service. Config.ServerConfig() applies the 10m default; zero here
 	// takes it too.
