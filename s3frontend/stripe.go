@@ -46,11 +46,11 @@ const (
 // stripeChunkLimit is the most plaintext one stripe holds: k blobs' worth,
 // less a cell for each, because a stripe's first data pieces can be up to a
 // cell longer than its last and must still fit a node's blob ceiling.
-func stripeChunkLimit(k int, maxBlobSize int64) int64 {
+func stripeChunkLimit(k int, maxBlobSize int64, cellCap uint64) int64 {
 	if maxBlobSize <= 0 {
 		maxBlobSize = msbucket.DefaultMaxBlobSize
 	}
-	return int64(k) * (maxBlobSize - min(erasure.DefaultCellCap, maxBlobSize/2))
+	return int64(k) * (maxBlobSize - min(int64(cellCap), maxBlobSize/2))
 }
 
 // writtenStripe is a stripe whose pieces were sent and not yet concluded.
@@ -84,7 +84,7 @@ func (w *bodyWriter) writeStripe(ctx context.Context, r io.Reader, n int64) (_ m
 	var layout erasure.Layout
 	if n >= stripeMinCoded {
 		k, m := uint64(w.stripeK), uint64(w.stripeM)
-		cell := erasure.CellSize(stored, w.stripeK, erasure.DefaultCellCap)
+		cell := erasure.CellSize(stored, w.stripeK, w.stripeCellCap)
 		if layout, err = erasure.NewLayout(stored, k, m, cell); err != nil {
 			return nil, fmt.Errorf("s3frontend: stripe layout: %w", err)
 		}

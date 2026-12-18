@@ -80,7 +80,8 @@ A write splits into two paths:
   With the scheme setting set (`stripe_k` and `stripe_m`, off by default) the
   region codes: a PutObject or CopyObject body and each multipart part is
   stored as erasure coding stripes through `/stripe/add`, each stripe chunk of 5 MiB or more coded
-  into `stripe_k` data pieces and `stripe_m` parity pieces and a smaller one
+  into `stripe_k` data pieces and `stripe_m` parity pieces, in cells of at
+  most `stripe_cell_cap` bytes (1 MiB by default), and a smaller one
   stored as three full copies, and released with `/stripe/remove`. A GET
   reads such a body from each stripe's data pieces, or from one copy, and
   reads around a piece that fails, or that sends wrong bytes, from the

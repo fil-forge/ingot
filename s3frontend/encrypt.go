@@ -76,9 +76,10 @@ type bodyWriter struct {
 	stream uploader.StreamingBodyUploader
 	// stripes, when set, stores each piece as a stripe instead of a blob
 	// (writeStripe), coded with stripeK data pieces and stripeM parity
-	// pieces when it is long enough.
+	// pieces when it is long enough, in cells of at most stripeCellCap.
 	stripes          uploader.StripeUploader
 	stripeK, stripeM int
+	stripeCellCap    uint64
 	logger           *zap.Logger
 	// cache, when set, takes a copy of each blob as it streams, which the
 	// write adopts once the provider holds the blob; nil keeps none.

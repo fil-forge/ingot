@@ -302,6 +302,7 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 		MaxBlobSize:         cfg.MaxBlobSize,
 		StripeK:             cfg.StripeK,
 		StripeM:             cfg.StripeM,
+		StripeCellCap:       cfg.StripeCellCap,
 		Stripes:             deps.Stripes,
 		Pieces:              deps.Pieces,
 		RehashBudget:        cfg.MultipartRehashBudget,

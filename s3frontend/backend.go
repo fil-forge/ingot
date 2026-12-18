@@ -56,6 +56,7 @@ import (
 	"github.com/fil-forge/ingot/tenantkey"
 	"github.com/fil-forge/ingot/uploader"
 	"github.com/fil-forge/ingot/usage"
+	"github.com/fil-forge/libforge/erasure"
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
@@ -154,6 +155,7 @@ type Backend struct {
 	// pieces and stripeM parity pieces; the region codes when stripeK is set.
 	stripeUploader      uploader.StripeUploader
 	stripeK, stripeM    int
+	stripeCellCap       uint64
 	allowNoneEncryption bool
 	// cors is Deps.CORS marshalled once at construction — GetBucketCors
 	// is on the per-request path, so the document is built here rather
@@ -278,8 +280,11 @@ type Deps struct {
 	// are required: Stripes adds, concludes and removes stripes, and Pieces
 	// reads a stripe's pieces, for the accept of a stripe that was parked.
 	StripeK, StripeM int
-	Stripes          uploader.StripeUploader
-	Pieces           registry.StripeStore
+	// StripeCellCap is the largest cell a coded stripe chunk is dealt out
+	// in (0 → erasure.DefaultCellCap).
+	StripeCellCap int64
+	Stripes       uploader.StripeUploader
+	Pieces        registry.StripeStore
 
 	// AllowNoneEncryption lets PutBucketEncryption set a bucket's default
 	// encryption to the non-standard "none", under which objects are stored
@@ -321,6 +326,10 @@ func New(d Deps) (*Backend, error) {
 	}
 	if (d.StripeK > 0 || d.StripeM > 0) && (d.StripeK < 1 || d.StripeM < 1 || d.Stripes == nil || d.Pieces == nil) {
 		return nil, errors.New("s3frontend: a region that codes needs both piece counts, Stripes and Pieces")
+	}
+	stripeCellCap := uint64(erasure.DefaultCellCap)
+	if d.StripeCellCap > 0 {
+		stripeCellCap = uint64(d.StripeCellCap)
 	}
 	logger := d.Logger
 	if logger == nil {
@@ -367,6 +376,7 @@ func New(d Deps) (*Backend, error) {
 		stripeUploader:      d.Stripes,
 		stripeK:             d.StripeK,
 		stripeM:             d.StripeM,
+		stripeCellCap:       stripeCellCap,
 		allowNoneEncryption: d.AllowNoneEncryption,
 		cors:                corsDoc,
 		catalogUsage:        d.CatalogUsage,

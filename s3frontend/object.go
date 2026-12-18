@@ -435,8 +435,8 @@ func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, siz
 	}
 	maxPiece := b.maxBlobSize
 	if b.stripeK > 0 {
-		enc.stripes, enc.stripeK, enc.stripeM = b.stripeUploader, b.stripeK, b.stripeM
-		maxPiece = stripeChunkLimit(b.stripeK, b.maxBlobSize)
+		enc.stripes, enc.stripeK, enc.stripeM, enc.stripeCellCap = b.stripeUploader, b.stripeK, b.stripeM, b.stripeCellCap
+		maxPiece = stripeChunkLimit(b.stripeK, b.maxBlobSize, b.stripeCellCap)
 	}
 	body, blobs, err := msbucket.SplitSizedBody(ctx, enc, r, size, maxPiece, splitOpts...)
 	switch {

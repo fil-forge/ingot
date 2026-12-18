@@ -48,6 +48,11 @@ type Config struct {
 	// and a max_blob_size of 5 MiB or more, so that a copy fits one blob.
 	StripeK int `mapstructure:"stripe_k" yaml:"stripe_k"`
 	StripeM int `mapstructure:"stripe_m" yaml:"stripe_m"`
+	// StripeCellCap is the largest cell a coded stripe chunk is dealt out in,
+	// in bytes (0 -> erasure.DefaultCellCap, 1 MiB). A larger cell keeps
+	// more reads within one piece, and the encoder holds a row of
+	// stripe_k + stripe_m cells for each upload.
+	StripeCellCap int64 `mapstructure:"stripe_cell_cap" yaml:"stripe_cell_cap"`
 
 	// MultipartRehashBudget bounds the bytes CompleteMultipartUpload re-reads
 	// to hash non-final parts that were hashed at a wrong assumed offset
@@ -351,6 +356,8 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 		MaxBlobSize: c.MaxBlobSize,
 		StripeK:     c.StripeK,
 		StripeM:     c.StripeM,
+
+		StripeCellCap: c.StripeCellCap,
 
 		RequireHybridTenantKey: c.TenantKey.RequireHybrid,
 
@@ -688,6 +695,9 @@ func (c *Config) Validate() error {
 		errs = multierr.Append(errs, fmt.Errorf("stripe_k %d and stripe_m %d: set both to at least 1 and to at most %d pieces together, or neither", c.StripeK, c.StripeM, erasure.MaxSlots))
 	case c.MaxBlobSize > 0 && c.MaxBlobSize < MinCodingMaxBlobSize:
 		errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: below the %d bytes a region that codes needs (stripe_k, stripe_m), a body under 5 MiB is stored as whole copies", c.MaxBlobSize, MinCodingMaxBlobSize))
+	}
+	if c.StripeCellCap < 0 {
+		errs = multierr.Append(errs, fmt.Errorf("stripe_cell_cap %d: must not be negative (0 means the default)", c.StripeCellCap))
 	}
 	if c.MaxBlobSize > 0 {
 		// What ships to piri is the FEE envelope, not the plaintext: per-chunk
