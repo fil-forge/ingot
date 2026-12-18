@@ -43,6 +43,15 @@ type Segment struct {
 	dir    string // the plane's subdirectory
 	logger *zap.Logger
 
+	// writeMu serializes whatever writes the segment's files or closes
+	// them: an append, the freeze of a seal, a retire. Those hold it across
+	// their I/O, an append's fsync included, and take stateMu only for the
+	// moment they change what a reader sees, so a read never waits on a
+	// write to disk. It is taken before stateMu.
+	writeMu sync.Mutex
+
+	// stateMu guards the fields below that reads use: the state, the fds,
+	// the index and the sizes.
 	stateMu sync.RWMutex
 
 	state    State
@@ -329,9 +338,12 @@ func (s *Segment) commitFresh(fresh []block.Block, positions []cars.BlockPositio
 // index. Caller must hold PlaneLog.appMu. opRoots is non-empty only for
 // the catalog plane; an empty batch with no op-roots is still valid.
 func (s *Segment) append(blocks []block.Block, opRoots []blockstore.OpRoot) error {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
+	// Only a holder of writeMu changes the state, the fds, the dedup set or
+	// the size, so they are read here without stateMu, and reads of the
+	// blocks already indexed go on through the write and the fsync below.
 	if s.state != StateOpen || s.fdRW == nil {
 		return errors.New("logstore: segment not open for append")
 	}
@@ -363,10 +375,13 @@ func (s *Segment) append(blocks []block.Block, opRoots []blockstore.OpRoot) erro
 		return fmt.Errorf("logstore: fsync seg %d: %w", s.seq, err)
 	}
 
+	// The blocks are durable: index them for readers.
+	s.stateMu.Lock()
 	s.commitFresh(fresh, positions)
 	if s.hasOps() {
 		s.opRoots = append(s.opRoots, opRoots...)
 	}
+	s.stateMu.Unlock()
 	return nil
 }
 
@@ -389,12 +404,12 @@ func (s *Segment) seal(ctx context.Context, meta Meta) error {
 		return nil
 	}
 
-	s.stateMu.Lock()
+	s.writeMu.Lock()
 	var err error
 	if s.state == StateOpen {
 		err = s.freeze()
 	}
-	s.stateMu.Unlock()
+	s.writeMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -415,7 +430,8 @@ func (s *Segment) seal(ctx context.Context, meta Meta) error {
 // freeze ends an open segment's appends: it syncs the segment's files,
 // hashes the CAR and swaps the write fd for a read-only one. Every step that
 // can fail runs before the segment changes, so a failure leaves it open, and
-// reads never lose their fd. Called with stateMu held.
+// reads never lose their fd. Called with writeMu held; it takes stateMu for
+// the swap alone.
 func (s *Segment) freeze() error {
 	syncFiles := []*os.File{s.fdRW}
 	if s.hasOps() {
@@ -432,6 +448,10 @@ func (s *Segment) freeze() error {
 	if err != nil {
 		return fmt.Errorf("logstore: open ro %s car %d: %w", s.plane, s.seq, err)
 	}
+	// Readers move from the append fd to the read-only one here, the only
+	// part of a seal they wait on: the fsync and the hash above are done.
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	// Both files are synced, so a failed close loses nothing.
 	if err := s.fdRW.Close(); err != nil {
 		s.logger.Warn("logstore: close car at seal", zap.Stringer("plane", s.plane), zap.Uint64("seq", s.seq), zap.Error(err))
@@ -462,6 +482,8 @@ func (s *Segment) markShipped(shippedAt int64) {
 // the catalog plane). Safe to call after the segment has shipped (or, for
 // a never-ship plane, never called).
 func (s *Segment) retire() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if s.retired {
@@ -496,6 +518,8 @@ func (s *Segment) retire() error {
 // files. Used to clean up a segment that lost the open-segment creation
 // race.
 func (s *Segment) retireOpen() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if s.fdRW != nil {
@@ -556,8 +580,11 @@ func (s *Segment) get(_ context.Context, c cid.Cid) (block.Block, error) {
 	return block.NewBlockWithCid(buf, c)
 }
 
-// syncAll fsyncs the given files in parallel and joins any errors.
-func syncAll(files ...*os.File) error {
+// syncAll fsyncs the given files in parallel and joins any errors. It is a
+// variable so a test can hold an fsync open.
+var syncAll = fsyncAll
+
+func fsyncAll(files ...*os.File) error {
 	var wg sync.WaitGroup
 	errs := make([]error, len(files))
 	for i, f := range files {
