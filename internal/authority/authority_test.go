@@ -153,3 +153,51 @@ func link(t *testing.T, s string) cid.Cid {
 	require.NoError(t, err)
 	return cid.NewCidV1(cid.Raw, h)
 }
+
+// TestEveryLentStoreIsReadLatestFirst: requests of two access keys wait on
+// work for one space, each lending its store. The work reads the latest lent
+// first and the other after it, so a store whose chain has gone meanwhile
+// leaves the work to the other's, and a lend that ends leaves the other lent.
+func TestEveryLentStoreIsReadLatestFirst(t *testing.T) {
+	space := testutil.RandomDID(t)
+	r := New(nil)
+	lendOf := func(s ucanlib.ProofStore) func() {
+		ctx := context.WithValue(context.Background(), reqscope.ProofStoreKey(), s)
+		return r.Lend(context.WithValue(ctx, reqscope.BorrowableKey(), true), space)
+	}
+	chain := func() []cid.Cid {
+		ctx, err := r.WithProofs(context.Background(), space)
+		require.NoError(t, err)
+		store, ok := reqscope.ProofStore(ctx)
+		if !ok {
+			return nil
+		}
+		_, links, err := store.ProofChain(ctx, did.Undef, blobcmds.Remove.Command, did.Undef)
+		require.NoError(t, err)
+		return links
+	}
+	first, second, spent := &linksStore{link(t, "first")}, &linksStore{link(t, "second")}, &linksStore{}
+
+	endFirst := lendOf(first)
+	endSecond := lendOf(second)
+	require.Equal(t, second.links(), chain(), "the latest lent store is read first")
+	endSpent := lendOf(spent)
+	require.Equal(t, second.links(), chain(), "a store with no chain leaves the work to the one lent before it")
+	endSecond()
+	require.Equal(t, first.links(), chain(), "a lend that ended left another's store lent")
+	endSpent()
+	endFirst()
+	require.Nil(t, chain(), "the stores stayed lent after their lends ended")
+}
+
+// linksStore is a comparable store holding a chain of at most one link.
+type linksStore struct{ link cid.Cid }
+
+func (s *linksStore) links() []cid.Cid { return []cid.Cid{s.link} }
+
+func (s *linksStore) ProofChain(context.Context, did.DID, ucan.Command, did.DID) ([]ucan.Delegation, []cid.Cid, error) {
+	if !s.link.Defined() {
+		return nil, nil, nil
+	}
+	return make([]ucan.Delegation, 1), s.links(), nil
+}

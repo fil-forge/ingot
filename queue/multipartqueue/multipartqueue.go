@@ -28,7 +28,9 @@ import (
 	"github.com/fil-forge/ingot/blockstore"
 	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/queue/bucketqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/taskrunner"
 )
@@ -90,6 +92,9 @@ type Deps struct {
 	Intents registry.IntentStore
 	// Parks says whether a part's blob is still waiting for its accept.
 	Parks registry.ParkStore
+	// Pieces says whether a part's stripe is. It is needed only in a region
+	// that codes.
+	Pieces registry.StripeStore
 	// Read reads the buckets' catalogs, for a conditional Complete's check
 	// of the key's current version.
 	Read blockstore.ReadStore
@@ -101,6 +106,9 @@ type Deps struct {
 	Buckets *bucketqueue.Queue
 	// Blobs accepts the parts' blobs, and releases them.
 	Blobs *spaceshardqueue.Queue
+	// Stripes accepts the stripes of the parts stored as stripes, and
+	// releases them.
+	Stripes *spacestripequeue.Queue
 	// Capture captures a request's authority in space for the tasks a change
 	// queues, which run after the request has gone.
 	Capture func(ctx context.Context, space did.DID) bucketqueue.Authority
@@ -144,8 +152,9 @@ type Limits struct {
 // BodyReader reads an object's bytes back from its blobs.
 type BodyReader interface {
 	// BodyOpener opens the blobs that hold bytes [start, end] of a body in
-	// space, decrypting unless plaintext.
-	BodyOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error)
+	// space, decrypting unless plaintext. stripes, unless empty, says blobs
+	// names stripes and holds their encoded records.
+	BodyOpener(ctx context.Context, space did.DID, blobs msbucket.BlobIndex, stripes [][]byte, plaintext bool, start, end int64) (msbucket.BlobRangeOpener, error)
 	// PlaintextLen is the length of the span an encrypted blob of
 	// storedSize bytes covers.
 	PlaintextLen(ctx context.Context, space did.DID, digest mh.Multihash, storedSize int64) (int64, error)
@@ -158,10 +167,12 @@ type Queue struct {
 	multipart        registry.MultipartStore
 	intents          registry.IntentStore
 	parks            registry.ParkStore
+	pieces           registry.StripeStore
 	read             blockstore.ReadStore
 	bodies           BodyReader
 	buckets          *bucketqueue.Queue
 	blobs            *spaceshardqueue.Queue
+	stripes          *spacestripequeue.Queue
 	capture          func(ctx context.Context, space did.DID) bucketqueue.Authority
 	releaseGrace     time.Duration
 	sessionTTL       time.Duration
@@ -182,10 +193,12 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		multipart:        d.Multipart,
 		intents:          d.Intents,
 		parks:            d.Parks,
+		pieces:           d.Pieces,
 		read:             d.Read,
 		bodies:           d.Bodies,
 		buckets:          d.Buckets,
 		blobs:            d.Blobs,
+		stripes:          d.Stripes,
 		capture:          d.Capture,
 		releaseGrace:     d.ReleaseGrace,
 		sessionTTL:       d.SessionTTL,
@@ -240,7 +253,7 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 type AbortTask struct {
 	// Release is the authority the releases of the parts' blobs remove them
 	// with: the request's, or the create request's for the auto-abort.
-	Release spaceshardqueue.ReleaseTask
+	Release spacequeuelib.Authority
 	// Auto marks the auto-abort, which leaves an upload already completed or
 	// gone alone instead of failing with ErrNoSuchUpload.
 	Auto bool
@@ -255,19 +268,26 @@ type (
 	abortKey    struct{}
 )
 
+// releases are the digests whose releases a change queues, by kind: blobs,
+// on queue-space-shard, and stripes, each the multihash of S, on
+// queue-space-stripe.
+type releases struct {
+	blobs, stripes []mh.Multihash
+}
+
 // addPartCall is an UploadPart's part, for its add-part, and what the add-part
 // tells it back.
 type addPartCall struct {
 	part     registry.MultipartPart
 	tree     *registry.PartTree
-	release  spaceshardqueue.ReleaseTask
-	released []mh.Multihash
+	release  spacequeuelib.Authority
+	released releases
 }
 
-// abortCall is what an abort tells its request back: the blobs whose
-// releases it queued.
+// abortCall is what an abort tells its request back: the blobs and the
+// stripes whose releases it queued, due now.
 type abortCall struct {
-	released []mh.Multihash
+	released releases
 }
 
 // acceptSpec returns the queue-multipart-upload.accept an UploadPart queues
@@ -330,29 +350,31 @@ func (q *Queue) runCreate(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 }
 
 // AddPart runs part's queue-multipart-upload.add-part, and returns the
-// blobs of the part it replaced that it queued releases for. One waiting
+// blobs, or the stripes, of the part it replaced that it queued releases
+// for. One waiting
 // behind a Complete or another upload of the upload's parts past
 // addPartWaitLimit fails with ErrBusy. An upload no longer open is
 // ErrNoSuchUpload, and a reference to one of the part's blobs already gone
 // registry.ErrReferenceExpired.
-func (q *Queue) AddPart(ctx context.Context, part registry.MultipartPart, tree *registry.PartTree, release spaceshardqueue.ReleaseTask) ([]mh.Multihash, error) {
+func (q *Queue) AddPart(ctx context.Context, part registry.MultipartPart, tree *registry.PartTree, release spacequeuelib.Authority) (blobs, stripes []mh.Multihash, err error) {
 	call := &addPartCall{part: part, tree: tree, release: release}
 	spec := uploadSpec(part.UploadID, AddPartAction, nil)
 	expires := time.Now().Add(addPartWaitLimit)
 	spec.Expires = &expires
 	if _, err := q.runner.Run(context.WithValue(ctx, addPartKey{}, call), spec); err != nil {
 		if errors.Is(err, taskrunner.ErrExpired) {
-			return nil, ErrBusy
+			return nil, nil, ErrBusy
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return call.released, nil
+	return call.released.blobs, call.released.stripes, nil
 }
 
 // runAddPart is queue-multipart-upload.add-part: it records the part, taking
 // its blobs' pending references over, and queues the releases of the blobs
-// the part it replaces named and it does not (registry.Postgres.PartWrites),
-// and the upload's queue-multipart-upload.accept, due after the accept delay. An
+// or the stripes, the part it replaces named and it does not
+// (registry.Postgres.PartWrites), each kind on its own queue, and the
+// upload's queue-multipart-upload.accept, due after the accept delay. An
 // upload no longer open refuses it.
 func (q *Queue) runAddPart(ctx context.Context, ex *taskrunner.Exec, _ taskrunner.Task) ([]byte, error) {
 	call, _ := ctx.Value(addPartKey{}).(*addPartCall)
@@ -367,37 +389,46 @@ func (q *Queue) runAddPart(ctx context.Context, ex *taskrunner.Exec, _ taskrunne
 		return nil, err
 	}
 	w.Spawns = append(w.Spawns, acceptSpec(call.part.UploadID, time.Now().Add(q.limits.AcceptDelay)))
-	if err := spaceshardqueue.ApplyWrites(ctx, ex, w, call.release); err != nil {
+	// The writes list what they owe by kind, and each kind's queue queues
+	// its own.
+	if err := w.Apply(ctx, ex); err != nil {
 		return nil, err
 	}
-	var released []mh.Multihash
-	for _, r := range w.Releases {
-		released = append(released, r.Digest)
+	if err := spaceshardqueue.QueueWrites(ctx, ex, w, call.release); err != nil {
+		return nil, err
 	}
-	call.released = released
+	if err := spacestripequeue.QueueWrites(ctx, ex, w, call.release); err != nil {
+		return nil, err
+	}
+	for _, r := range w.Releases {
+		call.released.blobs = append(call.released.blobs, r.Digest)
+	}
+	for _, r := range w.StripeReleases {
+		call.released.stripes = append(call.released.stripes, r.Digest)
+	}
 	return nil, nil
 }
 
 // Abort runs sess's queue-multipart-upload.abort for a request, and returns
-// the blobs whose releases it queued, due now. An upload already completed or
-// gone is ErrNoSuchUpload.
-func (q *Queue) Abort(ctx context.Context, sess registry.MultipartSession) ([]mh.Multihash, error) {
+// the blobs and the stripes whose releases it queued, due now. An upload
+// already completed or gone is ErrNoSuchUpload.
+func (q *Queue) Abort(ctx context.Context, sess registry.MultipartSession) (blobs, stripes []mh.Multihash, err error) {
 	var buf bytes.Buffer
 	if err := (&AbortTask{Release: q.capture(ctx, sess.Space).Release}).MarshalCBOR(&buf); err != nil {
-		return nil, fmt.Errorf("multipartqueue: encode abort: %w", err)
+		return nil, nil, fmt.Errorf("multipartqueue: encode abort: %w", err)
 	}
 	call := &abortCall{}
 	if _, err := q.runner.Run(context.WithValue(ctx, abortKey{}, call), uploadSpec(sess.UploadID, AbortAction, buf.Bytes())); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return call.released, nil
+	return call.released.blobs, call.released.stripes, nil
 }
 
 // runAbort is queue-multipart-upload.abort: it deletes an open upload and
 // its parts, takes the parts off the bucket's object count, and queues the
-// release of each of their blobs still there to
-// release (sessionReleases): due at once, or after the reader grace for a
-// blob an object published. An upload already completed or gone is
+// release of each of their blobs and stripes still there to
+// release (sessionReleases): due at once, or after the reader grace for
+// one an object published. An upload already completed or gone is
 // ErrNoSuchUpload for a request's abort, and nothing for the auto-abort.
 func (q *Queue) runAbort(ctx context.Context, ex *taskrunner.Exec, t taskrunner.Task) ([]byte, error) {
 	var args AbortTask
@@ -414,17 +445,17 @@ func (q *Queue) runAbort(ctx context.Context, ex *taskrunner.Exec, t taskrunner.
 		}
 		return nil, ErrNoSuchUpload
 	}
-	digests, published, parts, err := q.sessionReleases(ctx, sess.Space, t.Subject)
+	due, published, parts, err := q.sessionReleases(ctx, sess.Space, t.Subject)
 	if err != nil {
 		return nil, err
 	}
 	// The upload's parts stop counting as the bucket's objects.
-	for _, st := range registry.SpaceObjectCountWrites(sess.Space, 0, int64(parts)) {
+	for _, st := range registry.SpaceObjectCountWrites(sess.Space, parts) {
 		if err := ex.Write(ctx, st.SQL, st.Args...); err != nil {
 			return nil, err
 		}
 	}
-	if err := spawnReleases(ctx, ex, sess.Space, digests, args.Release, registry.DueNow()); err != nil {
+	if err := spawnReleases(ctx, ex, sess.Space, due, args.Release, registry.DueNow()); err != nil {
 		return nil, err
 	}
 	graceDue := time.Now().Add(q.releaseGrace)
@@ -439,15 +470,17 @@ func (q *Queue) runAbort(ctx context.Context, ex *taskrunner.Exec, t taskrunner.
 		return nil, err
 	}
 	if call, _ := ctx.Value(abortKey{}).(*abortCall); call != nil {
-		call.released = digests
+		call.released = due
 	}
 	return nil, nil
 }
 
-// sessionReleases returns how many parts uploadID holds, and the blobs of
-// those parts that are still there to release, each once, for an open upload's abort to queue their releases,
-// as every reference that goes does. The blob's upload intent says which
-// those are. A published intent is a committed blob — the state its first
+// sessionReleases returns how many parts uploadID holds, and the blobs and
+// the stripes of those parts that are still there to release, each once,
+// for an open upload's abort to queue their releases, as every reference
+// that goes does. A part stored as stripes names stripes, which are listed
+// apart from the blobs. The upload intent of a blob or a stripe says whether
+// it is still there. A published intent is a committed blob — the state its first
 // reference claim wrote — so it may have been readable through an object:
 // those are returned apart, as published, for releases after the reader
 // grace. While the upload was open its parts were references, so an object's
@@ -459,12 +492,12 @@ func (q *Queue) runAbort(ctx context.Context, ex *taskrunner.Exec, t taskrunner.
 // can complete. Whether a blob is in fact free to go is the release's
 // question, answered when it runs: it does nothing for a digest anything in
 // the space still references.
-func (q *Queue) sessionReleases(ctx context.Context, space did.DID, uploadID string) (digests, published []mh.Multihash, parts int, err error) {
+func (q *Queue) sessionReleases(ctx context.Context, space did.DID, uploadID string) (due, published releases, parts registry.UsageChange, err error) {
 	stored, err := q.multipart.ListParts(ctx, uploadID)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("list parts: %w", err)
+		return releases{}, releases{}, parts, fmt.Errorf("list parts: %w", err)
 	}
-	parts = len(stored)
+	parts = partsRemoved(stored)
 	seen := map[string]bool{}
 	for _, p := range stored {
 		for _, d := range p.BlobDigests {
@@ -473,21 +506,36 @@ func (q *Queue) sessionReleases(ctx context.Context, space did.DID, uploadID str
 			}
 			seen[string(d)] = true
 			in, err := q.intents.GetIntent(ctx, space, d)
-			switch {
-			case errors.Is(err, registry.ErrNotFound):
+			if errors.Is(err, registry.ErrNotFound) {
 				// Already released in full, intent and all.
 				continue
-			case err != nil:
-				return nil, nil, 0, fmt.Errorf("lookup intent: %w", err)
-			case in.State == registry.IntentPublished:
-				// Committed, so possibly read: released after the grace.
-				published = append(published, d)
-				continue
 			}
-			digests = append(digests, d)
+			if err != nil {
+				return releases{}, releases{}, parts, fmt.Errorf("lookup intent: %w", err)
+			}
+			owed := &due
+			if in.State == registry.IntentPublished {
+				// Committed, so possibly read: released after the grace.
+				owed = &published
+			}
+			if len(p.StripeRecords) > 0 {
+				owed.stripes = append(owed.stripes, d)
+			} else {
+				owed.blobs = append(owed.blobs, d)
+			}
 		}
 	}
-	return digests, published, parts, nil
+	return due, published, parts, nil
+}
+
+// partsRemoved is what taking an upload's parts away takes from its bucket:
+// one object and the part's size for each.
+func partsRemoved(parts []registry.MultipartPart) registry.UsageChange {
+	c := registry.UsageChange{ObjectsRemoved: int64(len(parts))}
+	for _, p := range parts {
+		c.BytesRemoved += p.Size
+	}
+	return c
 }
 
 // Reap runs uploadID's queue-multipart-upload.reap at once, for a
@@ -506,15 +554,25 @@ func (q *Queue) runReap(ctx context.Context, ex *taskrunner.Exec, t taskrunner.T
 	return nil, ex.Write(ctx, st.SQL, st.Args...)
 }
 
-// spawnReleases queues, with the task, a release due at of each of digests
-// in space, carrying release's authority.
-func spawnReleases(ctx context.Context, ex *taskrunner.Exec, space did.DID, digests []mh.Multihash, release spaceshardqueue.ReleaseTask, at time.Time) error {
-	specs := make([]taskrunner.Spec, len(digests))
-	for i, d := range digests {
-		var err error
-		if specs[i], err = release.Spec(space, d, at); err != nil {
+// spawnReleases queues, with the task, a release due at of each of owed's
+// blobs and stripes in space, each on its kind's queue with the chains of
+// auth that queue's release reads.
+func spawnReleases(ctx context.Context, ex *taskrunner.Exec, space did.DID, owed releases, auth spacequeuelib.Authority, at time.Time) error {
+	blobRelease, stripeRelease := spaceshardqueue.ReleaseFrom(auth), spacestripequeue.ReleaseFrom(auth)
+	specs := make([]taskrunner.Spec, 0, len(owed.blobs)+len(owed.stripes))
+	for _, d := range owed.blobs {
+		spec, err := spaceshardqueue.ReleaseSpec(space, d, at, blobRelease)
+		if err != nil {
 			return err
 		}
+		specs = append(specs, spec)
+	}
+	for _, s := range owed.stripes {
+		spec, err := spacestripequeue.ReleaseSpec(space, s, at, stripeRelease)
+		if err != nil {
+			return err
+		}
+		specs = append(specs, spec)
 	}
 	_, err := ex.SubmitAll(ctx, specs)
 	return err

@@ -16,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/forgeclient"
+	"github.com/fil-forge/ingot/internal/cause"
 )
 
 // BlobLocation is where an accepted blob can be retrieved from, as resolved at
@@ -26,6 +27,11 @@ type BlobLocation struct {
 	Provider string // provider/node DID that issued the location commitment
 	URL      string // retrieval URL for the blob
 	Size     int64  // whole-blob byte length
+	// Stripe and Copies are set for a blob stored as a stripe of copies:
+	// the multihash of S, and every copy's location in slot order, the
+	// first being this one.
+	Stripe multihash.Multihash
+	Copies []BlobLocation
 }
 
 // UploadedBlob is a blob sent to its provider (see StreamedBlob.Parked).
@@ -123,9 +129,9 @@ func (u *Forge) ConcludeBlobs(ctx context.Context, space did.DID, parked []Uploa
 	}
 	if err != nil {
 		if errors.Is(err, forgeclient.ErrAllocationGone) {
-			return locations, fmt.Errorf("uploader: conclude blobs: %w: %w", ErrAllocationGone, err)
+			return locations, cause.Tag(cause.BlobAccept, fmt.Errorf("uploader: conclude blobs: %w: %w", ErrAllocationGone, err))
 		}
-		return locations, fmt.Errorf("uploader: conclude blobs: %w", err)
+		return locations, cause.Tag(cause.BlobAccept, fmt.Errorf("uploader: conclude blobs: %w", err))
 	}
 	return locations, nil
 }

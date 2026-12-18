@@ -73,6 +73,10 @@ type CompleteResult struct {
 	// Orphans are the blobs of the parts the Complete left out, whose
 	// releases it queued, due now.
 	Orphans []mh.Multihash
+	// StripeOrphans are the stripes of the parts stored as stripes that the
+	// Complete left out, each the multihash of S, whose releases it queued,
+	// due now.
+	StripeOrphans []mh.Multihash
 	// Committed is set when this Complete committed the object; a repeated
 	// Complete, which replays the first one's result, commits nothing.
 	Committed bool
@@ -307,6 +311,12 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	var total int64
 	trueOffsets := make([]int64, 0, len(requested))
 	blobCount := 0
+	// The records of the parts stored as stripes, each once. A manifest
+	// lists blobs or stripes, so parts stored both ways (the region began to
+	// code, or stopped, while the upload was open) cannot make one object.
+	var stripeRecords [][]byte
+	recorded := map[string]bool{}
+	asBlobs := false
 	for i, sp := range requested {
 		if i < len(requested)-1 && sp.Size < backend.MinPartSize {
 			return CompleteResult{}, ErrPartTooSmall
@@ -314,6 +324,18 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 		trueOffsets = append(trueOffsets, total)
 		total += sp.Size
 		blobCount += len(sp.BlobDigests)
+		asBlobs = asBlobs || (len(sp.BlobDigests) > 0 && len(sp.StripeRecords) == 0)
+		for _, rec := range sp.StripeRecords {
+			if !recorded[string(rec)] {
+				recorded[string(rec)] = true
+				stripeRecords = append(stripeRecords, rec)
+			}
+		}
+	}
+	if asBlobs && len(stripeRecords) > 0 {
+		q.logger.Warn("multipart completion refused: its parts are stored partly as blobs and partly as stripes; the upload must be aborted and sent again",
+			zap.String("key", key), zap.String("uploadID", uploadID))
+		return CompleteResult{}, ErrMixedParts
 	}
 	// A manifest holds at most MaxBodyBlobs blobs. The default blob size never
 	// reaches it; a small max_blob_size can, and the completion is refused
@@ -452,7 +474,7 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	// re-reading a part only where its record cannot serve (bounded above,
 	// before the parts were accepted).
 	body := msbucket.Body{Size: blobs.Size(), PartSizes: partSizes, PartChecksums: partChecksums}
-	tree, err := q.multipartTree(ctx, bucketState.Space, sess.Plaintext, requested, trees, partOffsets, blobs)
+	tree, err := q.multipartTree(ctx, bucketState.Space, sess.Plaintext, requested, trees, partOffsets, blobs, stripeRecords)
 	if err != nil {
 		return CompleteResult{}, fmt.Errorf("multipartqueue: object tree: %w", err)
 	}
@@ -505,7 +527,7 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	// the reference-index claims and drops with the root's advance, all
 	// committed with this task. The commit re-checks the conditional-write
 	// preconditions against the version it supersedes.
-	put := &bucketqueue.PutChange{Manifest: mf, HasBlobs: true, Blobs: blobs, InitState: initState, Reserved: reserved, Completes: true}
+	put := &bucketqueue.PutChange{Manifest: mf, HasBlobs: true, Blobs: blobs, StripeRecords: stripeRecords, InitState: initState, Reserved: reserved, Completes: true}
 	if ifMatch != nil {
 		put.HasIfMatch, put.IfMatch = true, *ifMatch
 	}
@@ -538,7 +560,7 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	// The upload's parts, the ones the object left out included, stop
 	// counting as the bucket's objects: the object the commit above added
 	// stands for them now.
-	for _, st := range registry.SpaceObjectCountWrites(bucketState.Space, 0, int64(len(stored))) {
+	for _, st := range registry.SpaceObjectCountWrites(bucketState.Space, partsRemoved(stored)) {
 		if err := ex.Write(ctx, st.SQL, st.Args...); err != nil {
 			return CompleteResult{}, err
 		}
@@ -564,13 +586,19 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	for _, ref := range blobs {
 		winners[string(ref.Digest)] = true
 	}
-	var orphans []mh.Multihash
+	var orphans releases
 	seen := map[string]bool{}
 	for _, sp := range stored {
 		for _, d := range sp.BlobDigests {
-			if k := string(d); !winners[k] && !seen[k] {
-				seen[k] = true
-				orphans = append(orphans, d)
+			k := string(d)
+			if winners[k] || seen[k] {
+				continue
+			}
+			seen[k] = true
+			if len(sp.StripeRecords) > 0 {
+				orphans.stripes = append(orphans.stripes, d)
+			} else {
+				orphans.blobs = append(orphans.blobs, d)
 			}
 		}
 	}
@@ -586,7 +614,7 @@ func (q *Queue) complete(ctx context.Context, ex *taskrunner.Exec, call *complet
 	if out.Versioning == registry.VersioningEnabled {
 		versionid = node.VersionID
 	}
-	res := CompleteResult{ETag: etag, VersionID: versionid, Plaintext: mf.Plaintext, Space: bucketState.Space, Orphans: orphans, Committed: true, Size: body.Size}
+	res := CompleteResult{ETag: etag, VersionID: versionid, Plaintext: mf.Plaintext, Space: bucketState.Space, Orphans: orphans.blobs, StripeOrphans: orphans.stripes, Committed: true, Size: body.Size}
 	if ckValue != "" {
 		res.ChecksumAlgorithm, res.Checksum, res.ChecksumType = ckAlgo, ckValue, ckType
 	}

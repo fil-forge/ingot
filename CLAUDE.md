@@ -109,6 +109,12 @@ Internal:
   `footprint` (the `ingot` schema's tables, the WAL position, `data_dir`'s
   entries, and the release queue's timings and backlog, as JSON); those two
   are left out of the help unless `INGOT_DEV_COMMANDS` is true;
+  `usage backfill` (adds to each bucket's object and byte totals what it
+  held before they counted it: snapshots every bucket's root, totals and
+  open parts in one statement into a temporary table, walks each catalog at
+  its root with `s3frontend.CountVersions`, reading retired segments from
+  Forge with an access key from the environment, and adds the difference;
+  dry run without `--apply`, and a second run adds nothing);
   `deps.go` (agent identity from the PEM key + optional did:web, pgx pool).
 - **`cmd/ingot-preload/`** + **`internal/preload`** — a separate binary, a
   plain S3 client that loads a gateway's catalog to estate scale for
@@ -130,13 +136,22 @@ Internal:
   `backend.go`, `stream.go` (each body blob streams to its
   provider as the body arrives, teeing an object's bytes into the cache; a
   failed stream fails the request and aborts its allocation, and an
-  allocation a dead request leaves is expired by the provider).
+  allocation a dead request leaves is expired by the provider), `stripe.go`
+  (in a region that codes, each piece of a PutObject or CopyObject body
+  and of a multipart part is stored as a stripe instead: coded from 5 MiB,
+  three copies under it; a part's stripes are parked at UploadPart and
+  concluded by their accepts, their records ride on the part row to the
+  Complete's commit, and
+  `stripeBodyOpener` reads them back for a Complete that hashes a part
+  again, the only read of a stripe).
 - **`bucketop/`** — `Coordinator`/`Tx`: per-bucket write transaction
   (snapshot root, staging buffer, `Mark`/`Restore` per change, `Append`:
   one fsynced batch to the log). It takes no lock: the bucket's
   `queue-bucket` subject serializes its commits.
 - **`blockstore/`** — block I/O contracts + impls: `log.go` (`Log`, `Plane`
-  [catalog-only], `OpRoot`), `staging.go` (`OpStaging`), `blobcache.go`
+  [catalog-only], `OpRoot`, `SegmentBlob`: a blob a segment's ship stores,
+  with the stripe its segment's row records it as stored as), `staging.go`
+  (`OpStaging`), `blobcache.go`
   (`BlobCache`: copies the provider holds, and writes in progress as
   `TempBlob`s it adopts), `blobdir.go`,
   `layered.go`, `forge.go` (the network read tier), `cache.go` (`Cached` LRU),
@@ -156,12 +171,15 @@ Internal:
   cursor), `egress.go` (`EgressUsageStore`: the egress counted for each
   space and hour, and what of it hilt has acknowledged), `objects.go`
   (`ObjectCountWrites`, which a bucket commit writes with its root: the
-  objects it adds and takes away go onto the bucket's two totals, gained and
-  lost, and the totals into the hour's row; and `ObjectUsageStore`, the
-  hourly rows and what of them hilt has acknowledged),
+  objects it adds and takes away, and their bytes, go onto the bucket's
+  totals, gained and lost, and the totals into the hour's row; and
+  `ObjectUsageStore`, the hourly rows and what of them hilt has
+  acknowledged), `stripe.go` (`StripeStore`: a stripe's pieces in
+  `stripe_pieces`, and the put state of a parked stripe's),
   `locallocator.go` (the read tier's `Locator`). One `*Postgres` satisfies
   all of them.
-- **`queue/`** — one package per task queue, each built over the runner
+- **`queue/`** — one package per task queue, and `spacequeuelib` for what
+  two of them share, each queue built over the runner
   with what its handlers need, registering them in its `New`, with typed
   calls for its sync tasks and specs for the async ones other queues spawn.
   `s3frontend.New` builds them from the end of the queue order back, each
@@ -169,9 +187,18 @@ Internal:
   bucket queue hands the catalog log its ship callback.
   The packages:
   `shardqueue` (`queue-shard`, the cache's copies), `spaceshardqueue`
-  (`queue-space-shard`, the tasks on one blob in one space; the releases
-  bucket commits and part writes owe come back from `registry` as data,
-  and the queue that applies those writes queues them through it),
+  (`queue-space-shard`, the tasks on one blob in one space),
+  `spacestripequeue` (`queue-space-stripe`, the tasks on one erasure coding
+  stripe in one space), `spacequeuelib` (no queue: what those two do the
+  same way, with no branch on which calls it: the subject, the pending
+  reference an add takes, the checks a release makes, the crypto-shred, the
+  action names, waits and retry policies, and `Authority`, the chains a
+  request captures for the releases it leaves; what differs is written in
+  each queue's package, its expiry, release, `Flush`, `ReleaseNow`,
+  `DropRefsNow`, `DrainSpace` and accept calls included; the releases bucket
+  commits and part writes owe come back from `registry` as data, the blobs'
+  and the stripes' in lists of their own, and the task that applies those
+  writes calls each queue's `QueueWrites` for its own),
   `bucketqueue` (`queue-bucket`,
   every change to a bucket: `.commit` applies an ordered list of key
   changes to one Tx under the version tree's write rule, failing a change
@@ -181,9 +208,11 @@ Internal:
   `.ship`, queued when a segment seals), `multipartqueue`
   (`queue-multipart-upload`, every change to a multipart upload: its create,
   parts, accept, Complete, abort and reap; the accept queues a
-  `queue-space-shard.accept` per parked blob, which concludes it while the
-  client uploads, and Complete validates the part list, assembles the
-  object and commits it as a `queue-bucket.commit` child).
+  `queue-space-shard.accept` per parked blob, or a
+  `queue-space-stripe.accept` per stripe of a part stored as stripes, which
+  concludes it while the client uploads, and Complete validates the part
+  list, assembles the object and commits it as a `queue-bucket.commit`
+  child).
 - **`taskrunner`** (libforge's `github.com/fil-forge/libforge/taskrunner`, not a package of this repo) — durable task queues in Postgres (one tasks table and
   one leases table per queue), serialized per (queue, subject) by a lease
   row. A task's tree (its handler plus sync children in later queues) adds
@@ -205,11 +234,13 @@ Internal:
   runner (`provideTaskRunner` in `module.go`) over the `ingot` schema; its
   tables are migrated in the migration hook, and `Server` starts and stops
   it. Queues in order: `queue-multipart-upload`, `queue-bucket`,
-  `queue-space-shard`, `queue-shard`.
+  `queue-space-shard`, `queue-space-stripe`, `queue-shard`.
   `queue-multipart-upload` (`queue/multipartqueue`), subject the
   upload ID: an upload's create, add-part, accept, complete, abort and reap,
   one at a time, the accept queuing a
-  `queue-space-shard.accept` for each blob of the upload's parked parts;
+  `queue-space-shard.accept` for each blob of the upload's parked parts
+  and a `queue-space-stripe.accept` for each stripe of those stored as
+  stripes;
   `queue-bucket` (`queue/bucketqueue`), subject the bucket's space
   DID: every change to a bucket, placed on the instance holding its catalog
   log; `queue-shard` (`queue/shardqueue`), subject the hex
@@ -219,17 +250,35 @@ Internal:
   `queue-space-shard` (`queue/spaceshardqueue`), subject space/hex digest: a blob's release,
   a parked blob's `queue-space-shard.accept` (its conclude), a write's sync
   `queue-space-shard.add` (its pending reference, in `blob_pending_refs`)
-  and the reference's `queue-space-shard.expire` at 24 h. Its own tests each use a schema of their own
+  and the reference's `queue-space-shard.expire` at 24 h;
+  `queue-space-stripe` (`queue/spacestripequeue`), subject
+  space/hex multihash of S: a stripe's sync `queue-space-stripe.add`
+  (`Add`: its pending reference, its `stripe_pieces` rows and its
+  conclude; `Park`: the same add with `AddTask.Park` set, which concludes
+  nothing and stores each piece's put state on its row), a parked stripe's
+  `queue-space-stripe.accept` (its conclude, from the stored put state),
+  the reference's `queue-space-stripe.expire` and the stripe's
+  release (`/stripe/remove`). The manifest says which digests are stripes'
+  (`Body.Striped`), the commit that drops or claims them carries it
+  (`ClaimDrop.Stripe`, `BlobClaim.Stripe`), and the registry lists what the
+  commit owes each queue apart (`CommitWrites.StripeReleases`,
+  `StripeExpiries`). Its own tests each use a schema of their own
   (`taskrunnertest`), so the runner tests need no Ingot tables.
 - **`uploader/`** — `forge.go`/`blob.go`/`stream.go`/`upload.go`: `Forge`
   behind `Uploader` (`SubmitShard`), `DeferredBodyUploader` (`ConcludeBlobs`,
   `AbortBlob`), `StreamingBodyUploader` (`StartBlob`, `PutBlob`: allocate by
-  digest code, send as the body arrives), `BlobRemover`, and
+  digest code, send as the body arrives), `BlobRemover`, `StripeUploader`
+  (`stripe.go`: `StartStripe`, `ConcludeStripe`, `RemoveStripe`;
+  `ForgeConfig.CatalogStripes`, set in a region that codes, makes
+  `SubmitShard` store each CAR and index blob as a stripe of
+  `CatalogCopies` copies, the one `CatalogStripe` names; `CatalogStriper`,
+  the optional `Uploader` seam that names both stripes of a shard, which
+  the ship records on the segment's row before it sends anything), and
   `AuthorityCapturer` (`CaptureAuthority`/`PrepareAuthority`, the authority
   a task a request queues runs with later); captures the per-space
   ship authority (1h TTL) from in-request writes: `shipProofs` from body
   uploads (also the background releases' and aborts' fallback), and
-  `commitProofs` from every `queue-bucket.commit` append (`CaptureShipAuthority`), which
+  `commitProofs` from every request that queues a commit (`CaptureShipAuthority`), which
   the ship prefers. Both take only stores `reqscope.BorrowableProofStore`
   returns, and their chains skip revoked delegations.
 - **`usage/`** — the usage counts only the gateway knows, reported to hilt:
@@ -242,7 +291,10 @@ Internal:
   count is one per version, delete markers included, plus one per part of
   each multipart upload in progress (counted by `PartWrites`, taken away by
   the upload's Complete or Abort); Ingot registers nothing with the upload
-  service for it. The usage sweeper in `server.go`
+  service for it. The same writes count the bucket's stored bytes, reported
+  beside the object counts: each version's and part's size as S3 bills it,
+  whatever the region's scheme, never its blobs' or pieces' bytes on Forge.
+  A part uploaded again keeps the object count and changes the bytes. The usage sweeper in `server.go`
   runs both. Its instruments (`ingot.usage.*`) are created on the global
   meter provider.
 - **`bucketauthority/`** — hilt bucket ops: forwards CreateBucket /
@@ -257,12 +309,13 @@ Internal:
   access-key TTL caches of hilt-issued delegations that the uploader and the
   network read tier consume via `internal/reqscope`. `KeyProofs` also
   remembers every revoked CID for 48h past its last sighting; a response
-  carrying one is authorized but not cached. `AuthorizeSigned` authorizes a
+  carrying one is not cached and its request is refused with SlowDown, for the client to send again. `AuthorizeSigned` authorizes a
   request signed in process (the catalog walk's Forge reads) into a store of
   its own.
 - **`forgeclient/`** — carried-from-guppy sprue edge client: `/blob/add`
   (with a deferrable conclude, or by digest code for a streamed blob), `/ucan/conclude`, `/blob/abort`,
-  `/blob/remove`, `/index/add`, receipt polling. The `/access` login and
+  `/blob/remove`, `/index/add`, `/stripe/add` (concluded through the
+  `/stripe/accept` receipt), `/stripe/remove`, receipt polling. The `/access` login and
   `/provider/add` flows are dormant (no CLI drives them).
 - **`revocation/`** — the Swarf firehose consumer (optional,
   `revocation_service_url`/`_did`): streams UCAN revocations, records each
@@ -290,7 +343,9 @@ Internal:
 - **`bucket/`** — the per-object model: `manifest.go` (`ObjectManifest`,
   `Body`), `leaf.go` (`ValueUnion`, `ObjectLeaf`, `VersionNode`),
   `chunker.go` (`SplitBody`, body readers), `sized.go` (`SplitSizedBody`, for
-  a body of declared length), `cbor_gen.go`.
+  a body of declared length), `stripes.go` (`StripeList`, the manifest's
+  stripe list, and `StripedManifest`, the `"/objectmanifest/2"` form of a
+  manifest whose body is striped), `cbor_gen.go`.
 - **`mst/`** — the forked MST (deps: go-cid, blockstore, ucantone/did — trees
   carry their bucket's space for network-backed reads).
 - **`internal/pgtest`** — a fresh, migrated Postgres database per test;
@@ -300,6 +355,9 @@ Internal:
   calls with (`Resolver`): a store a request lends for the space while it
   waits on them, then the chain the task carries, then the space's captured
   ship authority.
+- **`internal/cause`** — tags an error with the step of a request that
+  failed (`blob_allocate`, `blob_put`, `blob_accept`, `forge_read`), without
+  changing its message; `requestmetrics.go` reads it as a 5xx's `reason`.
 - **`cars/`**, **`migrations/`**,
   **`internal/{reqscope,ucanexec,fasthttputil,cors,build}`**, **`gen/`**,
   **`testing/`** — CAR codec, goose SQL (`ingot` schema), request-scoped ctx
@@ -315,7 +373,7 @@ Internal:
   the same `OTEL_EXPORTER_OTLP_*` variables, metrics). Local blob storage's
   instruments (`ingot.local_blobs.*`: usage by directory, budget and
   stalled-upload gauges, removals by reason, reads by tier), the multipart
-  accept's (`ingot.multipart.*`: parked-part age, blob concludes by outcome,
+  accept's (`ingot.multipart.*`: parked-part age, blob and stripe concludes by outcome,
   deferred Completes), the catalog journal's (`ingot.catalog_journal.*`:
   blocks, bytes, oldest age) and the totals' (`ingot.buckets.count`,
   `ingot.objects.count`: read from the buckets' object counts at each
@@ -326,7 +384,9 @@ Internal:
   shipped catalog bytes and how much was dead on arrival, labeled by space
   DID, never bucket name), which a `server.go` sweep refreshes every five
   minutes from `registry.CatalogUsageStore`. The request counter
-  (`ingot.s3.requests`, by S3 action and status class) is versitygw's
+  (`ingot.s3.requests`, by S3 action and status class, and a 5xx by reason:
+  its S3 error code, the step `internal/cause` tagged its error with, or
+  postgres, canceled, timeout, panic or other) is versitygw's
   `metrics.Manager` (`requestmetrics.go`), which versitygw calls once per S3
   request, including the ones it rejects before routing. It also records a
   successful catalog write's network block reads
@@ -363,15 +423,17 @@ Internal:
 | `registry.Registry` + the store seams + `logstore.Meta` | `*registry.Postgres` (all of them) | (same, on a database per test) |
 | `locator.Locator` | `registry.LocalLocator` | (indexer-backed locator exists, unwired) |
 | `uploader.{Uploader,StreamingBodyUploader,DeferredBodyUploader,BlobRemover,AuthorityCapturer}` | `uploader.Forge` | `testfakes.NopUploader` |
+| `uploader.StripeUploader` + `registry.StripeStore` (a region that codes) | `uploader.Forge`, `*registry.Postgres` | (none; optional in `ServerModule`) |
 
 ## fx module
 
 - **`ServerModule`** (composable core) — consumes `ServerConfig`,
   `*zap.Logger`, the `*taskrunner.Runner`, the agent `identity.Identity`, and
-  the collaborator seams (`blockstore.BlockReader`; the five `uploader`
-  seams; `bucketauthority.BucketAuthority`; `registry.Registry` plus the
+  the collaborator seams (`blockstore.BlockReader`; the six `uploader`
+  seams, `StripeUploader` optional; `bucketauthority.BucketAuthority`; `registry.Registry` plus the
   intent/location/inclusion/blob-ref/GC/multipart/park/encryption-params
-  stores; `logstore.Meta`; `auth.IAMService`; `regionkey.Provider`;
+  stores and, optionally, `registry.StripeStore` (both optional ones are
+  required in a region that codes); `logstore.Meta`; `auth.IAMService`; `regionkey.Provider`;
   `tenantkey.Source`; optionally `registry.CatalogUsageStore`, and
   `registry.EgressUsageStore` with `usage.Reporter`, which together turn on
   usage reporting) + a
@@ -399,6 +461,9 @@ field, so each has a variable whether or not the YAML names it). Key fields:
 `Enabled`, `Addr` (default `0.0.0.0:8080`), `DataDir`, `Region` (default
 `us-east-1`), `MaxBlobSize` (0 → `bucket.DefaultMaxBlobSize`; at least
 1 KiB, and its encrypted envelope must fit piri's blob ceiling),
+`StripeK` and `StripeM` (the scheme setting, both 0 by default; set, the
+region codes and stores bodies as erasure coding stripes), `StripeCellCap`
+(0 → 1 MiB: the largest cell a coded stripe chunk is dealt out in),
 `MultipartRehashBudget` (0 → 5 GiB; the re-read Complete allows for non-final
 parts hashed at a wrong assumed offset, past which Complete is refused with
 InvalidPartLayout; the final part is always re-hashed),
@@ -410,7 +475,9 @@ Ship, Retain}` override block (the only plane), `ReadCacheBytes` (0 → 256 MiB,
 <0 → off), `BlobMaxIdleConnsPerHost` (0 → 32, negative is an error: the
 idle connections the blob client, shared by PUTs and retrieval GETs, keeps to
 each storage provider's host; set it near the peak concurrent transfers to
-one host), `UploadServiceURL`/`UploadServiceDID`/`UploadReceiptsURL` (sprue),
+one host), `ReadFirstByteTimeout`/`ReadStallTimeout` (empty → 5s/15s: how
+long a storage node may take to send a read's first byte, and then pause,
+before the read tier moves to the next location), `UploadServiceURL`/`UploadServiceDID`/`UploadReceiptsURL` (sprue),
 `AuthServiceURL`/`AuthServiceDID`/`AuthServiceProofs` (hilt; proofs = file
 path or string-encoded UCAN container, required alongside the URL and
 validated at startup down to holding at least one delegation),
@@ -473,7 +540,7 @@ forge-mode daemon. Two tiers:
     (`forge_catalog_usage`), the read-after-eviction network tier and the
     local blob budget sweeper (`forge_eviction`), a real `aws s3 cp`
     multipart round trip from the official CLI image (`forge_awscli`), and
-    encryption, authorization, object counts, bucket deletes and the
+    encryption, authorization, object counts, stored bytes and their backfill, bucket deletes and the
     Complete keepalive in the other `forge_*_test.go` files.
   - **`forge_s3compat_test.go`** — the S3 compatibility corpus behind
     `make s3compat` (skips unless `INGOT_S3COMPAT` is set).
@@ -492,8 +559,8 @@ forge-mode daemon. Two tiers:
 ## Code generation & migrations
 
 - **cborgen:** `make gen` (`go generate ./...`, whose one directive runs
-  `gen/`) regenerates `bucket/cbor_gen.go`, `bucket/cbor_gen_tuple.go`,
-  `registry/cbor_gen.go` and `s3frontend/cbor_gen.go` (the task argument
+  `gen/`) regenerates `bucket/cbor_gen.go`, `bucket/cbor_gen_tuple.go` and
+  the `cbor_gen.go` of each package under `queue/` (the task argument
   types). `mst/cbor_gen.go` is separate. `make gen-check` fails on a stale
   `bucket/cbor_gen*.go`; verify a no-op diff after touching any generated
   type.

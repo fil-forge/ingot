@@ -12,11 +12,13 @@ import (
 	"time"
 
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
+	"github.com/fil-forge/libforge/erasure"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/filecoin-project/go-fee/aesstream"
 	"github.com/spf13/viper"
 	"go.uber.org/multierr"
 
+	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/internal/cors"
 )
@@ -38,6 +40,19 @@ type Config struct {
 	// coarsely split into ≤ max blobs. Validate rejects values whose envelope
 	// a default-configured piri would refuse, and values under MinMaxBlobSize.
 	MaxBlobSize int64 `mapstructure:"max_blob_size" yaml:"max_blob_size"`
+	// StripeK and StripeM are the region's scheme setting: the Reed-Solomon
+	// data and parity piece counts. Set, the region codes: it stores bodies
+	// as erasure coding stripes through /stripe/add in place of /blob/add,
+	// coded when a stripe chunk is 5 MiB or more and as three full copies
+	// otherwise. Both 0 (the default), bodies are stored as blobs. Validate wants both or neither, at most 256 pieces,
+	// and a max_blob_size of 5 MiB or more, so that a copy fits one blob.
+	StripeK int `mapstructure:"stripe_k" yaml:"stripe_k"`
+	StripeM int `mapstructure:"stripe_m" yaml:"stripe_m"`
+	// StripeCellCap is the largest cell a coded stripe chunk is dealt out in,
+	// in bytes (0 -> erasure.DefaultCellCap, 1 MiB). A larger cell keeps
+	// more reads within one piece, and the encoder holds a row of
+	// stripe_k + stripe_m cells for each upload.
+	StripeCellCap int64 `mapstructure:"stripe_cell_cap" yaml:"stripe_cell_cap"`
 
 	// MultipartRehashBudget bounds the bytes CompleteMultipartUpload re-reads
 	// to hash non-final parts that were hashed at a wrong assumed offset
@@ -72,8 +87,9 @@ type Config struct {
 	SealBytes int64  `mapstructure:"seal_bytes" yaml:"seal_bytes"`
 	SealAge   string `mapstructure:"seal_age" yaml:"seal_age"`
 	Retain    int    `mapstructure:"retain" yaml:"retain"`
-	// ReadCacheBytes bounds the in-memory block cache fronting the
-	// network-backed read tier. 0 -> default (256 MiB); negative -> disabled.
+	// ReadCacheBytes bounds the in-memory cache of catalog blocks: those read
+	// from the network, those read from the local catalog log, and those a
+	// commit appends. 0 -> default (256 MiB); negative -> disabled.
 	ReadCacheBytes int64 `mapstructure:"read_cache_bytes" yaml:"read_cache_bytes"`
 	// BlobMaxIdleConnsPerHost is how many idle connections the blob client
 	// keeps to each host, that is to each storage provider's hostname, for
@@ -183,6 +199,13 @@ type Config struct {
 	// cached. Empty →
 	// default 24h; under 1h is an error.
 	LocalBlobOrphanAge string `mapstructure:"local_blob_orphan_age" yaml:"local_blob_orphan_age"`
+	// ReadFirstByteTimeout is how long a storage node may take to send the
+	// first byte of a read, and ReadStallTimeout how long it may then pause
+	// (Go duration strings), before the read moves on to the blob's or
+	// piece's next location and the node is skipped for the rest of the
+	// request. Empty → 5s and 15s.
+	ReadFirstByteTimeout string `mapstructure:"read_first_byte_timeout" yaml:"read_first_byte_timeout"`
+	ReadStallTimeout     string `mapstructure:"read_stall_timeout" yaml:"read_stall_timeout"`
 	// CacheWrites moves each body's local copy into the cache once the
 	// provider has accepted it, so a read soon after a write is served from
 	// local disk. false drops the copy at once: local disk then holds only
@@ -332,6 +355,10 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 		DataDir:     c.DataDir,
 		Region:      c.Region,
 		MaxBlobSize: c.MaxBlobSize,
+		StripeK:     c.StripeK,
+		StripeM:     c.StripeM,
+
+		StripeCellCap: c.StripeCellCap,
 
 		RequireHybridTenantKey: c.TenantKey.RequireHybrid,
 
@@ -363,6 +390,20 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 
 // parseDurationKnob parses a duration knob: empty takes def,
 // negative is an error.
+// ReadTimeouts resolves ReadFirstByteTimeout and ReadStallTimeout.
+func (c Config) ReadTimeouts() (firstByte, stall time.Duration, err error) {
+	if firstByte, err = parseDurationKnob("read_first_byte_timeout", c.ReadFirstByteTimeout, blockstore.DefaultFirstByteTimeout); err != nil {
+		return 0, 0, err
+	}
+	if stall, err = parseDurationKnob("read_stall_timeout", c.ReadStallTimeout, blockstore.DefaultStallTimeout); err != nil {
+		return 0, 0, err
+	}
+	if firstByte == 0 || stall == 0 {
+		return 0, 0, fmt.Errorf("ingot: read_first_byte_timeout %q and read_stall_timeout %q: must be positive", c.ReadFirstByteTimeout, c.ReadStallTimeout)
+	}
+	return firstByte, stall, nil
+}
+
 func parseDurationKnob(name, value string, def time.Duration) (time.Duration, error) {
 	if value == "" {
 		return def, nil
@@ -437,13 +478,18 @@ type IdentityConfig struct {
 // TaskWorkerConfig sets how many tasks of a queue one instance runs at once.
 type TaskWorkerConfig struct {
 	// Bucket is the bucket queue's worker count; the queue serializes each
-	// bucket's commits, settings changes and catalog ships. Zero takes
-	// DefaultBucketWorkers.
+	// bucket's commits, settings changes and catalog ships. A worker lands a
+	// bucket's queued commits together, so it is how many buckets commit or
+	// ship at once. A ship keeps its worker for the whole upload, so a count
+	// no larger than the buckets shipping at once leaves commits on every
+	// other bucket waiting. Zero takes DefaultBucketWorkers.
 	Bucket int `mapstructure:"bucket" yaml:"bucket"`
 }
 
-// DefaultBucketWorkers is the bucket queue's worker count when none is set.
-const DefaultBucketWorkers = 2
+// DefaultBucketWorkers is the bucket queue's worker count when none is set:
+// enough that the buckets shipping their catalog at once rarely take them
+// all from the buckets committing.
+const DefaultBucketWorkers = 32
 
 // BucketWorkers returns Bucket, or DefaultBucketWorkers when it is zero.
 func (c TaskWorkerConfig) BucketWorkers() int {
@@ -616,6 +662,11 @@ func setDefaults(v *viper.Viper) {
 // instead, before any blob is accepted.
 const MinMaxBlobSize = 1 << 10
 
+// MinCodingMaxBlobSize is the smallest max_blob_size Validate accepts in a
+// region that codes. A stripe chunk under 5 MiB is stored as whole copies,
+// and each copy is one blob on its node.
+const MinCodingMaxBlobSize = 5 << 20
+
 func (c *Config) Validate() error {
 	var errs error
 
@@ -638,6 +689,16 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxBlobSize > 0 && c.MaxBlobSize < MinMaxBlobSize {
 		errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: below the %d-byte minimum, a single 5 GiB PUT or copy could split into more blobs than one manifest lists", c.MaxBlobSize, MinMaxBlobSize))
+	}
+	switch {
+	case c.StripeK == 0 && c.StripeM == 0:
+	case c.StripeK < 1 || c.StripeM < 1 || c.StripeK+c.StripeM > erasure.MaxSlots:
+		errs = multierr.Append(errs, fmt.Errorf("stripe_k %d and stripe_m %d: set both to at least 1 and to at most %d pieces together, or neither", c.StripeK, c.StripeM, erasure.MaxSlots))
+	case c.MaxBlobSize > 0 && c.MaxBlobSize < MinCodingMaxBlobSize:
+		errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: below the %d bytes a region that codes needs (stripe_k, stripe_m), a body under 5 MiB is stored as whole copies", c.MaxBlobSize, MinCodingMaxBlobSize))
+	}
+	if c.StripeCellCap < 0 {
+		errs = multierr.Append(errs, fmt.Errorf("stripe_cell_cap %d: must not be negative (0 means the default)", c.StripeCellCap))
 	}
 	if c.MaxBlobSize > 0 {
 		// What ships to piri is the FEE envelope, not the plaintext: per-chunk

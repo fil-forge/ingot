@@ -15,7 +15,9 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"github.com/fil-forge/ingot/internal/pgtest"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/stretchr/testify/assert"
@@ -59,13 +61,13 @@ func TestFootprintDisk(t *testing.T) {
 
 // TestFootprintPostgres: the report lists the ingot schema's tables, the
 // task queues' among them, with each total the sum of its parts, and counts
-// the release tasks by how they ended or are waiting.
+// the release tasks of both queues by how they ended or are waiting.
 func TestFootprintPostgres(t *testing.T) {
 	ctx := context.Background()
 	pool := pgtest.New(t)
 	r, err := taskrunner.New(pool, taskrunner.Options{
 		Schema:       ingotSchema,
-		Queues:       []taskrunner.QueueOptions{{Name: spaceshardqueue.Name, Workers: 2}},
+		Queues:       []taskrunner.QueueOptions{{Name: spaceshardqueue.Name, Workers: 2}, {Name: spacestripequeue.Name, Workers: 2}},
 		PollInterval: 10 * time.Millisecond,
 		Logger:       zaptest.NewLogger(t),
 	})
@@ -77,49 +79,58 @@ func TestFootprintPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, before.Releases, "releases before any ran")
 
-	err = r.Handle(spaceshardqueue.Name, spaceshardqueue.ReleaseAction,
-		func(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
-			switch task.Subject {
-			case "stale":
-				return nil, nil
-			case "broken":
-				return nil, taskrunner.Permanent(errors.New("broken"))
-			}
-			return []byte(spaceshardqueue.ReleasedResult), nil
-		})
-	require.NoError(t, err)
+	release := func(ctx context.Context, ex *taskrunner.Exec, task taskrunner.Task) ([]byte, error) {
+		switch task.Subject {
+		case "stale":
+			return nil, nil
+		case "broken":
+			return nil, taskrunner.Permanent(errors.New("broken"))
+		}
+		return []byte(spacequeuelib.ReleasedResult), nil
+	}
+	for _, queue := range []string{spaceshardqueue.Name, spacestripequeue.Name} {
+		require.NoError(t, r.Handle(queue, spacequeuelib.ReleaseAction, release))
+	}
 	// A release due at once, as a commit with no grace queues it, waits
 	// before the runner starts, so it runs that long behind.
 	const wait = 200 * time.Millisecond
 	dueNow := registry.DueNow()
-	late, err := r.Submit(ctx, taskrunner.Spec{Queue: spaceshardqueue.Name, Subject: "released-late", Action: spaceshardqueue.ReleaseAction, NotBefore: &dueNow})
+	late, err := r.Submit(ctx, taskrunner.Spec{Queue: spaceshardqueue.Name, Subject: "released-late", Action: spacequeuelib.ReleaseAction, NotBefore: &dueNow})
 	require.NoError(t, err)
 	time.Sleep(wait)
 	require.NoError(t, r.Start(ctx))
 	_, err = r.Wait(ctx, spaceshardqueue.Name, late)
 	require.NoError(t, err)
-	// Two more wait out a grace, so their time from queued to finished is at
-	// least that, and they run hardly behind.
+	// Three more, one a stripe's, wait out a grace, so their time from queued
+	// to finished is at least that, and they run hardly behind.
 	const grace = 300 * time.Millisecond
-	for _, subject := range []string{"released-1", "released-2", "stale", "broken"} {
-		spec := taskrunner.Spec{Queue: spaceshardqueue.Name, Subject: subject, Action: spaceshardqueue.ReleaseAction}
+	for _, subject := range []string{"released-1", "released-2", "released-stripe", "stale", "broken"} {
+		spec := taskrunner.Spec{Queue: spaceshardqueue.Name, Subject: subject, Action: spacequeuelib.ReleaseAction}
+		if subject == "released-stripe" {
+			spec.Queue = spacestripequeue.Name
+		}
 		if strings.HasPrefix(subject, "released") {
 			due := time.Now().Add(grace)
 			spec.NotBefore = &due
 		}
 		id, err := r.Submit(ctx, spec)
 		require.NoError(t, err)
-		_, err = r.Wait(ctx, spaceshardqueue.Name, id)
+		_, err = r.Wait(ctx, spec.Queue, id)
 		if subject != "broken" {
 			require.NoError(t, err, "release %s", subject)
 		}
 	}
 	require.NoError(t, r.Stop(ctx))
 	// With the runner stopped, one release due at once has been due for the
-	// wait, and one waits out its grace.
+	// wait, and one on each queue waits out its grace.
 	later, dueAgain := time.Now().Add(time.Hour), registry.DueNow()
-	for subject, notBefore := range map[string]*time.Time{"due": &dueAgain, "waiting": &later} {
-		_, err = r.Submit(ctx, taskrunner.Spec{Queue: spaceshardqueue.Name, Subject: subject, Action: spaceshardqueue.ReleaseAction, NotBefore: notBefore})
+	for _, spec := range []taskrunner.Spec{
+		{Queue: spaceshardqueue.Name, Subject: "due", NotBefore: &dueAgain},
+		{Queue: spaceshardqueue.Name, Subject: "waiting", NotBefore: &later},
+		{Queue: spacestripequeue.Name, Subject: "waiting-stripe", NotBefore: &later},
+	} {
+		spec.Action = spacequeuelib.ReleaseAction
+		_, err = r.Submit(ctx, spec)
 		require.NoError(t, err)
 	}
 	time.Sleep(wait)
@@ -128,8 +139,8 @@ func TestFootprintPostgres(t *testing.T) {
 	require.NoError(t, err)
 
 	rel := report.Releases
-	assert.Equal(t, int64(3), rel.Released, "released")
-	assert.Equal(t, int64(2), rel.Pending, "pending")
+	assert.Equal(t, int64(4), rel.Released, "released")
+	assert.Equal(t, int64(3), rel.Pending, "pending")
 	assert.Equal(t, int64(1), rel.Due, "due")
 	assert.Equal(t, int64(1), rel.Failed, "failed")
 	ordered := func(s *releaseSeconds) bool {
@@ -227,7 +238,7 @@ func TestFootprintCommand(t *testing.T) {
 	pool, dsn := pgtest.NewWithDSN(t)
 	r, err := taskrunner.New(pool, taskrunner.Options{
 		Schema: ingotSchema,
-		Queues: []taskrunner.QueueOptions{{Name: spaceshardqueue.Name}},
+		Queues: []taskrunner.QueueOptions{{Name: spaceshardqueue.Name}, {Name: spacestripequeue.Name}},
 		Logger: zaptest.NewLogger(t),
 	})
 	require.NoError(t, err)

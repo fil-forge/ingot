@@ -8,6 +8,9 @@ import (
 	"github.com/fil-forge/libforge/identity"
 	"github.com/fil-forge/ucantone/multikey/ed25519"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/fil-forge/ingot/config"
 )
@@ -52,4 +55,29 @@ func TestLoadAgentIdentity_BadServiceID(t *testing.T) {
 	keyFile, _ := writeAgentKey(t)
 	_, err := loadAgentIdentity(config.IdentityConfig{KeyFile: keyFile, ServiceID: "ingot.test"})
 	require.Error(t, err, "expected an error for a service id that is not a DID")
+}
+
+// TestSampleBelowError: of 250 entries with the same message in one second,
+// sampling keeps the first 100 and every 100th after them below Error level,
+// and keeps every one at Error level and above.
+func TestSampleBelowError(t *testing.T) {
+	for _, tt := range []struct {
+		level zapcore.Level
+		want  int
+	}{
+		{level: zapcore.InfoLevel, want: 101},
+		{level: zapcore.WarnLevel, want: 101},
+		{level: zapcore.ErrorLevel, want: 250},
+	} {
+		t.Run(tt.level.String(), func(t *testing.T) {
+			observed, logs := observer.New(zapcore.DebugLevel)
+			logger := zap.New(sampleBelowError(observed)).With(zap.String("request", "any"))
+			for range 250 {
+				if ce := logger.Check(tt.level, "S3 request failed"); ce != nil {
+					ce.Write()
+				}
+			}
+			require.Equal(t, tt.want, logs.Len())
+		})
+	}
 }

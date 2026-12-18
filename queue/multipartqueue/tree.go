@@ -55,12 +55,13 @@ func treeRange(t *registry.PartTree, size int64) (blake3tree.Range, error) {
 // was wrong or whose record cannot serve. parts are the completed parts in
 // order, trees their recorded trees by part number, offsets their true byte
 // offsets in body, and body the assembled object (its blobs are what a
-// re-hash reads, decrypting unless plaintext). The caller has already held
+// re-hash reads, decrypting unless plaintext), whose blobs are stripes with
+// the encoded records stripes unless that is empty. The caller has already held
 // the non-final re-read within the budget (rehashNeeded). Parts' trees that
 // fail the assembly's consistency check are an error: the object is
 // committed neither with a digest that might be wrong nor without one.
-func (q *Queue) multipartTree(ctx context.Context, space did.DID, plaintext bool, parts []registry.MultipartPart, trees map[int]*registry.PartTree, offsets []int64, body msbucket.BlobRefs) (blake3tree.Object, error) {
-	src := &bodySource{bodies: q.bodies, space: space, blobs: body, plaintext: plaintext}
+func (q *Queue) multipartTree(ctx context.Context, space did.DID, plaintext bool, parts []registry.MultipartPart, trees map[int]*registry.PartTree, offsets []int64, body msbucket.BlobRefs, stripes [][]byte) (blake3tree.Object, error) {
+	src := &bodySource{bodies: q.bodies, space: space, blobs: body, stripes: stripes, plaintext: plaintext}
 	ranges := make([]blake3tree.Range, 0, len(parts))
 	for i, p := range parts {
 		if t := trees[p.PartNumber]; t != nil && t.Offset == offsets[i] {
@@ -90,6 +91,7 @@ type bodySource struct {
 	bodies    BodyReader
 	space     did.DID
 	blobs     msbucket.BlobIndex
+	stripes   [][]byte
 	plaintext bool
 }
 
@@ -100,7 +102,7 @@ func (s *bodySource) rehash(ctx context.Context, start, end int64) (blake3tree.R
 		return blake3tree.Range{}, err
 	}
 	if end > start {
-		opener, err := s.bodies.BodyOpener(ctx, s.space, s.blobs, s.plaintext, start, end-1)
+		opener, err := s.bodies.BodyOpener(ctx, s.space, s.blobs, s.stripes, s.plaintext, start, end-1)
 		if err != nil {
 			return blake3tree.Range{}, err
 		}

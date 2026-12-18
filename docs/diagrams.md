@@ -55,7 +55,7 @@ flowchart LR
 
     client -->|"S3 REST"| ingot
     ingot -->|"/s3/request/authorize (every request on a local-cache miss)<br/>/s3/bucket/create, delete, list<br/>/s3/bucket/policy (?policy, the signed request)<br/>/s3/usage/report (egress counts, on ingot's own authority)"| hilt
-    ingot -->|"/blob/add, /ucan/conclude, GET /receipt/:task<br/>/blob/abort, /blob/remove, /index/add"| sprue
+    ingot -->|"/blob/add, /ucan/conclude, GET /receipt/:task<br/>/blob/abort, /blob/remove, /index/add<br/>/stripe/add, /stripe/remove (the conclude returns the /stripe/accept receipt)"| sprue
     ingot -->|"HTTP PUT blob bytes (allocated URL)"| piri
     ingot -->|"content/retrieve (UCAN, on read miss)"| piri
     ingot -->|"pgx + goose migrations"| pg
@@ -161,13 +161,14 @@ flowchart TB
 
 - `registry.Postgres` is one struct satisfying the registry seams
   (`Registry` plus the intent, location, inclusion, blob-ref, GC, multipart,
-  park, and catalog usage stores) and `logstore.Meta`.
+  park, stripe piece and catalog usage stores) and `logstore.Meta`.
 - `taskrunner` is libforge's package and imports nothing from ingot. `New` registers
   `s3frontend`'s handlers for every queue on the one runner
   `provideTaskRunner` builds, and `registry` returns the statements and task
   specs a handler commits with.
 - `uploader.Forge` is one struct behind `Uploader`,
-  `StreamingBodyUploader`, `DeferredBodyUploader`, and `BlobRemover`.
+  `StreamingBodyUploader`, `DeferredBodyUploader`, `BlobRemover`, and
+  `StripeUploader`.
 - `internal/testfakes` (test-only fakes), `tokenstore` (empty; only the
   dormant login paths would read it), `regionkey`, `tenantkey`, `revocation`,
   `blake3tree` and the `internal/` helpers are omitted. `blockstore/locator`'s indexer-backed
@@ -205,8 +206,8 @@ flowchart TB
     subgraph catr["the catalog route (dag-cbor blocks, asynchronous ship)"]
         commit["queue-bucket.commit: manifest + MST splice into OpStaging,<br/>one fsynced AppendBatch into the bucket's log,<br/>guarded root advance journaling the new blocks<br/>in Postgres (catalog_journal), 200 to the client"]
         seal["open segment seals at SealBytes / SealBlocks / SealAge<br/>(CAR + .idx + .ops)"]
-        ship["queue-bucket.ship: /blob/add the sealed CAR,<br/>PUT, conclude, accept"]
-        incl["blob_locations (the CAR) + shard_inclusions<br/>(inner byte ranges), then the guarded<br/>forge_root_cid advance, the segment's journal<br/>rows deleted, and retention"]
+        ship["queue-bucket.ship: /blob/add the sealed CAR<br/>(in a region that codes, its two stripes written on the<br/>segment's row, then /stripe/add of three copies),<br/>PUT, conclude, accept"]
+        incl["blob_locations (the CAR), or stripe_pieces for each<br/>copy (in a region that codes), + shard_inclusions<br/>(inner byte ranges), then the guarded<br/>forge_root_cid advance, the segment's journal<br/>rows deleted, and retention"]
         commit --> seal --> ship --> incl
     end
 
@@ -267,10 +268,11 @@ Sources: `s3frontend/object.go` (ingestBody), `s3frontend/stream.go`,
 ## PutObject: stream and upload in the request, commit on the bucket queue
 
 All network I/O runs in the request, before the commit. The commit is a
-`queue-bucket.commit` task on the bucket's subject, run sync for the request,
-so one change to a bucket runs at a time. It is a manifest write, an MST
-splice, one fsynced `AppendBatch`, and a guarded root advance written with
-the task. A `200` means the body is durable and accepted on the network, not
+`queue-bucket.commit-batch` task on the bucket's subject, which the request
+queues and waits for, so one change to a bucket runs at a time. A worker
+lands the bucket's queued commits together: a manifest write and an MST
+splice for each, then one fsynced `AppendBatch` and one guarded root advance
+written with the tasks. A `200` means the body is durable and accepted on the network, not
 merely buffered.
 
 ```mermaid
@@ -282,7 +284,7 @@ sequenceDiagram
     participant R as registry<br/>(Postgres)
     participant U as sprue
     participant P as piri
-    participant Q as queue-bucket.commit<br/>(the bucket's subject)
+    participant Q as queue-bucket.commit-batch<br/>(the bucket's subject)
     participant TX as bucketop.Tx
     participant L as logstore.Manager
 
@@ -300,6 +302,7 @@ sequenceDiagram
             B->>BC: CreateTemp: tee the same bytes into a .tmp-* file<br/>(none with cache_writes: false#59; a failed copy is dropped, the PUT goes on)
         end
         Note over B,P: a failed PUT fails the request: the allocation is aborted<br/>(within 10 s) and the client retries#59; so does UnsupportedDigestCode
+        Note over B,P: in a region that codes (stripe_k, stripe_m) the piece is a stripe chunk:<br/>/stripe/add allocates a slot per piece, the envelope is coded (5 MiB or more)<br/>or copied to three slots, one PUT per slot, and a sync queue-space-stripe.add<br/>on the subject of S concludes them under the multihash of S and records each piece where the receipt locates it
     end
     B->>R: PutEncryptionParams(region-wrapped CEK, FEE geometry) per blob
     loop each blob (concludeBody → addBlob)
@@ -323,12 +326,12 @@ sequenceDiagram
     Q->>TX: Begin (snapshot root)
     TX->>R: AllocVersionSeq (a multipart Complete in an Enabled bucket<br/>reserved its seq before the commit: see the multipart diagram)
     TX->>TX: applyPut: mint versionId ("null" unless versioning Enabled),<br/>manifest into OpStaging, re-check If-Match against the current version,<br/>MST splice (new nodes into staging), advance the working root
-    Note over TX: uploader.CaptureShipAuthority: every append captures the request<br/>proof store, if borrowable and it holds a /blob/add chain, as the<br/>space's ship authority, so a write with no body<br/>(a delete, a tag change) leaves one for its segment's ship
+    Note over TX: uploader.CaptureShipAuthority: every append captures the request<br/>proof store, if borrowable and it holds a /blob/add chain<br/>(/stripe/add in a region that codes), as the<br/>space's ship authority, so a write with no body<br/>(a delete, a tag change) leaves one for its segment's ship
     TX->>L: Tx.Append: AppendBatch(catalog blocks, OpRoot) with fsync
-    Q->>R: RootCommitWrites, written with the task's own commit:<br/>the batch's catalog blocks journaled under its segment (catalog_journal,<br/>skipped once the segment has shipped), the root's advance (guarded: it must<br/>find the root it started from), blob_refs gains this version, each claim<br/>taking over the write's pending reference (row deleted, expiry cancelled#59;<br/>an expired one fails the change: SlowDown), superseded version rows removed,<br/>a queue-space-shard.release task, due after the grace, per digest whose<br/>claims reached 0#59;<br/>the bucket's object totals gain this version and lose each discarded one,<br/>and the hour's object_usage row takes the totals
+    Q->>R: RootCommitWrites, written with the task's own commit:<br/>the batch's catalog blocks journaled under its segment (catalog_journal,<br/>skipped once the segment has shipped), the root's advance (guarded: it must<br/>find the root it started from), blob_refs gains this version, each claim<br/>taking over the write's pending reference (row deleted, expiry cancelled#59;<br/>an expired one fails the change: SlowDown), superseded version rows removed,<br/>a queue-space-shard.release task, due after the grace, per digest whose<br/>claims reached 0 (a queue-space-stripe.release for a stripe of a striped body)#59;<br/>the bucket's object and byte totals gain this version and lose each discarded one,<br/>and the hour's object_usage row takes the totals
     Q-->>B: the change's result (version id, seq)
     B-->>C: 200 + ETag (+ x-amz-version-id when versioning is configured)
-    Note over B,U: a task runner worker runs each queue-space-shard.release once its grace passes:<br/>crypto-shred (its blob_encryption_params row deleted), then /blob/remove
+    Note over B,U: a task runner worker runs each queue-space-shard.release once its grace passes:<br/>crypto-shred (its blob_encryption_params row deleted), then /blob/remove#59;<br/>a queue-space-stripe.release does the same for a stripe, with /stripe/remove
 ```
 
 - A streamed blob whose body fails aborts its allocation at once. One a
@@ -374,8 +377,14 @@ sequenceDiagram
   counts too, from the `queue-multipart-upload.add-part` that first records
   its part number until the upload's Complete or Abort. This is the set AWS
   reports for `NumberOfObjects`.
+- The bucket counts its stored bytes beside its objects: each version's size
+  as S3 bills it, from its commit until it is removed, and each part's from
+  its upload until it is replaced, left out at Complete or aborted. A part
+  uploaded again keeps the object count and changes the bytes. The size is
+  the object's, never its blobs' or pieces', so a region that codes counts
+  the same as one that does not.
 - The count is two totals on the bucket's row, the objects it has gained and
-  the objects it has lost, which only grow. The commit adds to them and copies
+  the objects it has lost, which only grow, and two more for the bytes. The commit adds to them and copies
   them to the current hour's `object_usage` row in the same transaction as the
   root's advance, so the count moves exactly when the version commits, and the
   write calls no other service.
@@ -388,7 +397,10 @@ sequenceDiagram
 Cross-references: [`architecture.md` §7.1](./architecture.md#71-write-single-shot-putobject).
 
 Sources: `s3frontend/object.go` (PutObject, ingestBody, concludeBody),
-`queue/spaceshardqueue/spaceshardqueue.go` (Add, runAdd, runExpire), `s3frontend/stream.go` (WriteSizedBlob), `queue/shardqueue/shardqueue.go`
+`queue/spaceshardqueue/spaceshardqueue.go` (Add, runAdd, runExpire),
+`s3frontend/stripe.go` (writeStripe), `s3frontend/shardref.go` (addBlob, addStripe),
+`queue/spacestripequeue/stripe.go` (Add, runAdd),
+`queue/spacequeuelib/spacequeuelib.go` (TakePendingRef), `s3frontend/stream.go` (WriteSizedBlob), `queue/shardqueue/shardqueue.go`
 (Cache), `blockstore/blobcache.go`, `bucket/sized.go`, `uploader/stream.go`,
 `s3frontend/copy.go` (CopyObject, copySourceBucket),
 `queue/bucketqueue/version.go` (applyPut), `queue/bucketqueue/bucketqueue.go` (Commit, runCommit),
@@ -426,6 +438,7 @@ sequenceDiagram
         Note over B,LY: Current for the head, otherwise seek the prev tree at<br/>RevSeqKey(seq) and confirm the stored VersionID (see version-tree)
     end
     Note over B: delete marker: 404 NoSuchKey (current) or 405 (versioned),<br/>then preconditions and selectBytes (Range, or partNumber via Body.PartSizes)
+    Note over B: a body stored as stripes reads each stripe's record<br/>from the catalog under S (storedBodyOpener)
     B->>R: bodyOpener: unless the manifest marks the body plaintext,<br/>blob_encryption_params + blob_locations for the blobs the range covers,<br/>one query each (a missing row fails the read)
     loop each covering blob or catalog block
         opt encrypted blob (FEE)
@@ -443,10 +456,18 @@ sequenceDiagram
             alt whole blob in blob_locations
                 LC-->>LY: provider URL + whole-blob range
             else inner block via shard_inclusions
-                LC-->>LY: shard location + inclusive byte range
+                LC-->>LY: the shard's location, or every copy's from stripe_pieces,<br/>+ inclusive byte range
+            else a stripe's piece via stripe_pieces (by the piece's digest)
+                LC-->>LY: every located row's provider URL, open-ended range
             end
-            LY->>P: content/retrieve (UCAN, audience = the commitment's provider,<br/>proofs from reqscope.ProofStore#59;<br/>narrowed to the ciphertext span for an encrypted blob)
-            P-->>LY: ranged bytes, length-checked
+            Note over LY: authority and range checked once#59; locations shuffled#59;<br/>nodes this request saw fail skipped (NodeMemory)
+            loop one location at a time, each once, until the range is read
+                LY->>P: content/retrieve (UCAN, audience = the commitment's provider,<br/>proofs from reqscope.ProofStore#59;<br/>from the byte reached, narrowed to the ciphertext span for an encrypted blob)
+                P-->>LY: ranged bytes, length-checked
+                opt no answer, broken off, stalled (5s first byte, 15s after), NotAllocated or InternalServerError
+                    Note over LY: next location from the byte reached#59; the node is remembered<br/>for the request unless NotAllocated#59; any other error fails the read
+                end
+            end
         end
         opt encrypted blob (FEE)
             Note over B: aesstream.SpanReader decrypts the span as it streams#59;<br/>a tampered chunk fails authentication mid-stream (ErrCorrupted)
@@ -460,6 +481,16 @@ sequenceDiagram
   the `Cached` LRU.
 - The indexer-backed locator (`blockstore/locator`) compiles but is never
   injected; `module.go` always wires `LocalLocator`.
+- A body stored as stripes is read stripe by stripe: the record, read from
+  the catalog under S, gives the stored size and the pieces, and the
+  stripe's data pieces (or one copy) are located through `stripe_pieces`
+  and fetched in parallel. A piece the read tier gives up on is read around
+  from k of the others, not asked again (`s3frontend/stripe_read.go`); any
+  other error fails the read; fewer than k before the first byte is a 503,
+  after it a short body. A chunk that fails authentication finds the piece
+  that sent wrong bytes by leaving each out in turn, or the copy being read
+  (`s3frontend/stripe_check.go`), and the read goes on without it and its
+  node.
 - Manifest coordinates are plaintext: blob offsets, `Body.Size`, ETag and
   Content-Length never change with encryption. A blob's digest names the
   stored — for an encrypted blob, ciphertext — bytes; only the per-blob open
@@ -474,7 +505,7 @@ Cross-references: [`architecture.md` §7.4](./architecture.md#74-read-getobject)
 [§8](./architecture.md#8-retrieval-addressing-when-bodies-need-a-sharded-dag-index).
 
 Sources: `s3frontend/object.go` (GetObject, HeadObject, selectBytes),
-`s3frontend/version.go` (resolveVersion), `s3frontend/decrypt.go`
+`s3frontend/stripe.go` (recordsByStripe), `s3frontend/stripe_read.go`, `s3frontend/stripe_check.go`, `s3frontend/version.go` (resolveVersion), `s3frontend/decrypt.go`
 (bodyOpener, decryptingOpener), `bucket/chunker.go` (BlobRangeOpener),
 `blockstore/layered.go`, `blockstore/blobcache.go`,
 `blockstore/forge.go` (doRetrieve), `blockstore/cache.go`,
@@ -526,13 +557,14 @@ sequenceDiagram
             B->>U: /blob/abort the surplus allocation
         end
     end
+    Note over B,U: in a region that codes the part's pieces are stripes instead (see the PutObject diagram):<br/>each stripe's queue-space-stripe.add that parks (Park) concludes nothing and stores<br/>each piece's put state on its stripe_pieces row, and the part row is recorded parked with the stripes' records
     B->>M: run sync: queue-multipart-upload.add-part, behind the upload's other changes<br/>(waiting past 30 s: SlowDown)
-    M->>R: PartWrites, with the task's commit: the part row (parked, span_lengths), open sessions<br/>only (otherwise NoSuchUpload)#59; the adds' references taken over (rows deleted, expiries<br/>cancelled)#59; a queue-space-shard.release task, due now, for each blob the replaced row<br/>named and this part does not, returned to run#59; a refused part expires its references at once (dropRefsNow)
+    M->>R: PartWrites, with the task's commit: the part row (parked, span_lengths), open sessions<br/>only (otherwise NoSuchUpload)#59; the adds' references taken over (rows deleted, expiries<br/>cancelled)#59; a queue-space-shard.release task, due now, for each blob the replaced row<br/>named and this part does not (a queue-space-stripe.release for a stripe of a replaced row<br/>stored as stripes), returned to run#59; a refused part expires its references at once (dropRefsNow)
     M->>A: in the same commit: queue the upload's accept,<br/>a replacement due now (at most one pending per upload)
     B->>U: releaseNow: wait for the workers to run the tasks above, due at once (/blob/abort of the parks#59;<br/>a blob another part or the session still names is stale for that reference)
     B-->>C: part ETag (part md5#59; for a copy, of the copied bytes)
     A->>R: GetSession (nothing to do unless open)#59; ListParkedParts, a page at a time
-    A->>S: with the task's commit: a queue-space-shard.accept per blob of the parked parts,<br/>a replacement due now (at most one pending per blob)#59; a part with no blobs accepted
+    A->>S: with the task's commit: a queue-space-shard.accept per blob of the parked parts,<br/>or a queue-space-stripe.accept per stripe of a parked part stored as stripes,<br/>a replacement due now (at most one pending per blob or stripe)#59; a part with no blobs accepted
     Note over S: runs under the blob's subject, so never beside the blob's release<br/>or a write's add of it
     alt located (a dedup)
         S->>S: nothing to conclude
@@ -543,6 +575,7 @@ sequenceDiagram
     end
     S->>R: with the task's commit: park swapped for the location while the concluded park<br/>(by AddTask) stands#59; intent accepted (published stays)#59; a park beside a standing<br/>location dropped#59; the blob taken off its parts' lists of blobs still to accept, while it is located, and a part left with none accepted
     Note over S,R: a failed conclude fails the task and records nothing#59; the retry concludes again<br/>(a repeat to sprue)#59; 5 attempts from 5 s, doubling, up to 1 min
+    Note over S,R: a parked stripe's queue-space-stripe.accept does the same under the stripe's subject:<br/>it concludes the stored pieces (/stripe/accept receipt), locates each piece, clears the put state<br/>and takes the stripe off its parts' lists#59; a stripe the upload service does not accept<br/>loses its put state, and its accept fails for good
     C->>B: CompleteMultipartUpload(parts)
     B->>M: run sync: queue-multipart-upload.complete, to start within the complete wait (10 s)<br/>behind the upload's other changes, another Complete included
     alt it did not start in time
@@ -561,24 +594,24 @@ sequenceDiagram
         end
         Note over B,C: from here the body is padded with a newline every<br/>complete_multipart_keepalive (5 s), and any error goes in the 200's body
         M->>R: manifest spans from each part's span_lengths<br/>(rows without them: intent size + FEE geometry)
-        M->>S: queue the accept of each blob of the named parts still parked, committed at once,<br/>then bring them forward and wait for them, within the accept wait (30 s) in all#59;<br/>their writes commit before Complete reads the parts and assembles the tree
+        M->>S: queue the accept of each blob or stripe of the named parts still parked, committed at once,<br/>then bring them forward and wait for them, within the accept wait (30 s) in all#59;<br/>their writes commit before Complete reads the parts and assembles the tree
         alt the accepts did not finish in time
             B-->>C: OperationAborted in the 200's body#59; the upload stays open
-        else a named part still parked (its blob's accept failed)
+        else a named part still parked (its blob's or stripe's accept failed)
             B-->>C: an error in the 200's body, for the client to retry#59; the upload stays open
-        else a named part not accepted with the blobs the request validated
+        else a named part not accepted with the blobs or stripes the request validated
             B-->>C: InvalidPart in the 200's body#59; the upload stays open<br/>for the client to upload the part again
         else every named part accepted
             M->>Q: run sync as a child: queue-bucket.commit, a Put under what was reported<br/>(see the PutObject diagram), with its reserved version and If-Match/If-None-Match#59;<br/>refused (errReservationSuperseded) if the key gained a later seq,<br/>or the versioning no longer fits the report#59; the claims land<br/>with the root's advance, set-based
-            M->>R: in the same commit: the session moves open to completed (guarded), the part trees<br/>are deleted, a release due now of each unlisted part's blob, and<br/>queue-multipart-upload.reap due one session TTL out
+            M->>R: in the same commit: the session moves open to completed (guarded), the part trees<br/>are deleted, a release due now of each unlisted part's blob or stripe, and<br/>queue-multipart-upload.reap due one session TTL out
             B->>U: releaseNow: the unlisted parts' releases, within 10 s
             B-->>C: the result ends the body: ETag = md5-of-part-md5s + "-N"
         end
     end
     C->>B: AbortMultipartUpload
     B->>M: run sync: queue-multipart-upload.abort (completed or gone: NoSuchUpload)
-    M->>R: with the task's commit: a queue-space-shard.release, due now, for each part blob still<br/>there to release (published or missing intents skipped)#59; the session deleted (parts cascade)
-    B->>U: releaseNow, within 10 s in all: per blob, crypto-shred, then /blob/abort a parked blob<br/>(cause = AddTask) or /blob/remove an accepted one#59; local rows deleted<br/>in the task's commit#59; the task runner retries the rest
+    M->>R: with the task's commit: a queue-space-shard.release, due now, for each part blob still<br/>there to release, or a queue-space-stripe.release for a part's stripe (published or missing<br/>intents skipped)#59; the session deleted (parts cascade)
+    B->>U: releaseNow, within 10 s in all: per blob, crypto-shred, then /blob/abort a parked blob<br/>(cause = AddTask) or /blob/remove an accepted one, or /stripe/remove a stripe#59; local rows deleted<br/>in the task's commit#59; the task runner retries the rest
     Note over M,R: the auto-abort runs the same task, async, one session TTL after the create: an<br/>open upload only, nothing otherwise, retried without limit (1 s to 5 min)#59; the reap,<br/>one session TTL after a Complete, deletes the completed session and its parts and releases nothing
 ```
 
@@ -612,6 +645,12 @@ sequenceDiagram
 - A blob with neither a park nor a location when its accept reaches it has
   gone from its provider. The accept leaves its part `parked`, and Complete
   answers `InvalidPart`; nothing keeps a part's bytes to upload them again.
+- A part stored as stripes names stripes in its row, which carries their
+  records (`stripe_records`). Its accepts and releases are
+  `queue-space-stripe` tasks on the subject of the space and the multihash
+  of S, queued, brought forward and waited for as a blob's are. A stripe the
+  upload service does not accept loses its put state: its part stays
+  `parked`, and Complete answers `InvalidPart`.
 - Complete reports its response headers through versitygw's
   `CompleteMultipartUploadReportingHeaders` before it accepts the parts,
   and the response commits to 200 at the report, as S3's does. A reserved
@@ -626,6 +665,8 @@ Sources: `s3frontend/multipart.go` (all verbs, ingestPart, parkBlobs),
 `queue/multipartqueue/multipartqueue.go` (runCreate, runAddPart, runAbort,
 sessionReleases, runReap), `queue/multipartqueue/complete.go` (complete),
 `queue/multipartqueue/accept.go` (runAccept, acceptRequested),
+`s3frontend/shardref.go` (parkStripe), `queue/spacestripequeue/stripe.go`
+(Park, runAccept),
 `registry/multipartqueue.go` (PartWrites, CompletedSession),
 `queue/bucketqueue/version.go` (Reserve, applyPut), `queue/bucketqueue/bucketqueue.go` (putPreCheck),
 `queue/spaceshardqueue/spaceshardqueue.go` (runAccept), `registry/accept.go`,
@@ -639,12 +680,13 @@ sessionReleases, runReap), `queue/multipartqueue/complete.go` (complete),
 A part row's `state` is the upload's acceptance queue. A blob's accept
 marks `accepted` the parked parts that name it once all their blobs are
 located, so a row a later upload of the same part number replaced, which
-names other blobs, waits for those blobs' accepts.
+names other blobs, waits for those blobs' accepts. A part stored as stripes
+names stripes, and each stripe's accept marks it the same way.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> parked : queue-multipart-upload.add-part (UploadPart, once its blobs are parked)#59;<br/>queues the upload's accept in the same transaction
-    parked --> accepted : the queue-space-shard.accept of its last blob to be located#59;<br/>a part with no blobs, by the upload's accept
+    [*] --> parked : queue-multipart-upload.add-part (UploadPart, once its blobs or stripes are parked)#59;<br/>queues the upload's accept in the same transaction
+    parked --> accepted : the queue-space-shard.accept of its last blob to be located,<br/>or the queue-space-stripe.accept of its last stripe#59;<br/>a part with no blobs, by the upload's accept
     parked --> [*] : replaced (releases queued with the replacement),<br/>or the session's teardown cascades
     accepted --> [*] : replaced (releases queued with the replacement),<br/>or the session's teardown cascades
 ```
@@ -652,8 +694,11 @@ stateDiagram-v2
 - A part with a blob that has neither a park nor a location stays `parked`:
   its blob has gone from its provider, and Complete refuses the part
   (`InvalidPart`), since nothing keeps a part's bytes to upload them again.
-- A replacement queues releases for the blobs the replaced row named and the
-  new one does not, in the same transaction. Each is stale while a part, a
+  So does a part with a stripe the upload service did not accept, whose put
+  state its accept cleared.
+- A replacement queues releases for the blobs or stripes the replaced row
+  named and the new one does not, in the same transaction, each on the queue
+  of the replaced row's kind. Each is stale while a part, a
   claim or a pending reference in the space still names its blob. The
   request runs them itself when it can, rather than leave them to the
   runner's workers.
@@ -724,23 +769,26 @@ flowchart TB
     end
 
     uploading -->|"single-shot write's queue-space-shard.add: conclude, accept,<br/>or a blob_locations hit (dedup, the stream aborted);<br/>an object's local copy is adopted into the cache"| accepted
+    uploading -->|"single-shot write's stripe's queue-space-stripe.add: stripe_pieces rows<br/>written, the pieces' puts concluded (/stripe/accept receipt),<br/>each piece located"| accepted
     uploading -->|"part's queue-space-shard.add (parkBlobs):<br/>the part streamed to its provider;<br/>blob_parks row written"| parked
     parked -->|"queue-space-shard.accept (queued by the upload's accept, in the background<br/>or run by Complete): /ucan/conclude; its commit swaps the blob_parks row for blob_locations"| accepted
-    uploading -->|"queue-space-shard.release, queued by the expiry of a failed add's<br/>pending reference (brought forward by Add): /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit"| gone([deleted])
-    parked -->|"queue-space-shard.release: /blob/abort (cause AddTask),<br/>or /blob/remove if the provider says accepted;<br/>rows deleted in the task's commit"| gone
-    accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
-    published -->|"queue-space-shard.release (committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted"| gone
+    uploading -->|"part's stripe's queue-space-stripe.add that parks (parkBlobs, Park):<br/>nothing concluded; each piece's put state<br/>written to its stripe_pieces row"| parked
+    parked -->|"queue-space-stripe.accept (queued by the upload's accept, in the background<br/>or run by Complete): /ucan/conclude of the stored pieces<br/>(/stripe/accept receipt); its commit locates each piece<br/>and clears the put state"| accepted
+    uploading -->|"queue-space-shard.release, queued by the expiry of a failed add's<br/>pending reference (brought forward by Add): /blob/remove<br/>(idempotent: the accept may have landed, its location not);<br/>rows deleted in the task's commit;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove"| gone([deleted])
+    parked -->|"queue-space-shard.release: /blob/abort (cause AddTask),<br/>or /blob/remove if the provider says accepted;<br/>rows deleted in the task's commit;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove,<br/>piece rows deleted with their put state"| gone
+    accepted -->|"queue-space-shard.release (never committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove,<br/>piece rows deleted, no cached copy"| gone
+    published -->|"queue-space-shard.release (committed):<br/>/blob/remove;<br/>rows deleted in the task's commit;<br/>cached copy evicted;<br/>a stripe's is a queue-space-stripe.release: /stripe/remove,<br/>piece rows deleted, no cached copy"| gone
 
     accepted -->|"queue-bucket.commit: the claim, with the root's advance"| published
 
     accepted -.->|"queue-shard.evict at the TTL,<br/>or SweepLocalBlobs over budget;<br/>state unchanged"| evicted[["cached file evicted"]]
     published -.->|"queue-shard.evict at the TTL,<br/>or SweepLocalBlobs over budget;<br/>state unchanged"| evicted
-    W -->|"each blob's queue-space-shard.add"| pend["blob_pending_refs row<br/>(the write's pending reference, 24 h)"]
+    W -->|"each blob's queue-space-shard.add,<br/>each stripe's queue-space-stripe.add"| pend["blob_pending_refs row<br/>(the write's pending reference, 24 h)"]
     pend -->|"queue-bucket.commit: the claim takes it over<br/>(row deleted, expiry cancelled)"| refs
-    pend -->|"queue-space-shard.expire at the deadline:<br/>row dropped; nothing else referencing<br/>the blob queues its release, due at once"| gone
+    pend -->|"the expire of the add's queue at the deadline:<br/>row dropped; nothing else referencing<br/>the blob or stripe queues its release, due at once"| gone
     published -->|"queue-bucket.commit: the root's advance adds this version's claim"| refs["blob_refs rows<br/>(digest, bucket, key, version_id)"]
     refs -->|"version delete or overwrite removes its row"| zero{"no claim left<br/>for (space, digest)?"}
-    zero -->|yes| rel["queue-space-shard.release queued in the same transaction,<br/>due after release_grace<br/>(the published → deleted edge runs it,<br/>stale if CountReferences finds any reference)"]
+    zero -->|yes| rel["queue-space-shard.release (queue-space-stripe.release for a stripe<br/>of a striped body) queued in the same transaction,<br/>due after release_grace<br/>(the published → deleted edge runs it,<br/>stale if CountReferences finds any reference)"]
     zero -->|no| keep["blob retained<br/>(still referenced)"]
 ```
 
@@ -787,6 +835,25 @@ flowchart TB
   a deleted object's bytes (plaintext bucket) while that object's release is
   within its reader grace keeps the blob: the release finds the reference
   and is stale.
+- A stripe's tasks are on `queue-space-stripe`, on the subject of the space
+  and the multihash of S. Its add writes the intent and the `stripe_pieces`
+  rows with the reference before it concludes the pieces' puts. An add
+  that parks (`Park`, a multipart part's stripe) concludes nothing and
+  stores each piece's put state on its row, and the stripe's
+  `queue-space-stripe.accept` concludes
+  the stored pieces, locates them and clears the put state; a stripe the
+  upload service does not accept loses its put state and its accept fails
+  for good. Its release sends `/stripe/remove` and deletes the rows and the
+  intent in the task's commit; a stripe has no location or cached copy, and
+  its park is on its piece rows. The manifest says
+  which digests are stripes': a commit that discards a striped body lists
+  the stripes' releases it owes apart from the blobs', and each queue queues
+  its own (`QueueWrites`); a claim of a stripe cancels the expiry it takes
+  over on the stripe queue the same way. A part row stored as stripes says
+  the same of its digests (`stripe_records`): its write lists its
+  references' expiries and the releases of a striped row it replaces as
+  stripes', and an abort and a Complete list the stripes of the parts they
+  drop apart from the blobs and queue their releases on the stripe queue.
 - A same-space copy takes a pending reference to each source blob through a
   copy-mode `queue-space-shard.add`, which fails the copy with NoSuchKey
   unless the space has the blob located; its claims take the references
@@ -804,13 +871,18 @@ Sources: `registry/stores.go` (state consts), `s3frontend/object.go`
 `s3frontend/multipart.go` (parkBlobs),
 `queue/multipartqueue/multipartqueue.go` (sessionReleases),
 `queue/multipartqueue/accept.go`, `registry/accept.go`, `queue/spaceshardqueue/spaceshardqueue.go`
-(runRelease, runAdd, runExpire),
+(runRelease, runAdd, runExpire), `queue/spacestripequeue/stripe.go`
+(runAdd, runAccept, runRelease), `queue/spacestripequeue/spacestripequeue.go`
+(runExpire), `queue/spaceshardqueue/names.go` and
+`queue/spacestripequeue/names.go` (QueueWrites),
+`queue/spacequeuelib/spacequeuelib.go` (TakePendingRef, NeedsRelease,
+ShredParams),
 `registry/stores_postgres.go` (CountReferences, PendingRefByExpiry),
 `registry/bucketcommit.go` (claimWrites, dropWrites), `registry/multipartqueue.go`
 (refWrites),
 `registry/release.go` (ReleasedRows, ReleasedIntent, PendingRef),
-`uploader/blob.go` (ConcludeBlobs,
-AbortBlob, RemoveBlob). Review when these change.
+`registry/stripe.go`, `uploader/blob.go` (ConcludeBlobs,
+AbortBlob, RemoveBlob), `uploader/stripe.go`. Review when these change.
 
 ## Per-key version storage: manifest arm, leaf arm, prev tree
 
@@ -823,7 +895,7 @@ flowchart TB
     root["bucket MST root<br/>(buckets.root_cid)"]
     leafk["MST leaf: plain object key"]
     union["ValueUnion<br/>(exactly one arm)"]
-    mans["arm /objectmanifest/1<br/>single-version key:<br/>the manifest itself, one-block read<br/>(/objectmanifest/0 decodes into it)"]
+    mans["arm /objectmanifest/1<br/>single-version key:<br/>the manifest itself, one-block read<br/>(/objectmanifest/0 decodes into it;<br/>/objectmanifest/2 holds a striped body's)"]
     leaf["arm /objectleaf/0<br/>ObjectLeaf"]
     cur["Current: VersionNode<br/>(Seq, VersionID, Manifest CID)"]
     prev["Prev: per-key sub-MST of noncurrent versions<br/>keyed RevSeqKey(seq): %016x of bit-inverted seq,<br/>so a forward walk is newest-first"]
@@ -968,7 +1040,7 @@ flowchart TB
     kp -->|"CaptureShipAuthority<br/>at every queue-bucket.commit append,<br/>borrowable stores only"| commit
     commit --> catship["queue-bucket.ship"]
     ship -->|"no commit capture<br/>holding a chain"| catship
-    kp -->|"CaptureAuthority when a write<br/>queues a release"| relargs["queue-space-shard.release args:<br/>/blob/remove and /blob/abort chains"]
+    kp -->|"CaptureAuthority when a write<br/>queues a release"| relargs["queue-space-shard.release args:<br/>/blob/remove and /blob/abort chains#59;<br/>queue-space-stripe.release args:<br/>the /stripe/remove chain"]
     ship --> async["releases, aborts and<br/>registration renewals"]
     relargs -->|"read first"| async
     static --> hc["hilt client:<br/>every /s3/* invocation"]
@@ -986,8 +1058,7 @@ flowchart TB
 - The ship authority holds a request's store past the request only when the
   IAM layer marked it borrowable (`reqscope.BorrowableKey`, read through
   `reqscope.BorrowableProofStore`), which it does for the key's own
-  `DelegationCache` only. A request authorized off a response carrying a
-  revoked delegation spends a store of its own, marked not borrowable.
+  `DelegationCache` only.
 - A revocation drops the key's store from `KeyProofs`, but a captured store
   stays in use: no chain it assembles uses a delegation the revocation named,
   so the spaces its other grants cover keep shipping.
@@ -997,7 +1068,8 @@ flowchart TB
   operation the ship's commands, but a narrower key's grant (tagging,
   retention) lacks the release, abort and registration commands the
   upload's capture also serves. The ship uses the commit's capture only when
-  it holds a `/blob/add` chain for the space (an older key's grant, or an
+  it holds a `/blob/add` chain for the space, a `/stripe/add` chain in a
+  region that codes (an older key's grant, or an
   expired or revoked delegation, may not), and the upload's otherwise. Both
   last an hour and live in memory: a segment whose ship keeps failing past
   that, or across a restart, has no authority until the bucket's next
@@ -1071,7 +1143,8 @@ sequenceDiagram
         I->>H: /s3/request/authorize (the signed request)
         H-->>I: account, derived SigV4 key,<br/>effective action set, fresh delegations<br/>and the chain from each bucket they rest on
         alt response names a revoked delegation
-            I->>I: authorize this request from it,<br/>cache nothing
+            I-->>G: SlowDown, nothing cached
+            G-->>C: 503, the client sends it again
         else
             I->>K: delegations + the action set, keyed by each bucket hilt named<br/>(the addressed bucket and a copy's source)
         end
@@ -1132,6 +1205,8 @@ erDiagram
         boolean closing "set by DeleteBucket's queue-bucket.close"
         bigint objects_added "versions and delete markers ever committed"
         bigint objects_removed "versions and delete markers ever discarded"
+        bigint bytes_added "sizes of the versions and parts ever stored"
+        bigint bytes_removed "sizes of the versions and parts ever removed"
     }
     segments {
         bigint seq PK "from segment_seq"
@@ -1141,6 +1216,8 @@ erDiagram
         bytea sha256
         bigint shipped_at
         bytea index_digest
+        bytea car_stripe "S when the CAR is a stripe; set before the ship sends"
+        bytea index_stripe "S when the index blob is a stripe"
         bigint dead_bytes "dead on arrival; NULL = unmeasured"
         bigint retired_at
     }
@@ -1165,8 +1242,8 @@ erDiagram
         text space "claim index (space, digest)"
     }
     blob_pending_refs {
-        uuid add_task PK "the queue-space-shard.add that took it"
-        uuid expire_task UK "the queue-space-shard.expire due at the deadline"
+        uuid add_task PK "the queue-space-shard.add or queue-space-stripe.add that took it"
+        uuid expire_task UK "the expire of the same queue, due at the deadline"
         text space
         bytea digest
         timestamptz deadline "24 h after the add"
@@ -1185,6 +1262,18 @@ erDiagram
         text provider "provider DID"
         text url
         bigint size
+    }
+    stripe_pieces {
+        text space PK
+        bytea stripe PK "multihash of S"
+        int slot PK
+        bytea digest "the piece's multihash"
+        text provider "provider DID, from the /stripe/accept receipt"
+        text url
+        bigint size "put state, while the stripe is parked"
+        bytea add_task "put state: /stripe/add task CID"
+        bytea accept_task "put state: /stripe/accept task CID"
+        bytea put_invocation "put state: sensitive, cleared when the stripe is accepted"
     }
     blob_encryption_params {
         text space PK
@@ -1227,6 +1316,7 @@ erDiagram
         bigint span_lengths "each blob's span in the object, bytes before encryption (digests are of the stored blob); NULL before 00030"
         text checksum
         text state "parked, accepted: the upload's accept queue"
+        bytea stripe_records "a part stored as stripes: each stripe's record, written by Complete; NULL for a part of blobs"
     }
     multipart_part_trees {
         text upload_id PK, FK
@@ -1265,6 +1355,10 @@ erDiagram
         bigint removed "the bucket's objects_removed as of the hour"
         bigint added_reported "the total the auth service last acknowledged"
         bigint removed_reported "the total the auth service last acknowledged"
+        bigint bytes_added "the bucket's bytes_added as of the hour"
+        bigint bytes_removed "the bucket's bytes_removed as of the hour"
+        bigint bytes_added_reported "the total the auth service last acknowledged"
+        bigint bytes_removed_reported "the total the auth service last acknowledged"
         timestamptz dirty_since "when its unreported part became due: its first change since the last ack, or the ack of a report it outgrew; NULL when up to date"
     }
 
@@ -1277,6 +1371,7 @@ erDiagram
     buckets ||..o{ blob_refs : "by bucket name, no FK"
     blob_locations ||..o{ shard_inclusions : "by shard_digest"
     blob_locations ||..o| blob_encryption_params : "by (space, digest), deliberately no FK"
+    upload_intents ||..o{ stripe_pieces : "by (space, stripe = digest)"
     multipart_parts ||..o{ blob_parks : "digests in blob_digests"
 ```
 
@@ -1341,14 +1436,14 @@ sequenceDiagram
     Note over Q,R: nothing the bucket reads is released below
     Q->>L: QuiesceBucketLog (seal the open segment, close the store)#59;<br/>no ship is in flight, since ships share the subject
     loop ReleaseRetiredSegments: each retired segment
-        L->>U: /blob/remove its CAR + index blob
+        L->>U: its CAR + index blob, one remove each: /stripe/remove of the stripe<br/>the row names, or /blob/remove when it names none
         L->>R: DeleteSegment (its row, once both are released)
     end
-    Q->>L: ShippedSegmentDigests (each unretired CAR + its index blob,<br/>sealed-but-unshipped over-listed, release is idempotent)
-    loop each digest
-        Q->>U: /blob/remove (release the space's registration)
+    Q->>L: ShippedSegmentBlobs (each unretired CAR + its index blob, with the stripe<br/>the segment's row names for it, sealed-but-unshipped over-listed with its<br/>index stripe, release is idempotent)
+    loop each blob
+        Q->>U: one remove: /stripe/remove of the stripe the row names (whatever the region's<br/>scheme setting), or /blob/remove of its digest when the row names none
     end
-    Q->>R: DrainSpace: lend the request's authority for the space, Expedite its pending<br/>queue-space-shard.release tasks (subject space/*) and wait for the workers to run them (/blob/remove each)#59;<br/>a release still waiting fails the delete for the client to retry
+    Q->>R: lend the request's authority for the space, then each queue's DrainSpace in turn:<br/>Expedite its pending queue-space-shard.release tasks, then its queue-space-stripe.release tasks<br/>(subject space/*), and wait for the workers to run them (/blob/remove or /stripe/remove each)#59;<br/>a release still waiting fails the delete for the client to retry
     Q->>H: /s3/bucket/delete with the signed S3 request (hilt refuses while registrations remain)#59;<br/>a refusal checkpoints the closing mark cleared, not found finishes the delete,<br/>a failed call leaves the bucket closing for a retry
     Q->>L: RemoveBucketLog, best-effort (directory + segment rows), while the row holds the name:<br/>the log is the name's, and a bucket created under it later runs under its own space
     Q->>R: the task's commit deletes the local row (its catalog_journal rows cascading)
@@ -1357,7 +1452,7 @@ sequenceDiagram
 ```
 
 - The log seams (`QuiesceBucketLog`, `ReleaseRetiredSegments`,
-  `ShippedSegmentDigests`, `RemoveBucketLog`) are type-asserted on `blockstore.Log`: a plain `Store`
+  `ShippedSegmentBlobs`, `RemoveBucketLog`) are type-asserted on `blockstore.Log`: a plain `Store`
   without them silently no-ops, which is the trap this diagram documents.
 - A failure after the root is checkpointed empty (hilt refusing, a release
   erroring) leaves the bucket functional: it lists empty, the closed store
@@ -1372,6 +1467,7 @@ Sources: `s3frontend/bucket.go` (DeleteBucket),
 `s3frontend/multipartqueue.go` (abortUpload),
 `queue/multipartqueue/multipartqueue.go` (runAbort, Reap, runReap),
 `queue/spaceshardqueue/spaceshardqueue.go` (DrainSpace),
+`queue/spacestripequeue/spacestripequeue.go` (DrainSpace),
 `logstore/manager.go`. Review when these change.
 
 ## Package-to-diagram map
@@ -1386,7 +1482,8 @@ listed diagrams (each diagram's `Sources:` footer names its exact files).
 | `queue/bucketqueue/` | put, multipart, blob-lifecycle, version-tree, gc-candidates, delete-bucket, logstore-pipeline |
 | `s3frontend/multipart.go`, `queue/multipartqueue/`, `registry/multipartqueue.go` | multipart, part-states, multipart-states, blob-lifecycle, delete-bucket |
 | `registry/accept.go` | multipart, part-states, blob-lifecycle |
-| `queue/spaceshardqueue/spaceshardqueue.go` | put, multipart, part-states, blob-lifecycle, delete-bucket |
+| `queue/spaceshardqueue/`, `queue/spacequeuelib/` | put, multipart, part-states, blob-lifecycle, delete-bucket |
+| `queue/spacestripequeue/` | blob-lifecycle, delete-bucket |
 | `queue/shardqueue/shardqueue.go`, `s3frontend/localblob_sweep.go` | put, blob-lifecycle |
 | `s3frontend/stream.go` | put, multipart, block-routes, blob-lifecycle |
 | `s3frontend/bucket.go` | context, delete-bucket |

@@ -77,10 +77,21 @@ A write splits into two paths:
   Identical bytes dedup by digest; a reference index (`blob_refs`) counts
   which versions still claim each blob and releases it (`/blob/remove`) when
   the count reaches zero.
+  With the scheme setting set (`stripe_k` and `stripe_m`, off by default) the
+  region codes: a PutObject or CopyObject body and each multipart part is
+  stored as erasure coding stripes through `/stripe/add`, each stripe chunk of 5 MiB or more coded
+  into `stripe_k` data pieces and `stripe_m` parity pieces, in cells of at
+  most `stripe_cell_cap` bytes (1 MiB by default), and a smaller one
+  stored as three full copies, and released with `/stripe/remove`. A GET
+  reads such a body from each stripe's data pieces, or from one copy, and
+  reads around a piece that fails, or that sends wrong bytes, from the
+  others.
 - **The catalog** (the dag-cbor MST nodes and manifests) journals to a local
   per-bucket log, seals into CAR segments by size, block count or age, and
   ships to the bucket's Forge space as a `queue-bucket.ship` task queued when
-  a segment seals;
+  a segment seals; in a region that codes each segment and its index blob
+  are stored as three full copies through `/stripe/add`, named on the
+  segment's row before they are sent so that DeleteBucket removes them;
   shipping advances the bucket's `forge_root_cid` under a guard. See
   [`logstore/README.md`](./logstore/README.md).
 
@@ -232,15 +243,30 @@ every one it finds.
 | `ingot.local_blobs.removals`, `ingot.local_blobs.removed_bytes` | Files and bytes removed, by `reason`: `released`, `expired` (its `cache_ttl` ran out), `budget`, `orphan` (an unfinished write's temporary file) |
 | `ingot.local_blobs.reads` | Body-blob reads, by `tier`: `local` or `network` (the local hit ratio) |
 
+Every commit waits for its catalog blocks to be written to the bucket's log
+and fsynced:
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.catalog.append.duration` | Time to write one batch of catalog blocks to its bucket's log and fsync it, after the wait for the log's lock. Bounds run from 0.5 ms to 10 s. It rises when the drive holding the segments is busy |
+
 Multipart uploads' parts are accepted while the client uploads them, each
-blob by a `queue-space-shard.accept` task the upload's
+blob by a `queue-space-shard.accept` task and each stripe of a part stored
+as stripes by a `queue-space-stripe.accept` task, which the upload's
 `queue-multipart-upload.accept` queues (see DESIGN_NOTES), and report:
 
 | Metric | Meaning |
 | -- | -- |
 | `ingot.multipart.parked_age` | Seconds the oldest parked part of an open upload has waited for acceptance, read from the part rows when collected; 0 when none waits. Parts are accepted within seconds, so growth means the acceptance queue is stuck |
-| `ingot.multipart.accept_passes` | Part blobs concluded, by `outcome`: `accepted` or `failed` (the blob's accept retries; a timed-out conclude included) |
+| `ingot.multipart.accept_passes` | Part blobs and part stripes concluded, by `outcome`: `accepted` or `failed` (the accept retries; a timed-out conclude included) |
 | `ingot.multipart.complete_deferred` | CompleteMultipartUpload requests answered OperationAborted because the parts' accepts did not finish in time. Botocore clients (the AWS CLI) treat that as a failed upload |
+
+In a region that codes, reads of bodies stored as stripes report:
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.stripes.reads` | Reads of a stripe, by `outcome`: `healthy`, `degraded` (a piece or copy failed and the read went on without it) or `unreadable` (fewer than k pieces, or no copy, could be read: a 503 or a short body; or no single piece explains a chunk that fails authentication). A degraded read succeeds, so request metrics do not show it; until repair exists it is the sign a node's data needs attention |
+| `ingot.stripes.piece_failures` | Pieces or copies of a stripe that failed a read, by `reason` (`no_answer`, `stall`, `not_allocated`, `internal_error`, `wrong_bytes`) and `node` |
 
 Upload sizes are histograms, with bucket bounds at powers of 4. Failed
 uploads, CopyObject, UploadPartCopy and a repeated CompleteMultipartUpload
@@ -257,7 +283,7 @@ CopyObject are all `PUT`):
 
 | Metric | Meaning |
 | -- | -- |
-| `ingot.s3.requests` | S3 requests, by `action` (`PutObject`, `UploadPart`, ...) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx`). A request rejected before its operation is known (a malformed URL, or the concurrency limit's SlowDown) has `action` `unknown`; one rejected at authentication is counted under its operation. A request whose handler panics counts as `unknown` and `5xx`. The health check and DID document are not counted |
+| `ingot.s3.requests` | S3 requests, by `action` (`PutObject`, `UploadPart`, ...) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx`). A request rejected before its operation is known (a malformed URL, or the concurrency limit's SlowDown) has `action` `unknown`; one rejected at authentication is counted under its operation. A request whose handler panics counts as `unknown` and `5xx`. A `5xx` also carries `reason`, what failed it (below). The health check and DID document are not counted |
 | `ingot.s3.catalog_network_reads` | Catalog blocks (MST nodes and manifests) each successful write to a bucket's catalog fetched from Forge, by `action`: the round trips the write waited on. The writes are PutObject, CompleteMultipartUpload, CopyObject, DeleteObject, DeleteObjects, and the per-version tag and lock writes (PutObjectTagging, DeleteObjectTagging, PutObjectRetention, PutObjectLegalHold). Blocks served from memory or local disk are not counted. A write walks one path from the bucket's MST root to a leaf, so a cold write reads about as many blocks as the tree is deep; a warm one, none. Bucket bounds are 0, 1, 2, 3, 4, 6, 8, 12, 16 and 32 |
 
 `status_class` is the class of the S3 outcome, which is the HTTP status
@@ -268,6 +294,21 @@ are answered before any of Ingot's code runs and are not counted at all:
 headers over the 8 KB limit (431), a request that cannot be parsed (400), and
 a declared body over the object size limit (413). Caddy's counts include
 them.
+
+`reason` comes from a fixed set, so every server error is counted by cause
+without its log line:
+
+| `reason` | What failed |
+| -- | -- |
+| An S3 error code (`SlowDown`, `ServiceUnavailable`, ...) | A server error from the S3 error table, such as a write that waited too long behind a release |
+| `blob_allocate` | The upload service's `/blob/add` or `/stripe/add` for a body (for example "no storage providers available") |
+| `blob_put` | A body blob's or stripe piece's PUT to its storage provider (for example a proxy's 502 while Piri restarts) |
+| `blob_accept` | The conclude of an uploaded blob or stripe (`/blob/accept`, `/stripe/accept`) |
+| `forge_read` | A read of a catalog block or body blob from a storage provider |
+| `postgres` | A Postgres error, or a failure to connect to it |
+| `canceled`, `timeout` | A context canceled or past its deadline |
+| `panic` | A handler panic |
+| `other` | Anything else |
 
 Object traffic is counted in body bytes. Copies stay inside Ingot and count
 as neither:
@@ -348,9 +389,13 @@ whenever `auth_service_url` is set.
 
 ### Catalog storage on Forge
 
-`task_workers.bucket` (default 2, `INGOT_TASK_WORKERS_BUCKET`) is the bucket
+`task_workers.bucket` (default 32, `INGOT_TASK_WORKERS_BUCKET`) is the bucket
 queue's worker count; the queue serializes each bucket's commits, settings
-changes and catalog ships. Zero takes the default.
+changes and catalog ships. Zero takes the default. A worker lands a bucket's
+queued commits together, so the count is how many buckets commit or ship at
+once: size it to the buckets written at the same time. A ship keeps its
+worker for the whole upload, so leave room above that for the buckets
+shipping: with every worker on a ship, commits to the other buckets wait.
 
 Nothing collects dead catalog blocks yet: each shipped catalog segment stays
 on Forge until its bucket is deleted, retired segments included. With metrics

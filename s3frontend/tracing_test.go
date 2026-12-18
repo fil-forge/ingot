@@ -93,10 +93,98 @@ func TestPutObjectSpans(t *testing.T) {
 
 	requireAttr(t, tree.one("blob.upload"), attribute.String("ingot.blob.result", "streamed"))
 
+	// A put that finds its bucket idle commits in its own request: it
+	// applies its change, then appends.
 	commit := tree.one("bucket.commit")
+	tree.requireChild(commit, tree.one("bucket.commit.apply"))
 	appended := tree.one("bucket.append")
 	tree.requireChild(commit, appended)
 	tree.requireChild(appended, tree.one("log.append"))
+}
+
+// A commit to a bucket that already holds an object reads the bucket's tree
+// from its catalog log as it applies its change. Each read has a span of its
+// own, inside the apply's, that says where the block was.
+func TestACommitsCatalogLogReadsHaveSpans(t *testing.T) {
+	b, _, _ := newRefTestBackend(t)
+	putObj(t, b, "k1", []byte("first"))
+	data := testBody(4 << 10)
+	bucket, key := "bk", "k2"
+
+	tree := traceOp(t, func(ctx context.Context) {
+		_, err := b.PutObject(ctx, s3response.PutObjectInput{
+			Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), ContentLength: byteLen(data),
+		})
+		require.NoError(t, err, "PutObject")
+	})
+
+	apply := tree.one("bucket.commit.apply")
+	var found int
+	for _, sp := range tree.spans {
+		if sp.Name() != "log.get" || sp.Parent().SpanID() != apply.SpanContext().SpanID() {
+			continue
+		}
+		for _, a := range sp.Attributes() {
+			if a.Key == "ingot.log.found" && a.Value.AsString() == "open" {
+				found++
+			}
+		}
+	}
+	require.NotZero(t, found, "log.get spans under bucket.commit.apply that found their block in the open segment")
+}
+
+// TestBatchedPutObjectSpans: a put that finds its bucket busy queues its
+// commit. The request's span covers its wait, and continues on the worker
+// that applies it. The append is the batch's, in the worker's own trace,
+// which the apply links to.
+func TestBatchedPutObjectSpans(t *testing.T) {
+	b, mem, _ := newRefTestBackend(t)
+	data := testBody(4 << 10)
+	bucket, key := "bk", "k1"
+
+	tree := traceOp(t, func(ctx context.Context) {
+		release := holdBusyBucket(t, b, mem)
+		done := make(chan error, 1)
+		go func() {
+			_, err := b.PutObject(ctx, s3response.PutObjectInput{
+				Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), ContentLength: byteLen(data),
+			})
+			done <- err
+		}()
+		awaitPendingCommits(t, mem, 1)
+		release()
+		require.NoError(t, <-done, "PutObject")
+	})
+
+	// The leading put, which keeps the bucket busy, runs alone in a trace of
+	// its own and has an apply span too. The request's is the one in its
+	// trace.
+	var applies []sdktrace.ReadOnlySpan
+	for _, sp := range tree.spans {
+		if sp.Name() == "bucket.commit.apply" && sp.SpanContext().TraceID() == tree.root.TraceID() {
+			applies = append(applies, sp)
+		}
+	}
+	require.Len(t, applies, 1, "bucket.commit.apply spans in the request's trace")
+	apply := applies[0]
+	var commit sdktrace.ReadOnlySpan
+	for _, sp := range tree.spans {
+		if sp.Name() == "bucket.commit" && sp.SpanContext().SpanID() == apply.Parent().SpanID() {
+			commit = sp
+		}
+	}
+	require.NotNil(t, commit, "bucket.commit.apply is under a bucket.commit")
+	tree.requireInTrace(commit)
+	batch := tree.one("bucket.commit_batch")
+	require.Len(t, apply.Links(), 1, "links of bucket.commit.apply")
+	require.Equal(t, batch.SpanContext().SpanID(), apply.Links()[0].SpanContext.SpanID(), "bucket.commit.apply links to its batch")
+	var appends int
+	for _, sp := range tree.spans {
+		if sp.Name() == "bucket.append" && sp.Parent().SpanID() == batch.SpanContext().SpanID() {
+			appends++
+		}
+	}
+	require.Equal(t, 1, appends, "bucket.append spans under the batch")
 }
 
 func TestReadSpans(t *testing.T) {

@@ -3,6 +3,7 @@ package logstore
 import (
 	"context"
 	"errors"
+	"go.opentelemetry.io/otel/metric"
 	"time"
 
 	"github.com/fil-forge/libforge/blobindex/datamodel"
@@ -64,6 +65,12 @@ type PlaneConfig struct {
 	// keeps the segment unshipped, and fails the Ship that tried it.
 	Flush FlushFunc
 
+	// Stripes, when set, returns the stripes Flush stores seg's CAR and its
+	// index blob as, or none when Flush stores blobs or nothing. A ship
+	// records them on the segment's row before each Flush, so that what a
+	// ship stores is named before any of it is sent.
+	Stripes func(seg *Segment) (car, index multihash.Multihash, err error)
+
 	// OnSealed is told when the plane has sealed segments to ship: after a
 	// seal, and at open when recovery finds one unshipped. One call can
 	// stand for several seals, and always follows the latest of them, so the
@@ -75,6 +82,11 @@ type PlaneConfig struct {
 	// keep on local disk as a read tier. Older shipped CARs are unlinked.
 	// 0 → 6. Ignored when Ship is false.
 	Retain int
+
+	// Meter, when set, reports how long each append took to write and fsync
+	// as ingot.catalog.append.duration. A commit acks only after that fsync,
+	// so it is the part of a write the node's disk decides.
+	Meter metric.Meter
 }
 
 // FlushFunc is the contract for shipping one sealed segment's CAR to

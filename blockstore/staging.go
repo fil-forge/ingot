@@ -82,6 +82,28 @@ func (b *OpStaging) Put(_ context.Context, blk block.Block) error {
 	return nil
 }
 
+// Len returns how many blocks are staged, for Truncate.
+func (b *OpStaging) Len() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.order)
+}
+
+// Truncate drops the blocks staged since Len returned n: those of a change
+// that failed, which nothing staged before or after it references. A change
+// that stages one of them again puts it again.
+func (b *OpStaging) Truncate(n int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n < 0 || n >= len(b.order) {
+		return
+	}
+	for _, c := range b.order[n:] {
+		delete(b.blocks, string(c.Bytes()))
+	}
+	b.order = b.order[:n]
+}
+
 // Commit hands every staged block + (bucket, root) to the log in one
 // AppendBatch. After Commit returns nil, the blocks AND the op-root
 // are durable on disk; the caller may advance the bucket's published
@@ -107,6 +129,14 @@ func (b *OpStaging) Commit(ctx context.Context, root cid.Cid) (Appended, error) 
 	seg, err := b.log.AppendBatch(ctx, cat, OpRoot{Bucket: b.bucket, Root: root})
 	if err != nil {
 		return Appended{}, fmt.Errorf("opstaging: append: %w", err)
+	}
+
+	// The blocks are durable, and the next commit to the bucket reads the
+	// root among them and the path under it.
+	if cache, ok := b.underlying.(interface{ CacheBlock(block.Block) }); ok {
+		for _, blk := range cat {
+			cache.CacheBlock(blk)
+		}
 	}
 
 	b.blocks = map[string]block.Block{}

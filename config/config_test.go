@@ -389,12 +389,12 @@ func TestServerConfig_CompleteMultipartKeepalive(t *testing.T) {
 	}
 }
 
-func TestLoad_BucketQueueWorkersDefaultToTwo(t *testing.T) {
+func TestLoad_BucketQueueWorkersDefault(t *testing.T) {
 	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(cfgFile, []byte("data_dir: /any-dir\n"), 0o600), "write config")
 	cfg, err := Load(cfgFile)
 	require.NoError(t, err, "Load")
-	require.Equal(t, 2, cfg.TaskWorkers.Bucket, "task_workers.bucket")
+	require.Equal(t, 32, cfg.TaskWorkers.Bucket, "task_workers.bucket")
 }
 
 func TestLoad_BucketQueueWorkersFromEnv(t *testing.T) {
@@ -466,6 +466,73 @@ func TestValidate_PprofAddr(t *testing.T) {
 			cfg.PprofAddr = tc.pprofAddr
 
 			err := cfg.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestValidate_StripeCellCap(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cellCap int64
+		wantErr string // empty: valid
+	}{
+		{name: "accepts no cap, which is the default"},
+		{name: "accepts a 4 MiB cap", cellCap: 4 << 20},
+		{name: "refuses a negative cap", cellCap: -1, wantErr: "stripe_cell_cap -1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig(t)
+			cfg.StripeK, cfg.StripeM, cfg.StripeCellCap = 8, 4, tc.cellCap
+
+			err := cfg.Validate()
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestServerConfig_StripeCellCap(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.StripeCellCap = 4 << 20
+
+	sc, err := cfg.ServerConfig()
+
+	require.NoError(t, err)
+	require.Equal(t, int64(4<<20), sc.StripeCellCap)
+}
+
+func TestValidate_SchemeSetting(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		k, m        int
+		maxBlobSize int64
+		wantErr     string // empty: valid
+	}{
+		{name: "accepts no setting, which stores blobs"},
+		{name: "accepts both piece counts", k: 8, m: 4},
+		{name: "accepts the most pieces a stripe has", k: 250, m: 6},
+		{name: "refuses data pieces without parity pieces", k: 8, wantErr: "stripe_k 8 and stripe_m 0"},
+		{name: "refuses parity pieces without data pieces", m: 4, wantErr: "stripe_k 0 and stripe_m 4"},
+		{name: "refuses a negative piece count", k: 8, m: -1, wantErr: "stripe_k 8 and stripe_m -1"},
+		{name: "refuses more pieces than a stripe has", k: 250, m: 7, wantErr: "stripe_k 250 and stripe_m 7"},
+		{name: "refuses blobs too small for a copy of a body that is not coded", k: 8, m: 4, maxBlobSize: MinCodingMaxBlobSize - 1, wantErr: "a region that codes needs"},
+		{name: "accepts the smallest blobs that hold such a copy", k: 8, m: 4, maxBlobSize: MinCodingMaxBlobSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig(t)
+			cfg.StripeK, cfg.StripeM, cfg.MaxBlobSize = tc.k, tc.m, tc.maxBlobSize
+
+			err := cfg.Validate()
+
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return

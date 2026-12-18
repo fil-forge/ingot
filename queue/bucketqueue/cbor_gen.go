@@ -26,9 +26,40 @@ func (t *BucketCommitTask) MarshalCBOR(w io.Writer) error {
 	}
 
 	cw := cbg.NewCborWriter(w)
+	fieldCount := 4
 
-	if _, err := cw.Write([]byte{163}); err != nil {
+	if t.Trace == "" {
+		fieldCount--
+	}
+
+	if _, err := cw.Write(cbg.CborEncodeMajorType(cbg.MajMap, uint64(fieldCount))); err != nil {
 		return err
+	}
+
+	// t.Trace (string) (string)
+	if t.Trace != "" {
+
+		if len("Trace") > 1000000 {
+			return xerrors.Errorf("Value in field \"Trace\" was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("Trace"))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string("Trace")); err != nil {
+			return err
+		}
+
+		if len(t.Trace) > 1000000 {
+			return xerrors.Errorf("Value in field t.Trace was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len(t.Trace))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string(t.Trace)); err != nil {
+			return err
+		}
 	}
 
 	// t.Bucket (string) (string)
@@ -80,7 +111,7 @@ func (t *BucketCommitTask) MarshalCBOR(w io.Writer) error {
 
 	}
 
-	// t.Release (spaceshardqueue.ReleaseTask) (struct)
+	// t.Release (spacequeuelib.Authority) (struct)
 	if len("Release") > 1000000 {
 		return xerrors.Errorf("Value in field \"Release\" was too long")
 	}
@@ -139,7 +170,18 @@ func (t *BucketCommitTask) UnmarshalCBOR(r io.Reader) (err error) {
 		}
 
 		switch string(nameBuf[:nameLen]) {
-		// t.Bucket (string) (string)
+		// t.Trace (string) (string)
+		case "Trace":
+
+			{
+				sval, err := cbg.ReadStringWithMax(cr, 1000000)
+				if err != nil {
+					return err
+				}
+
+				t.Trace = string(sval)
+			}
+			// t.Bucket (string) (string)
 		case "Bucket":
 
 			{
@@ -189,7 +231,7 @@ func (t *BucketCommitTask) UnmarshalCBOR(r io.Reader) (err error) {
 
 				}
 			}
-			// t.Release (spaceshardqueue.ReleaseTask) (struct)
+			// t.Release (spacequeuelib.Authority) (struct)
 		case "Release":
 
 			{
@@ -426,7 +468,7 @@ func (t *PutChange) MarshalCBOR(w io.Writer) error {
 
 	cw := cbg.NewCborWriter(w)
 
-	if _, err := cw.Write([]byte{172}); err != nil {
+	if _, err := cw.Write([]byte{173}); err != nil {
 		return err
 	}
 
@@ -638,6 +680,40 @@ func (t *PutChange) MarshalCBOR(w io.Writer) error {
 	}
 	if _, err := cw.WriteString(string(t.IfNoneMatch)); err != nil {
 		return err
+	}
+
+	// t.StripeRecords ([][]uint8) (slice)
+	if len("StripeRecords") > 1000000 {
+		return xerrors.Errorf("Value in field \"StripeRecords\" was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("StripeRecords"))); err != nil {
+		return err
+	}
+	if _, err := cw.WriteString(string("StripeRecords")); err != nil {
+		return err
+	}
+
+	if len(t.StripeRecords) > 8389632 {
+		return xerrors.Errorf("Slice value in field t.StripeRecords was too long")
+	}
+
+	if err := cw.WriteMajorTypeHeader(cbg.MajArray, uint64(len(t.StripeRecords))); err != nil {
+		return err
+	}
+	for _, v := range t.StripeRecords {
+		if len(v) > 2097152 {
+			return xerrors.Errorf("Byte array in field v was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajByteString, uint64(len(v))); err != nil {
+			return err
+		}
+
+		if _, err := cw.Write(v); err != nil {
+			return err
+		}
+
 	}
 
 	// t.HasIfNoneMatch (bool) (bool)
@@ -932,6 +1008,57 @@ func (t *PutChange) UnmarshalCBOR(r io.Reader) (err error) {
 				}
 
 				t.IfNoneMatch = string(sval)
+			}
+			// t.StripeRecords ([][]uint8) (slice)
+		case "StripeRecords":
+
+			maj, extra, err = cr.ReadHeader()
+			if err != nil {
+				return err
+			}
+
+			if extra > 8389632 {
+				return fmt.Errorf("t.StripeRecords: array too large (%d)", extra)
+			}
+
+			if maj != cbg.MajArray {
+				return fmt.Errorf("expected cbor array")
+			}
+
+			if extra > 0 {
+				t.StripeRecords = make([][]uint8, extra)
+			}
+
+			for i := 0; i < int(extra); i++ {
+				{
+					var maj byte
+					var extra uint64
+					var err error
+					_ = maj
+					_ = extra
+					_ = err
+
+					maj, extra, err = cr.ReadHeader()
+					if err != nil {
+						return err
+					}
+
+					if extra > 2097152 {
+						return fmt.Errorf("t.StripeRecords[i]: byte array too large (%d)", extra)
+					}
+					if maj != cbg.MajByteString {
+						return fmt.Errorf("expected byte array")
+					}
+
+					if extra > 0 {
+						t.StripeRecords[i] = make([]uint8, extra)
+					}
+
+					if _, err := io.ReadFull(cr, t.StripeRecords[i]); err != nil {
+						return err
+					}
+
+				}
 			}
 			// t.HasIfNoneMatch (bool) (bool)
 		case "HasIfNoneMatch":
@@ -2172,9 +2299,79 @@ func (t *BucketCommitResult) MarshalCBOR(w io.Writer) error {
 	}
 
 	cw := cbg.NewCborWriter(w)
+	fieldCount := 4
 
-	if _, err := cw.Write([]byte{162}); err != nil {
+	if t.Fail == "" {
+		fieldCount--
+	}
+
+	if t.Reads == nil {
+		fieldCount--
+	}
+
+	if _, err := cw.Write(cbg.CborEncodeMajorType(cbg.MajMap, uint64(fieldCount))); err != nil {
 		return err
+	}
+
+	// t.Fail (string) (string)
+	if t.Fail != "" {
+
+		if len("Fail") > 1000000 {
+			return xerrors.Errorf("Value in field \"Fail\" was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("Fail"))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string("Fail")); err != nil {
+			return err
+		}
+
+		if len(t.Fail) > 1000000 {
+			return xerrors.Errorf("Value in field t.Fail was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len(t.Fail))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string(t.Fail)); err != nil {
+			return err
+		}
+	}
+
+	// t.Reads ([]int64) (slice)
+	if t.Reads != nil {
+
+		if len("Reads") > 1000000 {
+			return xerrors.Errorf("Value in field \"Reads\" was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajTextString, uint64(len("Reads"))); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString(string("Reads")); err != nil {
+			return err
+		}
+
+		if len(t.Reads) > 8192 {
+			return xerrors.Errorf("Slice value in field t.Reads was too long")
+		}
+
+		if err := cw.WriteMajorTypeHeader(cbg.MajArray, uint64(len(t.Reads))); err != nil {
+			return err
+		}
+		for _, v := range t.Reads {
+			if v >= 0 {
+				if err := cw.WriteMajorTypeHeader(cbg.MajUnsignedInt, uint64(v)); err != nil {
+					return err
+				}
+			} else {
+				if err := cw.WriteMajorTypeHeader(cbg.MajNegativeInt, uint64(-v-1)); err != nil {
+					return err
+				}
+			}
+
+		}
 	}
 
 	// t.Results ([]bucketqueue.ChangeResult) (slice)
@@ -2269,7 +2466,73 @@ func (t *BucketCommitResult) UnmarshalCBOR(r io.Reader) (err error) {
 		}
 
 		switch string(nameBuf[:nameLen]) {
-		// t.Results ([]bucketqueue.ChangeResult) (slice)
+		// t.Fail (string) (string)
+		case "Fail":
+
+			{
+				sval, err := cbg.ReadStringWithMax(cr, 1000000)
+				if err != nil {
+					return err
+				}
+
+				t.Fail = string(sval)
+			}
+			// t.Reads ([]int64) (slice)
+		case "Reads":
+
+			maj, extra, err = cr.ReadHeader()
+			if err != nil {
+				return err
+			}
+
+			if extra > 8192 {
+				return fmt.Errorf("t.Reads: array too large (%d)", extra)
+			}
+
+			if maj != cbg.MajArray {
+				return fmt.Errorf("expected cbor array")
+			}
+
+			if extra > 0 {
+				t.Reads = make([]int64, extra)
+			}
+
+			for i := 0; i < int(extra); i++ {
+				{
+					var maj byte
+					var extra uint64
+					var err error
+					_ = maj
+					_ = extra
+					_ = err
+					{
+						maj, extra, err := cr.ReadHeader()
+						if err != nil {
+							return err
+						}
+						var extraI int64
+						switch maj {
+						case cbg.MajUnsignedInt:
+							extraI = int64(extra)
+							if extraI < 0 {
+								return fmt.Errorf("int64 positive overflow")
+							}
+						case cbg.MajNegativeInt:
+							extraI = int64(extra)
+							if extraI < 0 {
+								return fmt.Errorf("int64 negative overflow")
+							}
+							extraI = -1 - extraI
+						default:
+							return fmt.Errorf("wrong type for int64 field: %d", maj)
+						}
+
+						t.Reads[i] = int64(extraI)
+					}
+
+				}
+			}
+			// t.Results ([]bucketqueue.ChangeResult) (slice)
 		case "Results":
 
 			maj, extra, err = cr.ReadHeader()

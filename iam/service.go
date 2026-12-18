@@ -27,14 +27,14 @@
 //
 // A response carrying a delegation the revocation consumer has seen revoked
 // under the authority of an issuer in the key's chains (see
-// [DelegationCache.Add]) authorizes the one request it answers and is not
-// cached. Hilt reads the grants a response carries in the snapshot it
-// decides in, and every change to what a
-// key may do revokes the key's grants, so a response built just before a
-// change, arriving after the change's revocations, names revoked grants. One
-// arriving before them is cached and then dropped when they arrive. The
-// request still gets a store of its own holding the response's delegations,
-// so its onward retrieval has a chain.
+// [DelegationCache.Add]) is not cached, and the request it answers is
+// refused with SlowDown, which a client sends again. Hilt reads the grants a
+// response carries in the snapshot it decides in, and every change to what a
+// key may do revokes the key's grants over the bucket and issues the ones
+// that replace them, so a response built just before a change, arriving
+// after the change's revocations, names revoked grants, and the next one
+// names their replacements. One arriving before the revocations is cached
+// and then dropped when they arrive.
 //
 // A local fast path (the RFC's "local cache" authorization) avoids the Hilt
 // round-trip when everything needed is already cached, mirroring Hilt's own
@@ -64,6 +64,7 @@ import (
 	hiltauth "github.com/fil-forge/hilt/pkg/rpc/service/auth"
 	"github.com/fil-forge/hilt/pkg/s3perm"
 	"github.com/fil-forge/hilt/pkg/sigv4"
+	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/internal/fasthttputil"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/internal/tracing"
@@ -227,6 +228,9 @@ func (s *Service) GetUserAccountForRequest(ctx fiber.Ctx, accessKeyStr string) (
 	// for what the URL does not show (a DeleteObjects entry naming a version).
 	ctx.Locals(reqscope.ActionsKey(), reqscope.ActionSet(store))
 	ctx.Locals(reqscope.BorrowableKey(), true)
+	// The storage nodes this request finds failing, which its later reads
+	// skip.
+	ctx.Locals(blockstore.NodeMemoryKey(), blockstore.NewNodeMemory())
 
 	// Local fast path: with a cached verification key, a cached action set
 	// permitting the request's S3 action on every bucket it acts on, and
@@ -280,31 +284,17 @@ func (s *Service) GetUserAccountForRequest(ctx fiber.Ctx, accessKeyStr string) (
 
 	// The response names a delegation the consumer saw revoked: it was built
 	// before a change to what the key may do and arrived after the change's
-	// revocations. Authorize this request from the response and cache
-	// nothing, so the key returns to Hilt until a response from after the
-	// change. The request keeps a store of its own for its onward retrieval.
-	// Otherwise the delegations land in the key's store in the same step as
-	// the check (the store's Add does both), so a revocation arriving
-	// meanwhile still finds (and drops) them.
+	// revocations. Its grants are the ones the change withdrew, so nothing
+	// is cached and the request is refused as one to send again: the next
+	// response is from after the change and carries the grants that replaced
+	// them. Otherwise the delegations land in the key's store in the same
+	// step as the check (the store's Add does both), so a revocation
+	// arriving meanwhile still finds (and drops) them.
 	delegations := delegationsIn(ctr)
 	if !store.Add(delegations...) {
-		scoped := NewDelegationCache(nil)
-		ctx.Locals(reqscope.ProofStoreKey(), ucanlib.ProofStore(scoped))
-		// The scoped store holds a delegation known revoked, so nothing
-		// outside this request may borrow it (a release this request
-		// queues still carries the chain it encodes from it).
-		ctx.Locals(reqscope.BorrowableKey(), false)
-		scoped.Add(delegations...)
-		// The action set too, held for this request alone.
-		scopedTTL := untilNextUTCMidnight(time.Now())
-		if ok.Bucket != nil {
-			scoped.PutPermissions(*ok.Bucket, scopedTTL, ok.Permissions.Entries[accessKeyID])
-		}
-		ctx.Locals(reqscope.ActionsKey(), reqscope.ActionSet(scoped))
-		ctx.Locals(reqscope.TenantKey(), ok.Tenant)
-		s.logger.Info("hilt/iam: authorize response carries a revoked delegation, not cached",
+		s.logger.Info("hilt/iam: authorize response carries a revoked delegation, request refused for a retry",
 			zap.String("access", accessKeyStr), zap.Stringer("tenant", ok.Tenant))
-		return adminAccount(accessKeyStr, key), nil
+		return auth.Account{}, s3err.GetAPIError(s3err.ErrSlowDown)
 	}
 
 	// The returned delegations (access-key→ingot re-delegations, ≤24h TTL,

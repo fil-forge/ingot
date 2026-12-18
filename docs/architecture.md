@@ -123,7 +123,8 @@ non-obvious parts:
 **Versioned storage (the per-key version tree).** The full design is
 **[`s3-versioning.md`](./s3-versioning.md)**. In brief: the top MST is keyed by the **plain object
 key**, and every value block is a keyed union naming its own format. A single-version key's value
-is its manifest under `"/objectmanifest/1"`; a superseded key's is an `ObjectLeaf`
+is its manifest under `"/objectmanifest/1"` (`"/objectmanifest/2"` when its body is stored as
+erasure coding stripes); a superseded key's is an `ObjectLeaf`
 `{current, prev, nullSeq}` under `"/objectleaf/0"`, where `current` is the head version
 (single-seek reads) and `prev` is a per-key sub-MST of noncurrent versions keyed newest-first by
 the inverted per-bucket ordinal (`seq`, from `buckets.next_version_seq`). `seq` (ordering,
@@ -399,7 +400,15 @@ cannot name what to remove.
 The layers above are static structure; here is how requests flow through them. Every change to a
 bucket runs as a task on `queue-bucket`, whose subject is the bucket's space, placed on the instance
 that holds the bucket's catalog log, so one change to a bucket runs at a time. An object write is a
-`queue-bucket.commit` run sync for the request. Its root update is a **guarded root advance**: the
+`queue-bucket.commit` run in its request, in its turn. Batching a bucket's commits is built and
+switched off (`bucketqueue.Deps.BatchCommits`): in production a commit's time goes mostly to applying
+its changes, which a batch still does once per commit, so batches saved little and each request
+waited for the whole of its batch. With it on, an object write is a
+`queue-bucket.commit-batch` the request queues and waits for: a worker lands the bucket's queued
+commits together, up to 64 in one transaction (one fsynced append, one root advance), applying them
+in the order queued and giving each its own result. A commit that fails leaves the transaction as it
+found it, and the rest land. A multipart Complete's commit runs alone, as a `queue-bucket.commit`
+sync child of its task, and so does a commit that stages many catalog blocks, in its request: one of several changes (a DeleteObjects), or a put of a body of more than 512 blobs. So does a commit that finds no other request committing to its bucket, which has nothing to share a transaction with. The root update is a **guarded root advance**: the
 bucket's MST root moves only if it still equals the root the commit started from; on mismatch the
 task runs again from the current root and repeats the (cheap) splice. A task finds its bucket by
 name and acts only while the bucket's space is still its subject: a bucket deleted and recreated
@@ -450,7 +459,10 @@ durable and accepted in Piri, so a crash never leaves a catalog entry pointing a
 Parts upload concurrently, and each part's blobs are accepted while the client is still uploading.
 Each upload's `queue-multipart-upload.accept` task queues a `queue-space-shard.accept` for each
 blob of its parked parts, which concludes that blob under the blob's own subject, so `Complete` has
-only the last few parts left to accept before it commits.
+only the last few parts left to accept before it commits. In a region that codes a part is stored
+as erasure coding stripes, parked and accepted the same way on `queue-space-stripe`: `UploadPart`
+answers once the pieces are on their nodes, and each stripe's `queue-space-stripe.accept`
+concludes it.
 
 ```
 create, add-part, complete, abort and reap run on queue-multipart-upload (subject = uploadId; one at a time)
@@ -459,6 +471,9 @@ CreateMultipartUpload → queue-multipart-upload.create: queue-bucket.admit-uplo
                         session TTL out (multipart_session_ttl, default 7 days)
 UploadPart(n)         → ingest + split; blob/add + PUT as the body arrives
                         queue-space-shard.add per blob → PARKED (park row + pending reference)
+                        a region that codes: stripe/add + PUT per piece; queue-space-stripe.add
+                        that parks per stripe → PARKED (put state on its piece rows + pending
+                        reference); the part row carries the stripes' records
                         queue-multipart-upload.add-part: record part (parked), taking the
                         references over, and queue the upload's
                         queue-multipart-upload.accept in the same transaction;
@@ -466,8 +481,9 @@ UploadPart(n)         → ingest + split; blob/add + PUT as the body arrives
                         ETag = hex(part MD5); a part keeps no local copy
 queue-multipart-upload.accept (on the upload's subject, in turn with its other changes)
      session not open → nothing to do
-     queue, with its commit, a queue-space-shard.accept per blob of the parked parts
-        (a replacement due now: one pending per blob); a part with no blobs → accepted
+     queue, with its commit, a queue-space-shard.accept per blob of the parked parts, or a
+        queue-space-stripe.accept per stripe of a parked part stored as stripes
+        (a replacement due now: one pending per blob or stripe); a part with no blobs → accepted
 queue-space-shard.accept (subject = space/digest: never beside the blob's release or adds)
      located → nothing to conclude; nothing in the space references it → left for its release
      parked → conclude it (one /ucan/conclude, 2 min timeout); writes commit with the task:
@@ -477,26 +493,35 @@ queue-space-shard.accept (subject = space/digest: never beside the blob's releas
         limit, from 5 s, up to 5 min apart
      the provider no longer holds the allocation → drop the park and fail for good;
         Complete answers InvalidPart for the part, and the client uploads it again
+queue-space-stripe.accept (subject = space/multihash of S: never beside the stripe's release or adds)
+     every piece located → nothing to conclude; nothing references it → left for its release
+     parked → conclude the stored pieces (one /ucan/conclude, 2 min timeout); writes commit with
+        the task: each piece located, the put state cleared; intent → accepted;
+        take the stripe off its parts' lists; a part left with none → accepted
+     a failed conclude retries as a blob's does
+     the upload service does not accept the stripe → clear the put state and fail for good;
+        Complete answers InvalidPart for the part, and the client uploads it again
 CompleteMultipartUpload([parts]) → queue-multipart-upload.complete
      waiting > 10 s behind the upload's other changes → 409 OperationAborted
      upload already completed → replay its ETag and version id
      validate parts (S3 rules); check the re-hash budget; reserve and report the version id
-     queue the accept of each blob of the named parts still parked (omitted parts cannot
-        fail it), committed at once, then bring them forward and wait for them; their writes
-        commit before Complete reads the parts and assembles the tree
+     queue the accept of each blob or stripe of the named parts still parked (omitted parts
+        cannot fail it), committed at once, then bring them forward and wait for them; their
+        writes commit before Complete reads the parts and assembles the tree
      accepts not finished within 30 s → 409 OperationAborted, the upload stays open
-     a named part still parked (its blob's accept failed) → Complete fails, for a retry
-     a named part not accepted with the same blobs → InvalidPart, and the client uploads it again
+     a named part still parked (its blob's or stripe's accept failed) → Complete fails, for a retry
+     a named part not accepted with the same blobs or stripes → InvalidPart, and the client
+        uploads it again
      COMMIT (queue-bucket.commit as a sync child, a Put change): manifest pins ordered
         [blobs..]+ranges; object ETag = hex(md5(concat part MD5s)) + "-N";
         splice; blob_refs += version per digest; guarded root advance;
         in the same transaction: session open→completed (guarded), part trees deleted,
-        releases of the unlisted parts' blobs queued, queue-multipart-upload.reap
-        scheduled one session TTL out
+        releases of the unlisted parts' blobs and stripes queued, each on the queue of its
+        kind, queue-multipart-upload.reap scheduled one session TTL out
 AbortMultipartUpload (or the auto-abort) → queue-multipart-upload.abort
      open uploads only; delete the session (parts cascade) and queue a release, due now,
-        of each part blob still there to release
-     parked blobs → abort;  accepted blobs → remove (§6)
+        of each part blob or stripe still there to release
+     parked blobs → abort;  accepted blobs → remove (§6);  stripes → /stripe/remove
 queue-multipart-upload.reap
      delete the completed session and its parts; releases nothing
 ```
@@ -783,8 +808,12 @@ CREATE TABLE ingot.buckets (
     closing            boolean NOT NULL DEFAULT false,   -- set by DeleteBucket's queue-bucket.close (§7.3)
     objects_added      bigint NOT NULL DEFAULT 0 CHECK (objects_added >= 0),
                                                          -- versions and delete markers ever committed
-    objects_removed    bigint NOT NULL DEFAULT 0 CHECK (objects_removed >= 0)
+    objects_removed    bigint NOT NULL DEFAULT 0 CHECK (objects_removed >= 0),
                                                          -- versions and delete markers ever discarded
+    bytes_added        bigint NOT NULL DEFAULT 0 CHECK (bytes_added >= 0),
+                                                         -- sizes of the versions and parts ever stored
+    bytes_removed      bigint NOT NULL DEFAULT 0 CHECK (bytes_removed >= 0)
+                                                         -- sizes of the versions and parts ever removed
 );
 -- A bucket is its own space: the commits that drop a space's claims are one
 -- bucket's, which run one at a time, so a release queued only once no claim
@@ -806,6 +835,8 @@ CREATE TABLE ingot.segments (
     shipped_at   bigint,
     bucket       text   NOT NULL,                        -- the log is segregated per bucket
     index_digest bytea,                                  -- shipped sharded-dag-index blob
+    car_stripe   bytea,                                  -- multihash of S when the CAR is stored as a stripe
+    index_stripe bytea,                                  -- the same for the index blob; both written before the ship sends
     retired_at   bigint,                                 -- files unlinked; the row stays until DeleteBucket
     dead_bytes   bigint                                  -- already dead when shipped; NULL = unmeasured
 );
@@ -861,10 +892,11 @@ CREATE INDEX blob_refs_claim_idx ON ingot.blob_refs (space, digest);
 -- A write's use of a blob before its commit or part row records it: taken by
 -- the write's queue-space-shard.add, taken over (deleted, its expiry cancelled)
 -- by the claim or part row, or dropped at the deadline by the
--- queue-space-shard.expire.
+-- queue-space-shard.expire. A stripe's is taken by a queue-space-stripe.add
+-- and dropped by a queue-space-stripe.expire.
 CREATE TABLE ingot.blob_pending_refs (
-    add_task    uuid        PRIMARY KEY,                 -- the queue-space-shard.add that took it
-    expire_task uuid        NOT NULL UNIQUE,             -- the queue-space-shard.expire due at deadline
+    add_task    uuid        PRIMARY KEY,                 -- the add that took it
+    expire_task uuid        NOT NULL UNIQUE,             -- the expire of the add's queue, due at deadline
     space       text        NOT NULL,
     digest      bytea       NOT NULL,
     deadline    timestamptz NOT NULL                     -- 24 h after the add
@@ -903,6 +935,32 @@ CREATE TABLE ingot.blob_locations (
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (space, digest)
 );
+
+-- The pieces of each erasure coding stripe a space holds or is adding, one row
+-- per slot, keyed by the multihash of S (the link of the stripe's record).
+-- Written by the stripe's queue-space-stripe.add with its intent, before the
+-- puts are concluded and with no location, and deleted by its
+-- queue-space-stripe.release. provider and url come from the /stripe/accept
+-- receipt. size, add_task, accept_task and put_invocation are a parked
+-- piece's put state, what concluding the stripe needs of it: written by an
+-- add in part mode, NULL otherwise, and cleared when the stripe's
+-- queue-space-stripe.accept has it accepted or fails for good. put_invocation
+-- carries derived signer keys and is as sensitive as a blob park's.
+CREATE TABLE ingot.stripe_pieces (
+    space          text   NOT NULL,
+    stripe         bytea  NOT NULL,                      -- multihash of S
+    slot           int    NOT NULL,
+    digest         bytea  NOT NULL,                      -- the piece's sha256 multihash
+    provider       text   NOT NULL DEFAULT '',           -- node DID that issued the location commitment
+    url            text   NOT NULL DEFAULT '',           -- retrieval URL for the piece
+    size           bigint,                               -- the piece's byte count
+    add_task       bytea,                                -- /stripe/add task CID
+    accept_task    bytea,                                -- /stripe/accept task CID
+    put_invocation bytea,                                -- sealed /http/put invocation (sensitive)
+    PRIMARY KEY (space, stripe, slot)
+);
+-- A read finds a stripe's piece by the piece's own digest.
+CREATE INDEX stripe_pieces_digest_idx ON ingot.stripe_pieces (space, digest);
 
 -- FEE encryption parameters of each encrypted body blob: exactly the inputs a
 -- range read's decryptor needs, so it can decrypt any span without fetching the
@@ -990,7 +1048,8 @@ CREATE TABLE ingot.multipart_parts (
                       CHECK (state IN ('parked','accepted')),
     created_at    timestamptz NOT NULL DEFAULT now(),
     checksum      text   NOT NULL DEFAULT '',
-    unaccepted    bytea[] NOT NULL DEFAULT '{}',         -- a parked part's blobs still to be accepted; each blob's accept takes itself off
+    unaccepted    bytea[] NOT NULL DEFAULT '{}',         -- a parked part's blobs or stripes still to be accepted; each one's accept takes itself off
+    stripe_records bytea[],                              -- a part stored as stripes: each stripe's encoded record, once, for Complete to write, and blob_digests then names stripes, whose accepts and releases are queue-space-stripe tasks; NULL for a part of blobs
     PRIMARY KEY (upload_id, part_number),
     CHECK (span_lengths IS NULL OR cardinality(span_lengths) = cardinality(blob_digests))
 );
@@ -1072,7 +1131,8 @@ CREATE TABLE ingot.egress_flushes (
     added_at timestamptz NOT NULL DEFAULT now()          -- deleted with the acknowledged counts
 );
 
--- A bucket's object totals (buckets.objects_added, objects_removed) as of
+-- A bucket's object and byte totals (buckets.objects_added, objects_removed,
+-- bytes_added, bytes_removed) as of
 -- each hour in which they changed, by its space, and the totals the auth
 -- service last acknowledged. A commit copies the bucket's totals to the
 -- current hour's row in its own transaction. A row is due for reporting
@@ -1084,10 +1144,15 @@ CREATE TABLE ingot.object_usage (
     removed          bigint      NOT NULL CHECK (removed >= 0),
     added_reported   bigint      NOT NULL DEFAULT 0 CHECK (added_reported >= 0),
     removed_reported bigint      NOT NULL DEFAULT 0 CHECK (removed_reported >= 0),
+    bytes_added      bigint      NOT NULL DEFAULT 0 CHECK (bytes_added >= 0),
+    bytes_removed    bigint      NOT NULL DEFAULT 0 CHECK (bytes_removed >= 0),
+    bytes_added_reported   bigint NOT NULL DEFAULT 0 CHECK (bytes_added_reported >= 0),
+    bytes_removed_reported bigint NOT NULL DEFAULT 0 CHECK (bytes_removed_reported >= 0),
     dirty_since      timestamptz,                        -- when its unreported part became due; NULL when up to date
     reported_at      timestamptz,                        -- when it was last acknowledged
     PRIMARY KEY (space, hour),
-    CHECK ((dirty_since IS NULL) = (added = added_reported AND removed = removed_reported))
+    CHECK ((dirty_since IS NULL) = (added = added_reported AND removed = removed_reported AND
+                                    bytes_added = bytes_added_reported AND bytes_removed = bytes_removed_reported))
 );
 ```
 
@@ -1097,14 +1162,18 @@ from `buckets` — the schema's only true foreign keys. `catalog_journal`
 references a `segments.seq` by value, deliberately. `blob_refs`, `segments`,
 `multipart_sessions` and `gc_candidates` reference a `buckets.name` by value,
 `shard_inclusions` joins `blob_locations` on `shard_digest`, and `blob_encryption_params` joins
-`blob_locations` on `(space, digest)` with deliberately no FK. `revocation_cursor` stands alone,
+`blob_locations` on `(space, digest)` with deliberately no FK. `stripe_pieces` keys a stripe's
+pieces by the same `(space, digest)` its intent and encryption parameters use. `revocation_cursor` stands alone,
 as do `egress_flushes`, `egress_usage` and `object_usage`, which outlive their bucket so its last hours can still be reported.
 A space's references to a blob are its `blob_refs` claims, its `blob_pending_refs` rows, and the
 parts of its open multipart sessions, counted in one statement
 (`registry.CountReferences`). The drop of the last claim queues `remove(digest)`
 ([§6](#6-the-forgechain-layer)) as a `queue-space-shard.release` task on the task runner, subject
 `<space>/<hex digest>`, in the same transaction and due after the release grace; the release does
-nothing while any reference remains. `upload_intents` and `blob_parks` are keyed by
+nothing while any reference remains. A stripe of a striped body, or of a multipart part stored as
+stripes, is released the same way by a `queue-space-stripe.release`, on the subject of the space
+and the multihash of S.
+`upload_intents` and `blob_parks` are keyed by
 `(space, digest)`, like every other blob table — the disk-side and park-side indexes, shared across whatever objects of the
 space reference the same bytes. The cached file itself is one per digest, shared across spaces, and
 goes with the last intent for it.
@@ -1289,7 +1358,8 @@ harness (`make itest`); unit tests cover libraries and pure logic only:
 
 Reference-index mutations (`blob_refs`) and the catalog/root commit are one transaction: the new
 version's claims, the discarded versions' claim drops, and the `queue-space-shard.release` tasks
-those drops queue are written by the same Postgres transaction as the guarded root advance, the
+those drops queue (`queue-space-stripe.release` for the stripes of a striped body) are written
+by the same Postgres transaction as the guarded root advance, the
 `queue-bucket.commit` task's own (`registry.Postgres.RootCommitWrites`). A
 commit that fails writes none of them, and no crash can leave a published version unclaimed or a
 discarded one claimed. Each claim of a PutObject or CopyObject takes over the write's pending

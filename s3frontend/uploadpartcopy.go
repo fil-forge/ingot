@@ -118,7 +118,7 @@ func (b *Backend) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 	// part) with no value to validate, so it is computed over the copied bytes.
 	rec, err := b.ingestPart(ctx, sess, int(*input.PartNumber), rc, end-start+1, types.ChecksumAlgorithm(sess.ChecksumAlgorithm), "", md5Src)
 	if err != nil {
-		return s3response.CopyPartResult{}, err
+		return s3response.CopyPartResult{}, stripeReadError(err)
 	}
 
 	result := s3response.CopyPartResult{ETag: &rec.etag, LastModified: time.Now().UTC(), ServerSideEncryption: encryptionFor(sess.Plaintext)}
@@ -138,7 +138,7 @@ func (b *Backend) openCopySource(ctx context.Context, src *resolvedVersion, star
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	blobs := src.mf.Body.Index(b.read, src.st.Space)
-	opener, err := b.bodyOpener(ctx, src.st.Space, blobs, src.mf.Plaintext, start, end)
+	opener, err := b.storedBodyOpener(ctx, src.st.Space, src.mf.Body, blobs, src.mf.Plaintext, start, end)
 	if err != nil {
 		return nil, err
 	}

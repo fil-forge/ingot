@@ -7,7 +7,7 @@ import (
 	"github.com/google/uuid"
 
 	msbucket "github.com/fil-forge/ingot/bucket"
-	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
@@ -20,8 +20,11 @@ type BucketCommitTask struct {
 	// Changes are applied in order, each to the root the one before left.
 	Changes []KeyChange
 	// Release is the authority the releases of dropped claims remove their
-	// blobs with.
-	Release spaceshardqueue.ReleaseTask
+	// blobs and stripes with.
+	Release spacequeuelib.Authority
+	// Trace is the request's span (tracing.Carry), which a commit run on a
+	// worker continues; empty for none.
+	Trace string `cborgen:"omitempty"`
 }
 
 // KeyChange is one change to one key: exactly one of Put, Delete and
@@ -55,6 +58,11 @@ type PutChange struct {
 	// Refs are the write's pending references to the blobs, which the
 	// commit's claims take over: at most one per blob.
 	Refs []BlobRefTask `cborgen:"maxlen=8389632"`
+	// StripeRecords says Blobs names stripes, each by the multihash of its
+	// S, and holds the encoded record of each one. The commit writes each
+	// record as a catalog block, whose CID is the stripe's S, and the list
+	// as the manifest's stripe list.
+	StripeRecords [][]byte `cborgen:"maxlen=8389632"`
 	// InitState is the version's creation-time state (lock and tags), or
 	// nil.
 	InitState *msbucket.VersionState
@@ -148,6 +156,14 @@ type BucketCommitResult struct {
 	Versioning string
 	// Results are the changes' outcomes, in order.
 	Results []ChangeResult
+	// Fail, when set, is why the commit failed as a whole for a reason its
+	// request answers by name, one of the Fail constants, and nothing of it
+	// was written. A commit that ran on a worker reports it here: a task's
+	// error reaches the request that waits for it as text alone.
+	Fail string `cborgen:"omitempty"`
+	// Reads are the reads a commit run on a worker made for its changes
+	// (tracing.ReadCounts), for its request to count as its own.
+	Reads []int64 `cborgen:"omitempty"`
 }
 
 // ChangeResult is one change's outcome.

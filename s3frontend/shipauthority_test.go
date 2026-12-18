@@ -17,14 +17,18 @@ import (
 	"github.com/fil-forge/ingot/tokenstore"
 )
 
-// recordingShips records the proof store each capture's ctx carried.
+// recordingShips records the proof store each capture's ctx carried, leaving
+// out the captures of a ctx with none, such as a worker's.
 type recordingShips struct {
 	mu     sync.Mutex
 	stores []ucanlib.ProofStore
 }
 
 func (r *recordingShips) CaptureShipAuthority(ctx context.Context, _ did.DID) {
-	store, _ := reqscope.ProofStore(ctx)
+	store, ok := reqscope.ProofStore(ctx)
+	if !ok {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stores = append(r.stores, store)
@@ -56,6 +60,6 @@ func TestDeleteCapturesShipAuthority(t *testing.T) {
 
 	ships.mu.Lock()
 	defer ships.mu.Unlock()
-	require.Len(t, ships.stores, 2, "captures: want the put's commit and the delete's")
-	require.Same(t, store, ships.stores[1], "the delete's commit didn't hand over its request's proof store")
+	require.Len(t, ships.stores, 1, "captures: want the delete's, the one request with a proof store")
+	require.Same(t, store, ships.stores[0], "the delete's commit didn't hand over its request's proof store")
 }

@@ -26,6 +26,13 @@ type ServerConfig struct {
 	// MaxBlobSize is the blob ceiling for new objects, in bytes.
 	// 0 → bucket.DefaultMaxBlobSize.
 	MaxBlobSize int64
+	// StripeK and StripeM are the scheme setting: the Reed-Solomon data and
+	// parity piece counts the region's bodies are coded with. Both 0, the
+	// region does not code.
+	StripeK, StripeM int
+	// StripeCellCap is the largest cell of a coded stripe chunk, in bytes.
+	// 0 → erasure.DefaultCellCap.
+	StripeCellCap int64
 
 	// RequireHybridTenantKey refuses writes for a tenant whose wrap key is
 	// not the hybrid post-quantum MLKEM1024-P384 key

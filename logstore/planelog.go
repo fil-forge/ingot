@@ -11,6 +11,8 @@ import (
 	block "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
 
 	"github.com/fil-forge/ingot/blockstore"
@@ -56,6 +58,31 @@ type PlaneLog struct {
 	// notifyReq is a coalesced "report a seal to the owner" signal, for a
 	// seal made under appMu.
 	notifyReq chan struct{}
+
+	// appendDuration records each append's write and fsync. It records
+	// nothing when the plane has no meter.
+	appendDuration metric.Float64Histogram
+}
+
+// appendDurationBounds are the upper bounds, in seconds, of
+// ingot.catalog.append.duration: an fsync takes a millisecond or two on an
+// idle drive and tens to hundreds on a busy one.
+var appendDurationBounds = []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+
+// newAppendDuration returns the append histogram on meter, or one that
+// records nothing when meter is nil or refuses it.
+func newAppendDuration(meter metric.Meter, logger *zap.Logger) metric.Float64Histogram {
+	if meter == nil {
+		return noop.Float64Histogram{}
+	}
+	h, err := meter.Float64Histogram("ingot.catalog.append.duration", metric.WithUnit("s"),
+		metric.WithDescription("Time to write one batch of catalog blocks to its bucket's log and fsync it, after the wait for the log's lock"),
+		metric.WithExplicitBucketBoundaries(appendDurationBounds...))
+	if err != nil {
+		logger.Warn("catalog append metric not created", zap.Error(err))
+		return noop.Float64Histogram{}
+	}
+	return h
 }
 
 // openPlaneLog initializes one plane's pipeline: scans its subdir,
@@ -75,6 +102,8 @@ func openPlaneLog(ctx context.Context, plane blockstore.Plane, bucket, dir strin
 		closing:   make(chan struct{}),
 		sealReq:   make(chan struct{}, 1),
 		notifyReq: make(chan struct{}, 1),
+
+		appendDuration: newAppendDuration(pc.Meter, logger),
 	}
 	if err := pl.recover(ctx); err != nil {
 		return nil, err
@@ -145,9 +174,11 @@ func (pl *PlaneLog) Append(ctx context.Context, blocks []block.Block, opRoots ..
 			return 0, err
 		}
 	}
+	start := time.Now()
 	if err := open.append(blocks, opRoots); err != nil {
 		return 0, err
 	}
+	pl.appendDuration.Record(ctx, time.Since(start).Seconds())
 	if open.Size() >= pl.pc.SealBytes || open.Blocks() >= pl.pc.SealBlocks {
 		pl.requestSeal()
 	}
@@ -177,8 +208,31 @@ func checkBatchFits(blocks []block.Block) error {
 }
 
 // Get returns the block from this plane's local segments (open first,
-// then sealed newest-first) or blockstore.ErrNotFound.
-func (pl *PlaneLog) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
+// then sealed newest-first) or blockstore.ErrNotFound. Its span times the
+// read and says where the block was: the open segment, a sealed one, or in
+// neither, which is how most reads of a block that has shipped end.
+func (pl *PlaneLog) Get(ctx context.Context, c cid.Cid) (_ block.Block, err error) {
+	ctx, span := tracing.Start(ctx, "log.get")
+	found := "none"
+	defer func() {
+		span.SetAttributes(attribute.String("ingot.log.found", found))
+		if errors.Is(err, blockstore.ErrNotFound) {
+			span.End()
+			return
+		}
+		tracing.End(span, err)
+	}()
+	blk, where, err := pl.get(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	found = where
+	span.SetAttributes(attribute.Int("ingot.log.bytes", len(blk.RawData())))
+	return blk, nil
+}
+
+// get is Get, and says which kind of segment held the block.
+func (pl *PlaneLog) get(ctx context.Context, c cid.Cid) (block.Block, string, error) {
 	pl.catMu.RLock()
 	open := pl.open
 	sealed := make([]*Segment, len(pl.sealed))
@@ -187,21 +241,21 @@ func (pl *PlaneLog) Get(ctx context.Context, c cid.Cid) (block.Block, error) {
 
 	if open != nil {
 		if blk, err := open.get(ctx, c); err == nil {
-			return blk, nil
+			return blk, "open", nil
 		} else if !errors.Is(err, blockstore.ErrNotFound) {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	for _, seg := range sealed {
 		blk, err := seg.get(ctx, c)
 		if err == nil {
-			return blk, nil
+			return blk, "sealed", nil
 		}
 		if !errors.Is(err, blockstore.ErrNotFound) {
-			return nil, err
+			return nil, "", err
 		}
 	}
-	return nil, blockstore.ErrNotFound
+	return nil, "", blockstore.ErrNotFound
 }
 
 // Close seals the open segment and stops the seal ticker. A segment left
@@ -425,6 +479,9 @@ func (pl *PlaneLog) shipOne(ctx context.Context, w blockstore.Writes, seg *Segme
 		if err := seg.seal(ctx, pl.meta); err != nil {
 			return fmt.Errorf("logstore: record %s segment %d seal: %w", pl.plane, seg.Seq(), err)
 		}
+		if err := pl.recordStripes(ctx, seg); err != nil {
+			return err
+		}
 		indexDigest, err := pl.pc.Flush(ctx, seg)
 		if err != nil {
 			return fmt.Errorf("logstore: ship %s segment %d: %w", pl.plane, seg.Seq(), err)
@@ -441,6 +498,27 @@ func (pl *PlaneLog) shipOne(ctx context.Context, w blockstore.Writes, seg *Segme
 	}
 	seg.markShipped(shippedAt)
 	pl.runRetention(ctx)
+	return nil
+}
+
+// recordStripes writes on seg's row the stripes its Flush is about to store,
+// when the plane has a Stripes hook and the hook names any. It runs before
+// every Flush: a Flush that is interrupted has stored only what the row
+// names, so DeleteBucket can remove it.
+func (pl *PlaneLog) recordStripes(ctx context.Context, seg *Segment) error {
+	if pl.pc.Stripes == nil {
+		return nil
+	}
+	car, index, err := pl.pc.Stripes(seg)
+	if err != nil {
+		return fmt.Errorf("logstore: stripes of %s segment %d: %w", pl.plane, seg.Seq(), err)
+	}
+	if len(car) == 0 {
+		return nil
+	}
+	if err := pl.meta.MarkSegmentStripes(ctx, pl.plane, seg.Seq(), car, index); err != nil {
+		return fmt.Errorf("logstore: record %s segment %d stripes: %w", pl.plane, seg.Seq(), err)
+	}
 	return nil
 }
 

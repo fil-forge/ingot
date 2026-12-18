@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fil-forge/ingot/internal/testfakes"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
 	"github.com/fil-forge/libforge/taskrunner"
 	"github.com/fil-forge/libforge/taskrunner/taskrunnertest"
@@ -94,7 +95,7 @@ func TestPendingReferenceHoldsTheBlobUntilItExpires(t *testing.T) {
 	blobs := storedBlobs(t, b, rv)
 	d := blobs[0].Digest
 	// A same-space copy that takes its reference and dies before its commit.
-	refs, err := b.pinBlobs(ctx, st, blobs)
+	refs, err := b.pinBlobs(ctx, st, blobs, false)
 	require.NoError(t, err, "pinBlobs")
 
 	deleteFrom(t, b, "bk", "k")
@@ -122,9 +123,9 @@ func TestAFailedWritesCleanupLeavesAnotherWritesReference(t *testing.T) {
 	require.NoError(t, err)
 	blobs := storedBlobs(t, b, rv)
 	d := blobs[0].Digest
-	failed, err := b.pinBlobs(ctx, st, blobs)
+	failed, err := b.pinBlobs(ctx, st, blobs, false)
 	require.NoError(t, err, "pinBlobs")
-	_, err = b.pinBlobs(ctx, st, blobs)
+	_, err = b.pinBlobs(ctx, st, blobs, false)
 	require.NoError(t, err, "pinBlobs")
 	deleteFrom(t, b, "bk", "k")
 	drainReleases(t, b)
@@ -145,7 +146,7 @@ func TestCommitCancelsItsReferencesExpiries(t *testing.T) {
 	require.NoError(t, err)
 	expiries := 0
 	for _, q := range tasks {
-		if q.Action != spaceshardqueue.ExpireAction {
+		if q.Action != spacequeuelib.ExpireAction {
 			continue
 		}
 		expiries++
@@ -159,7 +160,7 @@ func TestCommitCancelsItsReferencesExpiries(t *testing.T) {
 func expireRefsTo(t *testing.T, b *Backend, space did.DID, digest multihash.Multihash) {
 	t.Helper()
 	ctx := context.Background()
-	_, err := storeFor(b).tasks.Expedite(ctx, spaceshardqueue.Name, spaceshardqueue.Subject(space, digest), spaceshardqueue.ExpireAction)
+	_, err := storeFor(b).tasks.Expedite(ctx, spaceshardqueue.Name, spacequeuelib.Subject(space, digest), spacequeuelib.ExpireAction)
 	require.NoError(t, err, "expedite the expiries")
 	b.blobs.ReleaseNow(ctx, space, []multihash.Multihash{digest})
 	b.blobs.ReleaseNow(ctx, space, []multihash.Multihash{digest})

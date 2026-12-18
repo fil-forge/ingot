@@ -233,6 +233,7 @@ type addResult struct {
 	inv     ucan.Invocation
 	accInv  ucan.Invocation
 	putInv  ucan.Invocation
+	putArgs httpcmds.PutArguments
 	putRcpt ucan.Receipt // set only when the provider already held the blob
 	allocOK blobcmds.AllocateOK
 }
@@ -277,7 +278,18 @@ func (c *Client) invokeAdd(ctx context.Context, space did.DID, blob blobcmds.Blo
 		return addResult{}, fmt.Errorf("unmarshaling /blob/accept arguments: %w", err)
 	}
 
-	putInv, err := findInvocation(accArgs.Put.Task, meta.Invocations())
+	added, err := readPut(accArgs.Put.Task, meta)
+	if err != nil {
+		return addResult{}, err
+	}
+	added.inv, added.accInv = inv, accInv
+	return added, nil
+}
+
+// readPut reads, out of an add's response, the put task a promise names and
+// the allocation it sends to. A /stripe/add response holds one for each slot.
+func readPut(putTask cid.Cid, meta ucan.Container) (addResult, error) {
+	putInv, err := findInvocation(putTask, meta.Invocations())
 	if err != nil {
 		return addResult{}, fmt.Errorf("finding /http/put invocation: %w", err)
 	}
@@ -285,7 +297,7 @@ func (c *Client) invokeAdd(ctx context.Context, space did.DID, blob blobcmds.Blo
 	if err := putArgs.UnmarshalCBOR(bytes.NewReader(putInv.ArgumentsBytes())); err != nil {
 		return addResult{}, fmt.Errorf("unmarshaling /http/put arguments: %w", err)
 	}
-	putRcpt := maybeFindReceipt(accArgs.Put.Task, meta.Receipts())
+	putRcpt := maybeFindReceipt(putTask, meta.Receipts())
 
 	allocInv, err := findInvocation(putArgs.Destination.Task, meta.Invocations())
 	if err != nil {
@@ -311,7 +323,7 @@ func (c *Client) invokeAdd(ctx context.Context, space did.DID, blob blobcmds.Blo
 	if err := allocOK.UnmarshalCBOR(bytes.NewReader(o)); err != nil {
 		return addResult{}, fmt.Errorf("unmarshaling allocation receipt output: %w", err)
 	}
-	return addResult{inv: inv, accInv: accInv, putInv: putInv, putRcpt: putRcpt, allocOK: allocOK}, nil
+	return addResult{putInv: putInv, putArgs: putArgs, putRcpt: putRcpt, allocOK: allocOK}, nil
 }
 
 // BlobConclude finishes a parked (unconcluded) BlobAdd: it synthesizes and

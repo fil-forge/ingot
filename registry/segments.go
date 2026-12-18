@@ -70,6 +70,15 @@ func (r *Postgres) MarkSegmentSealed(ctx context.Context, plane blockstore.Plane
 	return nil
 }
 
+func (r *Postgres) MarkSegmentStripes(ctx context.Context, plane blockstore.Plane, seq uint64, car, index multihash.Multihash) error {
+	if _, err := r.pool.Exec(ctx,
+		`UPDATE ingot.segments SET car_stripe = $3, index_stripe = $4 WHERE seq = $1 AND plane = $2`,
+		int64(seq), plane.String(), []byte(car), []byte(index)); err != nil {
+		return fmt.Errorf("registry: mark %s segment %d stripes: %w", plane, seq, err)
+	}
+	return nil
+}
+
 func (r *Postgres) MarkSegmentShipped(ctx context.Context, w blockstore.Writes, plane blockstore.Plane, seq uint64, shippedAt int64, indexDigest multihash.Multihash, deadBytes int64, opRoots []blockstore.OpRoot) error {
 	// Only the catalog plane ships: stamp shipped_at AND advance forge_root_cid
 	// for every op-root in this segment, in the caller's checkpoint.
@@ -86,10 +95,14 @@ func (r *Postgres) MarkSegmentShipped(ctx context.Context, w blockstore.Writes, 
 		return fmt.Errorf("registry: mark catalog shipped %d: %w", seq, err)
 	}
 	// Apply forge_root advances in slice order: within a segment the slice
-	// order is commit order, so the last write for each bucket wins.
-	// Segments needn't ship in seq order (recovery queues the newest first);
-	// the guard below keeps an older segment's advance from moving
-	// forge_root_cid back.
+	// order is commit order, so the last write for each bucket wins. Segments
+	// must ship in seq order, as PlaneLog.Ship does: a root's DAG can reach
+	// into the bucket's older segments, so advancing forge_root_cid to it while
+	// any of them is unshipped would name a root not yet on Forge. The guard
+	// below doesn't prevent that. Rebuilding lost segments from the journal
+	// defeats this: their blocks move to new seqs after those of segments whose
+	// roots may reach them, so those segments ship first (see logstore's
+	// rebuildFromJournal).
 	//
 	// The advance is GUARDED on root_cid: forge_root_cid moves to opr.Root
 	// only if the bucket's committed root still equals opr.Root. This closes
@@ -214,7 +227,7 @@ func (r *Postgres) listSegments(ctx context.Context, plane blockstore.Plane, buc
 	}
 	rows, err := r.pool.Query(ctx,
 		`SELECT seq, state, COALESCE(sealed_at, 0), size_bytes, sha256, COALESCE(shipped_at, 0), index_digest,
-		        COALESCE(retired_at, 0), COALESCE(dead_bytes, -1)
+		        COALESCE(retired_at, 0), COALESCE(dead_bytes, -1), car_stripe, index_stripe
 		   FROM ingot.segments
 		  WHERE plane = $1 AND bucket = $2 AND `+which+`
 		  ORDER BY seq ASC`,
@@ -236,8 +249,10 @@ func (r *Postgres) listSegments(ctx context.Context, plane blockstore.Plane, buc
 			indexDigest multihash.Multihash
 			retiredAt   int64
 			deadBytes   int64
+			carStripe   multihash.Multihash
+			indexStripe multihash.Multihash
 		)
-		if err := rows.Scan(&seqInt, &stateS, &sealed, &size, &sha, &shippedAt, &indexDigest, &retiredAt, &deadBytes); err != nil {
+		if err := rows.Scan(&seqInt, &stateS, &sealed, &size, &sha, &shippedAt, &indexDigest, &retiredAt, &deadBytes, &carStripe, &indexStripe); err != nil {
 			return nil, fmt.Errorf("registry: scan segment: %w", err)
 		}
 		state, ok := logstore.ParseState(stateS)
@@ -254,6 +269,8 @@ func (r *Postgres) listSegments(ctx context.Context, plane blockstore.Plane, buc
 			SHA256:      sha,
 			ShippedAt:   shippedAt,
 			IndexDigest: indexDigest,
+			CARStripe:   carStripe,
+			IndexStripe: indexStripe,
 			DeadBytes:   deadBytes,
 			RetiredAt:   retiredAt,
 		})

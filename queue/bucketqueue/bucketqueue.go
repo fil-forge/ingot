@@ -1,5 +1,8 @@
-// Package bucketqueue runs the changes to a bucket's objects, as
-// queue-bucket.commit tasks on the bucket's subject, one at a time.
+// Package bucketqueue runs the changes to a bucket's objects, as tasks on the
+// bucket's subject, one at a time. A request's commit is a
+// queue-bucket.commit-batch task it queues and waits for, which a worker
+// lands together with the bucket's other queued commits; a task's own commit
+// (a multipart Complete's) is a queue-bucket.commit sync child, run alone.
 //
 // What a write does depends on the bucket's state (its versioning decides
 // the new version's id and what it supersedes), and every write rewrites
@@ -18,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fil-forge/ucantone/did"
@@ -31,7 +35,9 @@ import (
 	"github.com/fil-forge/ingot/internal/authority"
 	"github.com/fil-forge/ingot/internal/tracing"
 	"github.com/fil-forge/ingot/mst"
+	"github.com/fil-forge/ingot/queue/spacequeuelib"
 	"github.com/fil-forge/ingot/queue/spaceshardqueue"
+	"github.com/fil-forge/ingot/queue/spacestripequeue"
 	"github.com/fil-forge/ingot/registry"
 	"github.com/fil-forge/ingot/uploader"
 	"github.com/fil-forge/libforge/taskrunner"
@@ -54,18 +60,37 @@ type Deps struct {
 	Sessions SessionLister
 	// Remover releases a deleted bucket's catalog segments from its space.
 	Remover uploader.BlobRemover
+	// CatalogStripes removes the stripes a deleted bucket's catalog segments
+	// and index blobs are stored as, each named on its segment's row. It is
+	// wired whether or not the region codes, since rows written while it
+	// coded name stripes. Nil fails the delete of a bucket whose rows name
+	// any.
+	CatalogStripes uploader.StripeUploader
+	// CatalogPieces forgets the pieces of a catalog stripe once it is
+	// removed. Optional.
+	CatalogPieces registry.StripeStore
 	// Buckets deletes a bucket's space.
 	Buckets bucketauthority.BucketAuthority
 	// Authority lends a delete's request authority to the tasks it drains.
 	Authority *authority.Resolver
 	// Blobs drains a deleted bucket's space of its blobs' releases.
 	Blobs *spaceshardqueue.Queue
+	// Stripes drains it of its stripes' releases.
+	Stripes *spacestripequeue.Queue
 	// ReleaseGrace is how long after a commit a blob it drops the last
 	// claim on is released.
 	ReleaseGrace time.Duration
 	// BlobList is the sizes of the blob lists commits write; the zero value
 	// for the default.
 	BlobList msbucket.BlobListSizes
+	// BatchCommits queues a commit that finds its bucket busy for a worker
+	// to land with the bucket's other queued commits (Commit). It is off in
+	// every deployment: a commit's cost in production is mostly the applying
+	// of its changes, which a batch does once per commit and in turn, so a
+	// batch saved little and made each request wait for all of it. The
+	// worker stays registered either way, to land commits an instance that
+	// batched left queued.
+	BatchCommits bool
 	// ShipRetryFirst is the first wait before a ship that could not be
 	// queued is queued again; zero for a second.
 	ShipRetryFirst time.Duration
@@ -83,20 +108,52 @@ type SessionLister interface {
 // Queue is the queue-bucket queue: every change to a bucket, its objects,
 // its settings and its life, one at a time on the bucket's subject.
 type Queue struct {
-	runner       *taskrunner.Runner
-	reg          registry.Registry
-	txns         *bucketop.Coordinator
-	read         blockstore.ReadStore
-	log          blockstore.Log
-	sessions     SessionLister
-	remover      uploader.BlobRemover
-	buckets      bucketauthority.BucketAuthority
-	proofs       *authority.Resolver
-	blobs        *spaceshardqueue.Queue
-	releaseGrace time.Duration
-	blobList     msbucket.BlobListSizes
-	logger       *zap.Logger
-	ships        ships
+	runner         *taskrunner.Runner
+	reg            registry.Registry
+	txns           *bucketop.Coordinator
+	read           blockstore.ReadStore
+	log            blockstore.Log
+	sessions       SessionLister
+	remover        uploader.BlobRemover
+	catalogStripes uploader.StripeUploader
+	catalogPieces  registry.StripeStore
+	buckets        bucketauthority.BucketAuthority
+	proofs         *authority.Resolver
+	blobs          *spaceshardqueue.Queue
+	stripes        *spacestripequeue.Queue
+	releaseGrace   time.Duration
+	blobList       msbucket.BlobListSizes
+	batchCommits   bool
+	logger         *zap.Logger
+	ships          ships
+	commits        inFlight
+}
+
+// inFlight counts, by bucket subject, the requests of this process that are
+// in Commit. It is a hint for choosing how a commit runs and orders nothing:
+// the bucket's lease does that, here and across processes.
+type inFlight struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+// enter counts one more commit on subject until done is called, and reports
+// whether it found none there.
+func (f *inFlight) enter(subject string) (alone bool, done func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.n == nil {
+		f.n = map[string]int{}
+	}
+	alone = f.n[subject] == 0
+	f.n[subject]++
+	return alone, func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.n[subject]--; f.n[subject] == 0 {
+			delete(f.n, subject)
+		}
+	}
 }
 
 // New returns the queue and registers the queue-bucket handlers with r.
@@ -106,20 +163,24 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		return nil, errors.New("bucketqueue: no catalog transactions")
 	}
 	q := &Queue{
-		runner:       r,
-		reg:          d.Registry,
-		txns:         d.Txns,
-		read:         d.Read,
-		log:          d.Log,
-		sessions:     d.Sessions,
-		remover:      d.Remover,
-		buckets:      d.Buckets,
-		proofs:       d.Authority,
-		blobs:        d.Blobs,
-		releaseGrace: d.ReleaseGrace,
-		blobList:     d.BlobList,
-		logger:       d.Logger,
-		ships:        ships{retryFirst: d.ShipRetryFirst, retryMax: d.ShipRetryMax},
+		runner:         r,
+		reg:            d.Registry,
+		txns:           d.Txns,
+		read:           d.Read,
+		log:            d.Log,
+		sessions:       d.Sessions,
+		remover:        d.Remover,
+		catalogStripes: d.CatalogStripes,
+		catalogPieces:  d.CatalogPieces,
+		buckets:        d.Buckets,
+		proofs:         d.Authority,
+		blobs:          d.Blobs,
+		stripes:        d.Stripes,
+		releaseGrace:   d.ReleaseGrace,
+		blobList:       d.BlobList,
+		batchCommits:   d.BatchCommits,
+		logger:         d.Logger,
+		ships:          ships{retryFirst: d.ShipRetryFirst, retryMax: d.ShipRetryMax},
 	}
 	if q.logger == nil {
 		q.logger = zap.NewNop()
@@ -131,6 +192,11 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 		q.ships.retryMax = defaultShipRetryMax
 	}
 	if err := r.Handle(Name, CommitAction, q.runCommit); err != nil {
+		return nil, err
+	}
+	// No retry policy: a commit that fails goes back to the request waiting
+	// on it, which answers its client, and is never run again behind it.
+	if err := r.HandleBatch(Name, CommitBatchAction, commitBatchLimit, q.runCommitBatch); err != nil {
 		return nil, err
 	}
 	if err := q.registerAdmin(r); err != nil {
@@ -146,8 +212,8 @@ func New(r *taskrunner.Runner, d Deps) (*Queue, error) {
 // request that queued it.
 type Authority struct {
 	// Release is the authority the releases of dropped claims remove their
-	// blobs with.
-	Release spaceshardqueue.ReleaseTask
+	// blobs and stripes with.
+	Release spacequeuelib.Authority
 }
 
 // Outcome is what a commit reports to the request that ran it.
@@ -161,14 +227,90 @@ type Outcome struct {
 	Results []ChangeResult
 }
 
-// Commit runs a queue-bucket.commit of changes to st's bucket and waits for
-// it. The commit fails as a whole only for a reason that is not one
-// change's: the bucket gone (bucketop.ErrBucketNotFound) or closing
-// (ErrBucketClosing), a reference expired as the commit wrote
-// (registry.ErrReferenceExpired), or a storage error.
-func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, changes ...KeyChange) (Outcome, error) {
-	return q.commitWith(ctx, q.runner, st, auth, changes...)
+// commitBatchLimit is the most commits one transaction lands. A bucket's
+// queue deeper than it drains in several.
+const commitBatchLimit = 64
+
+// Commit runs a queue-bucket.commit of changes to st's bucket in the request,
+// in its turn among the bucket's tasks, and waits for it.
+//
+// With Deps.BatchCommits it instead queues a queue-bucket.commit-batch and
+// waits for that: a worker lands it in one transaction with the bucket's
+// other commits queued around it, each with its own result. Two kinds of
+// commit still run alone in the request: one that stages many catalog blocks
+// (batches), and one that finds no other request of this process committing
+// to the bucket, which has nothing to share a transaction with and would
+// only pay for the queue.
+//
+// The commit fails as a
+// whole only for a reason that is not one change's: the bucket gone
+// (bucketop.ErrBucketNotFound) or closing (ErrBucketClosing), or a storage
+// error. A put whose reference expired as the commit wrote fails alone
+// (registry.ErrReferenceExpired in its result).
+//
+// The worker reads catalog blocks that are only on the network with the
+// authority of a request waiting on one of the batch's commits, which each
+// lends for the space while it waits. A request whose store may not be
+// borrowed (reqscope.Borrowable) lends none.
+//
+// A ctx with a deadline is the latest the commit may start
+// (taskrunner.ErrExpired). If ctx ends first the commit is cancelled, unless a
+// worker has started it, when it may still land.
+func (q *Queue) Commit(ctx context.Context, st *registry.State, auth Authority, changes ...KeyChange) (_ Outcome, err error) {
+	if !q.batchCommits {
+		return q.commitWith(ctx, q.runner, st, auth, changes...)
+	}
+	alone, done := q.commits.enter(Subject(st.Space))
+	defer done()
+	if alone || !batches(changes) {
+		return q.commitWith(ctx, q.runner, st, auth, changes...)
+	}
+	// The span covers the commit's wait for its turn as well as its run.
+	ctx, span := tracing.Start(ctx, "bucket.commit")
+	defer func() { tracing.End(span, err) }()
+	raw, err := encodeCommit(ctx, st, auth, changes)
+	if err != nil {
+		return Outcome{}, err
+	}
+	// The worker's ctx carries no request for the append to capture the
+	// ship's authority from.
+	q.txns.CaptureShipAuthority(ctx, st.Space)
+	// Nor any to read with the catalog blocks that are only on the network:
+	// the worker borrows this request's while it waits.
+	defer q.proofs.Lend(ctx, st.Space)()
+	spec := q.bucketSpec(st.Space, CommitBatchAction, raw)
+	if d, ok := ctx.Deadline(); ok {
+		spec.Expires = &d
+	}
+	id, err := q.runner.Submit(ctx, spec)
+	if err != nil {
+		return Outcome{}, err
+	}
+	out, err := q.runner.Wait(ctx, Name, id)
+	if err != nil {
+		if ctx.Err() != nil {
+			q.abandon(ctx, id)
+		}
+		return Outcome{}, err
+	}
+	return decodeCommit(ctx, out)
 }
+
+// abandon cancels a queued commit whose request has stopped waiting for it.
+// The request's lend ends with its wait, so a worker reaching the commit
+// later would have no authority to read a catalog block that is only on the
+// network, and nobody is left to answer. A commit a worker has already
+// started is not cancelled and may still land. The cancel is best effort,
+// on a short time of its own since ctx has ended: a commit it misses runs
+// and lands or fails on its own.
+func (q *Queue) abandon(ctx context.Context, id taskrunner.TaskID) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
+	defer cancel()
+	_ = q.runner.Cancel(ctx, Name, id)
+}
+
+// abandonTimeout bounds the cancel of a commit whose request has gone.
+const abandonTimeout = 5 * time.Second
 
 // CommitChild is Commit run as a child of the task ex runs, so the commit's
 // writes land with the parent's.
@@ -184,18 +326,42 @@ type syncRunner interface {
 
 // commitWith runs the commit through run and decodes its result.
 func (q *Queue) commitWith(ctx context.Context, run syncRunner, st *registry.State, auth Authority, changes ...KeyChange) (Outcome, error) {
-	args := BucketCommitTask{Bucket: st.Name, Changes: changes, Release: auth.Release}
-	var buf bytes.Buffer
-	if err := args.MarshalCBOR(&buf); err != nil {
-		return Outcome{}, fmt.Errorf("bucketqueue: encode commit: %w", err)
-	}
-	out, err := run.Run(ctx, q.bucketSpec(st.Space, CommitAction, buf.Bytes()))
+	raw, err := encodeCommit(ctx, st, auth, changes)
 	if err != nil {
 		return Outcome{}, err
 	}
+	out, err := run.Run(ctx, q.bucketSpec(st.Space, CommitAction, raw))
+	if err != nil {
+		return Outcome{}, err
+	}
+	return decodeCommit(ctx, out)
+}
+
+// encodeCommit encodes a commit task's arguments, with ctx's span for a
+// worker to continue.
+func encodeCommit(ctx context.Context, st *registry.State, auth Authority, changes []KeyChange) ([]byte, error) {
+	args := BucketCommitTask{Bucket: st.Name, Changes: changes, Release: auth.Release, Trace: tracing.Carry(ctx)}
+	var buf bytes.Buffer
+	if err := args.MarshalCBOR(&buf); err != nil {
+		return nil, fmt.Errorf("bucketqueue: encode commit: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// decodeCommit decodes a commit task's result, or returns the error the
+// commit failed with as a whole (BucketCommitResult.Fail). The reads a worker
+// made for the commit count as ctx's request's.
+func decodeCommit(ctx context.Context, out []byte) (Outcome, error) {
 	var res BucketCommitResult
 	if err := res.UnmarshalCBOR(bytes.NewReader(out)); err != nil {
 		return Outcome{}, fmt.Errorf("bucketqueue: decode commit result: %w", err)
+	}
+	tracing.AddReads(ctx, res.Reads)
+	if res.Fail != "" {
+		if err, ok := failErrors[res.Fail]; ok {
+			return Outcome{}, err
+		}
+		return Outcome{}, fmt.Errorf("bucketqueue: commit failed: %s", res.Fail)
 	}
 	return Outcome{Versioning: registry.VersioningState(res.Versioning), Results: res.Results}, nil
 }
@@ -231,15 +397,45 @@ func (q *Queue) runCommit(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 	if tx.State().Closing {
 		return nil, ErrBucketClosing
 	}
-	sc := &commitScope{tx: tx, args: &args}
-	res := BucketCommitResult{Versioning: string(tx.State().Versioning), Results: make([]ChangeResult, len(args.Changes))}
-	for i, ch := range args.Changes {
+	res, err := q.applyAlone(ctx, &commitScope{tx: tx, args: &args})
+	if err != nil {
+		return nil, err
+	}
+	err = q.land(ctx, ex, tx, func(w registry.CommitWrites) error {
+		if err := spaceshardqueue.QueueWrites(ctx, ex, w, args.Release); err != nil {
+			return err
+		}
+		return spacestripequeue.QueueWrites(ctx, ex, w, args.Release)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return encodeResult(res)
+}
+
+// applyAlone applies the changes of a commit that runs alone, under a span
+// named as a batched commit's is (applyTask), so the time a commit spends
+// applying its changes reads the same on either path, apart from its append.
+func (q *Queue) applyAlone(ctx context.Context, sc *commitScope) (_ BucketCommitResult, err error) {
+	ctx, span := tracing.Start(ctx, "bucket.commit.apply")
+	defer func() { tracing.End(span, err) }()
+	return q.applyChanges(ctx, sc)
+}
+
+// applyChanges applies sc's commit's changes to its transaction in turn. A
+// change that fails on its own terms leaves the transaction as it found it
+// and reports in its result. Any other error fails the commit, and leaves
+// the transaction wherever the failed change left it.
+func (q *Queue) applyChanges(ctx context.Context, sc *commitScope) (BucketCommitResult, error) {
+	tx := sc.tx
+	res := BucketCommitResult{Versioning: string(tx.State().Versioning), Results: make([]ChangeResult, len(sc.args.Changes))}
+	for i, ch := range sc.args.Changes {
 		mark := tx.Mark()
 		r, root, err := q.applyChange(ctx, sc, ch)
 		if err != nil {
 			ce, ok := changeError(err)
 			if !ok {
-				return nil, err
+				return BucketCommitResult{}, err
 			}
 			tx.Restore(mark)
 			res.Results[i] = ChangeResult{Err: ce}
@@ -250,28 +446,260 @@ func (q *Queue) runCommit(ctx context.Context, ex *taskrunner.Exec, t taskrunner
 		}
 		res.Results[i] = r
 	}
+	return res, nil
+}
 
+// land appends tx's blocks to the bucket's log and writes, with the task ex
+// runs, the root's advance and the rows the commit owes. queue queues what
+// the writes owe the space queues: the releases of the claims the commit
+// dropped, and the cancels of the expiries its claims take over. A
+// transaction that changed nothing lands nothing.
+func (q *Queue) land(ctx context.Context, ex *taskrunner.Exec, tx *bucketop.Tx, queue func(registry.CommitWrites) error) error {
 	appended, ok, err := tx.Append(ctx)
+	if err != nil || !ok {
+		return err
+	}
+	w, err := q.reg.RootCommitWrites(ctx, tx.State().Name, appended.Expect, appended.Next, appended.Commit, appended.GC)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if ok {
-		w, err := q.reg.RootCommitWrites(ctx, args.Bucket, appended.Expect, appended.Next, appended.Commit, appended.GC)
-		if err != nil {
-			return nil, err
-		}
-		if err := spaceshardqueue.ApplyWrites(ctx, ex, w, args.Release); err != nil {
-			return nil, err
-		}
-		if err := q.queueAwaitedShip(ctx, ex, tx.State()); err != nil {
-			return nil, err
-		}
+	// The writes list what they owe by kind, and each kind's queue
+	// queues its own.
+	if err := w.Apply(ctx, ex); err != nil {
+		return err
 	}
+	if err := queue(w); err != nil {
+		return err
+	}
+	return q.queueAwaitedShip(ctx, ex, tx.State())
+}
+
+// encodeResult encodes a commit task's result.
+func encodeResult(res BucketCommitResult) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := res.MarshalCBOR(&buf); err != nil {
 		return nil, fmt.Errorf("encode commit result: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// runCommitBatch is queue-bucket.commit-batch: the bucket's queued commits,
+// oldest first, landed as one. It applies each task's changes in turn to one
+// transaction, then appends and advances the root once, so the batch costs
+// one fsync and one set of writes however many commits it holds. Each task
+// gets its own result, as if it had run alone after the ones before it.
+//
+// A task that fails, fails alone: the transaction returns to where the task
+// found it and the rest still land. The batch fails as a whole when nothing
+// can land: the transaction cannot open, or the append or its writes fail.
+func (q *Queue) runCommitBatch(ctx context.Context, ex *taskrunner.Exec, tasks []taskrunner.Task) (_ []taskrunner.Outcome, err error) {
+	ctx, span := tracing.Start(ctx, "bucket.commit_batch")
+	defer func() { tracing.End(span, err) }()
+
+	out := make([]taskrunner.Outcome, len(tasks))
+	args := make([]*BucketCommitTask, len(tasks))
+	bucket := ""
+	for i, t := range tasks {
+		var a BucketCommitTask
+		if err := a.UnmarshalCBOR(bytes.NewReader(t.Args)); err != nil {
+			out[i].Err = taskrunner.Permanent(fmt.Errorf("decode commit: %w", err))
+			continue
+		}
+		if bucket == "" {
+			bucket = a.Bucket
+		}
+		// A subject is one bucket's space, so its commits name one bucket.
+		if a.Bucket != bucket {
+			out[i].Err = taskrunner.Permanent(fmt.Errorf("commit of bucket %q queued with %q's", a.Bucket, bucket))
+			continue
+		}
+		args[i] = &a
+	}
+	// failAll answers every commit with the reason none of them can run.
+	failAll := func(fail string) ([]taskrunner.Outcome, error) {
+		raw, err := encodeResult(BucketCommitResult{Fail: fail})
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			if args[i] != nil {
+				out[i].Result = raw
+			}
+		}
+		return out, nil
+	}
+	if bucket == "" {
+		return out, nil
+	}
+
+	// A reference that expires between a put's check of it and the batch's
+	// writes fails the writes for every commit. The batch runs again from
+	// the start, and the put's check then fails that put alone. Nothing of
+	// the failed round is left but catalog blocks no root names. Each round
+	// that fails this way leaves one put fewer whose reference can expire
+	// under the next, so a round for each commit and one more always ends
+	// with the others landed.
+	for round := 1; ; round++ {
+		err := q.landBatch(ctx, ex, tasks, args, out, failAll)
+		if round <= len(tasks) && errors.Is(err, registry.ErrReferenceExpired) && ctx.Err() == nil {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+}
+
+// commitBatchMaxBlobs is the most blobs a put's body lists for its commit to
+// land in a batch. A commit stages a block for each stripe's record and for
+// each extent of the blob list, so one of this size stages at most twice as
+// many, and commitBatchLimit of them stay well inside what one append to the
+// catalog log holds (logstore.ErrBatchTooLarge).
+const commitBatchMaxBlobs = 512
+
+// batches reports whether a commit of changes lands in a batch with the
+// bucket's other queued commits. One that stages many catalog blocks runs
+// alone instead, as it did before commits were batched: a commit of several
+// changes (a DeleteObjects names up to a thousand keys), and a put of a body
+// of more than commitBatchMaxBlobs blobs. A batch of those would outgrow one
+// append, which would fail every commit in it.
+func batches(changes []KeyChange) bool {
+	if len(changes) != 1 {
+		return false
+	}
+	put := changes[0].Put
+	return put == nil || len(put.Blobs) <= commitBatchMaxBlobs
+}
+
+// landBatch applies the commits of tasks that decoded (args) to one
+// transaction and lands it, setting each one's outcome in out.
+func (q *Queue) landBatch(ctx context.Context, ex *taskrunner.Exec, tasks []taskrunner.Task, args []*BucketCommitTask, out []taskrunner.Outcome, failAll func(string) ([]taskrunner.Outcome, error)) error {
+	tx, err := q.txns.Begin(ctx, args[firstCommit(args)].Bucket)
+	if err != nil {
+		if errors.Is(err, bucketop.ErrBucketNotFound) {
+			_, err = failAll(FailBucketNotFound)
+		}
+		return err
+	}
+	defer tx.Discard()
+	// A bucket recreated under the name lives in another space, and is not
+	// the bucket the commits were queued for (bucketOn).
+	if tx.State().Space.String() != tasks[0].Subject {
+		_, err := failAll(FailBucketNotFound)
+		return err
+	}
+	if tx.State().Closing {
+		_, err := failAll(FailBucketClosing)
+		return err
+	}
+	// A catalog block that is only on the network is read with the authority
+	// of a request waiting on one of the commits, lent for the space.
+	if ctx, err = q.proofs.WithProofs(ctx, tx.State().Space); err != nil {
+		return err
+	}
+
+	// dropped is where each task's drops end in the transaction's list, which
+	// decides whose authority each release runs with.
+	dropped := make([]int, len(tasks))
+	for i := range tasks {
+		dropped[i] = len(tx.Drops())
+		if args[i] == nil {
+			continue
+		}
+		mark := tx.Mark()
+		raw, err := q.applyTask(ctx, tx, args[i])
+		if err != nil {
+			// A worker that lost its lease stops, rather than fail every
+			// commit left in turn.
+			if ctx.Err() != nil {
+				return err
+			}
+			tx.Restore(mark)
+			out[i] = taskrunner.Outcome{Err: err}
+			continue
+		}
+		out[i] = taskrunner.Outcome{Result: raw}
+		dropped[i] = len(tx.Drops())
+	}
+
+	return q.land(ctx, ex, tx, func(w registry.CommitWrites) error {
+		return queueBatchWrites(ctx, ex, w, tx.Drops(), dropped, args)
+	})
+}
+
+// firstCommit is the index of the first commit that decoded.
+func firstCommit(args []*BucketCommitTask) int {
+	for i, a := range args {
+		if a != nil {
+			return i
+		}
+	}
+	return 0
+}
+
+// applyTask applies one commit of a batch to the batch's transaction and
+// returns its result. Its span continues the request's that queued it, and
+// links to the batch's, where the append is; its reads are counted for the
+// request.
+func (q *Queue) applyTask(ctx context.Context, tx *bucketop.Tx, args *BucketCommitTask) (_ []byte, err error) {
+	ctx, span := tracing.StartLinked(tracing.WithReadCounts(tracing.Resume(ctx, args.Trace)), "bucket.commit.apply", ctx)
+	defer func() { tracing.End(span, err) }()
+	res, err := q.applyChanges(ctx, &commitScope{tx: tx, args: args})
+	if err != nil {
+		return nil, err
+	}
+	res.Reads = tracing.ReadCounts(ctx)
+	return encodeResult(res)
+}
+
+// queueBatchWrites queues what a batch's writes owe the space queues. Each
+// release runs with the authority of the commit that dropped the claim: of
+// drops, task i dropped those from where task i-1's end to dropped[i]. When
+// several commits dropped claims on one blob, the last of them left it
+// unclaimed, and its release is that commit's. The cancels of the expiries
+// the batch's claims take over need no authority and are queued once.
+func queueBatchWrites(ctx context.Context, ex *taskrunner.Exec, w registry.CommitWrites, drops []registry.ClaimDrop, dropped []int, args []*BucketCommitTask) error {
+	key := func(space did.DID, digest []byte) string { return space.String() + "\x00" + string(digest) }
+	owner := map[string]int{}
+	from := 0
+	for i, to := range dropped {
+		for _, d := range drops[from:to] {
+			owner[key(d.Space, d.Digest)] = i
+		}
+		from = to
+	}
+	owed := make([]registry.CommitWrites, len(args))
+	for _, r := range w.Releases {
+		i, ok := owner[key(r.Space, r.Digest)]
+		if !ok {
+			return fmt.Errorf("release of %x in %s follows from no commit's drop", []byte(r.Digest), r.Space)
+		}
+		owed[i].Releases = append(owed[i].Releases, r)
+	}
+	for _, r := range w.StripeReleases {
+		i, ok := owner[key(r.Space, r.Digest)]
+		if !ok {
+			return fmt.Errorf("release of stripe %x in %s follows from no commit's drop", []byte(r.Digest), r.Space)
+		}
+		owed[i].StripeReleases = append(owed[i].StripeReleases, r)
+	}
+	for i, o := range owed {
+		if len(o.Releases) == 0 && len(o.StripeReleases) == 0 {
+			continue
+		}
+		if err := spaceshardqueue.QueueWrites(ctx, ex, o, args[i].Release); err != nil {
+			return err
+		}
+		if err := spacestripequeue.QueueWrites(ctx, ex, o, args[i].Release); err != nil {
+			return err
+		}
+	}
+	cancels := registry.CommitWrites{Expiries: w.Expiries, StripeExpiries: w.StripeExpiries}
+	if err := spaceshardqueue.QueueWrites(ctx, ex, cancels, spacequeuelib.Authority{}); err != nil {
+		return err
+	}
+	return spacestripequeue.QueueWrites(ctx, ex, cancels, spacequeuelib.Authority{})
 }
 
 // applyChange applies one change to the commit's transaction and returns its

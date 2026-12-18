@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/fil-forge/ucantone/did"
 	"github.com/ipfs/go-cid"
-	"github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 
+	"github.com/fil-forge/ingot/blockstore"
+	msbucket "github.com/fil-forge/ingot/bucket"
 	"github.com/fil-forge/ingot/bucketauthority"
 	"github.com/fil-forge/ingot/internal/reqscope"
 	"github.com/fil-forge/ingot/mst"
@@ -125,24 +127,24 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 			if err := log.QuiesceBucketLog(ctx, name); err != nil {
 				return fmt.Errorf("delete bucket: %w", err)
 			}
-			if err := log.ReleaseRetiredSegments(ctx, name, func(d multihash.Multihash) error {
-				return q.remover.RemoveBlob(ctx, st.Space, d)
+			if err := log.ReleaseRetiredSegments(ctx, name, func(b blockstore.SegmentBlob) error {
+				return q.releaseCatalogBlob(ctx, st.Space, b)
 			}); err != nil {
 				return fmt.Errorf("delete bucket: %w", err)
 			}
-			digests, err := log.ShippedSegmentDigests(ctx, name)
+			blobs, err := log.ShippedSegmentBlobs(ctx, name)
 			if err != nil {
 				return fmt.Errorf("delete bucket: %w", err)
 			}
-			for _, d := range digests {
-				if err := q.remover.RemoveBlob(ctx, st.Space, d); err != nil {
+			for _, b := range blobs {
+				if err := q.releaseCatalogBlob(ctx, st.Space, b); err != nil {
 					return fmt.Errorf("delete bucket: release shipped segment: %w", err)
 				}
 			}
 		}
 
-		// Deleted objects' blobs may still be registered in the space: their
-		// releases sit in the deferred queue behind the reader grace, and
+		// Deleted objects' blobs and stripes may still be registered in the
+		// space: their releases sit in their queues behind the reader grace, and
 		// hilt refuses to delete a space that still holds registrations.
 		// The bucket is provably empty here and its deletion explicit, so
 		// no grace is owed — execute the space's pending releases now. The
@@ -150,6 +152,9 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 		// space while it waits: what the tasks captured may have lapsed.
 		defer q.proofs.Lend(ctx, st.Space)()
 		if err := q.blobs.DrainSpace(ctx, st.Space); err != nil {
+			return fmt.Errorf("delete bucket: %w", err)
+		}
+		if err := q.stripes.DrainSpace(ctx, st.Space); err != nil {
 			return fmt.Errorf("delete bucket: %w", err)
 		}
 
@@ -201,6 +206,29 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 	}()
 }
 
+// releaseCatalogBlob releases one blob a catalog segment's ship stored in
+// space, a segment's CAR or its index, with one remove: /stripe/remove of the
+// stripe its segment's row names, or /blob/remove of its digest when the row
+// names none. The row says how the blob was stored, whatever the region's
+// scheme setting. Either succeeds when the space holds nothing. A removed
+// stripe's piece rows, where its copies were, go with it.
+func (q *Queue) releaseCatalogBlob(ctx context.Context, space did.DID, b blockstore.SegmentBlob) error {
+	if len(b.Stripe) == 0 {
+		return q.remover.RemoveBlob(ctx, space, b.Digest)
+	}
+	s := msbucket.StripeLink(b.Stripe)
+	if q.catalogStripes == nil {
+		return fmt.Errorf("a catalog blob is stored as stripe %s and no stripe remover is wired", s)
+	}
+	if err := q.catalogStripes.RemoveStripe(ctx, space, s); err != nil {
+		return err
+	}
+	if q.catalogPieces == nil {
+		return nil
+	}
+	return q.catalogPieces.DeleteStripePieces(ctx, space, b.Stripe)
+}
+
 // SegmentDigestLister is the slice of the catalog log DeleteBucket needs to
 // release shipped-segment blob registrations: quiesce the bucket's log, then
 // release every blob its retired segments registered and enumerate the ones
@@ -210,6 +238,6 @@ func (q *Queue) runDeleteBucket(ctx context.Context, ex *taskrunner.Exec, t task
 // shape so a drift is a build error instead.
 type SegmentDigestLister interface {
 	QuiesceBucketLog(ctx context.Context, bucket string) error
-	ReleaseRetiredSegments(ctx context.Context, bucket string, release func(multihash.Multihash) error) error
-	ShippedSegmentDigests(ctx context.Context, bucket string) ([]multihash.Multihash, error)
+	ReleaseRetiredSegments(ctx context.Context, bucket string, release func(blockstore.SegmentBlob) error) error
+	ShippedSegmentBlobs(ctx context.Context, bucket string) ([]blockstore.SegmentBlob, error)
 }

@@ -1,6 +1,7 @@
 package bucketqueue
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"github.com/fil-forge/ingot/bucketop"
 	"github.com/fil-forge/ingot/mst"
 	"github.com/fil-forge/ingot/registry"
+	stripecmds "github.com/fil-forge/libforge/commands/stripe"
 	"github.com/fil-forge/libforge/taskrunner"
 )
 
@@ -106,11 +108,15 @@ func ManifestVersionID(mf *msbucket.ObjectManifest) string {
 // discardedVersion records a version permanently removed by a commit, for the
 // claim drops the commit carries (§8). seq disambiguates the claim rows:
 // unversioned generations share the "null" version id but never a claim id
-// (claimVersionID).
+// (claimVersionID). striped is whether the version's body is stored as
+// stripes, kept here because the drops are recorded after its manifest was
+// read.
 type discardedVersion struct {
 	versionID string
 	seq       uint64
 	digests   []multihash.Multihash
+	striped   bool
+	size      int64
 }
 
 // Reserve allocates a version seq and mints its id ahead of the commit,
@@ -126,6 +132,30 @@ func (q *Queue) Reserve(ctx context.Context, bucket string) (ReservedVersion, er
 	return ReservedVersion{Seq: seq, VersionID: mintVersionID(seq)}, nil
 }
 
+// putStripeRecords writes each stripe record as a catalog block, and fails
+// unless every stripe the body names has its record among them: a reader
+// finds a stripe's pieces only through its record.
+func putStripeRecords(ctx context.Context, tx *bucketop.Tx, stripes msbucket.BlobRefs, records [][]byte) error {
+	written := make(map[cid.Cid]bool, len(records))
+	for _, raw := range records {
+		var rec stripecmds.Record
+		if err := rec.UnmarshalCBOR(bytes.NewReader(raw)); err != nil {
+			return taskrunner.Permanent(fmt.Errorf("stripe record: %w", err))
+		}
+		s, err := tx.Put(ctx, &rec)
+		if err != nil {
+			return fmt.Errorf("stripe record put: %w", err)
+		}
+		written[s] = true
+	}
+	for _, st := range stripes {
+		if s := msbucket.StripeLink(st.Digest); !written[s] {
+			return taskrunner.Permanent(fmt.Errorf("the put carries no record of its stripe %s", s))
+		}
+	}
+	return nil
+}
+
 // applyPut runs the §5 write rule for one new version (a PutObject /
 // CopyObject / CompleteMultipartUpload manifest, or a delete marker): it
 // allocates the seq, stamps the manifest with Seq/VersionID, supersedes the
@@ -138,8 +168,10 @@ func (q *Queue) Reserve(ctx context.Context, bucket string) (ReservedVersion, er
 //
 // The put's blobs are the body's blob list as written; the commit cuts it
 // into the manifest's inline list and extent blocks (msbucket.BuildBlobList)
-// and claims its digests. A put without them claims the manifest's body as
-// it stands (a delete marker, which has no blobs).
+// and claims its digests. A put of stripes (StripeRecords) writes the list
+// as the manifest's stripe list instead, and each stripe's record as a block
+// beside it. A put without blobs claims the manifest's body as it stands (a
+// delete marker, which has no blobs).
 //
 // Its init state, when set, is the new version's creation-time lock state
 // (the x-amz-object-lock-* headers): it is stamped into the key's
@@ -215,7 +247,17 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 		mf.Seq, mf.VersionID = seq, vid
 		// The body's blob list: Head inline, the rest as extent blocks
 		// written in this commit beside the manifest that names them.
-		if blobs != nil {
+		switch {
+		case len(p.StripeRecords) > 0:
+			if err := putStripeRecords(ctx, tx, blobs, p.StripeRecords); err != nil {
+				return cid.Undef, err
+			}
+			list, err := msbucket.BuildStripeList(ctx, tx, blobs, q.blobList)
+			if err != nil {
+				return cid.Undef, fmt.Errorf("stripe list: %w", err)
+			}
+			mf.Body.Stripes = &list
+		case blobs != nil:
 			if mf.Body.Blobs, err = msbucket.BuildBlobList(ctx, tx, blobs, q.blobList); err != nil {
 				return cid.Undef, fmt.Errorf("blob list: %w", err)
 			}
@@ -316,7 +358,7 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 				if err != nil {
 					return cid.Undef, err
 				}
-				discards = append(discards, discardedVersion{superseded.VersionID, superseded.Seq, digests})
+				discards = append(discards, discardedVersion{superseded.VersionID, superseded.Seq, digests, supersededMf.Body.Striped(), supersededMf.Body.Size})
 				discardSeqs = append(discardSeqs, superseded.Seq)
 				tx.AddGCCandidate(superseded.Manifest)
 			}
@@ -339,7 +381,7 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 						if err != nil {
 							return cid.Undef, err
 						}
-						discards = append(discards, discardedVersion{registry.NullVersionID, newLeaf.NullSeq, digests})
+						discards = append(discards, discardedVersion{registry.NullVersionID, newLeaf.NullSeq, digests, nullEm.Manifest.Body.Striped(), nullEm.Manifest.Body.Size})
 						discardSeqs = append(discardSeqs, newLeaf.NullSeq)
 						if prevTree, err = prevTree.Delete(ctx, nullKey); err != nil {
 							return cid.Undef, fmt.Errorf("prev delete null: %w", err)
@@ -451,9 +493,9 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 				return cid.Undef, err
 			}
 		}
-		q.addClaims(tx, st, key, claimVersionID(vid, seq), claimed, refs)
+		q.addClaims(tx, st, key, claimVersionID(vid, seq), claimed, refs, mf.Body.Striped())
 		for _, d := range discards {
-			q.dropClaims(sc, st, key, claimVersionID(d.versionID, d.seq), d.digests)
+			q.dropClaims(sc, st, key, claimVersionID(d.versionID, d.seq), d.digests, d.striped)
 		}
 
 		// The bucket's object count: this version adds one, and each it
@@ -462,9 +504,9 @@ func (q *Queue) applyPut(ctx context.Context, sc *commitScope, key string, p *Pu
 		// destination and a delete marker all count as one object — which is
 		// what AWS reports for NumberOfObjects, along with the parts of
 		// multipart uploads in progress, which the multipart queue counts.
-		tx.CountObjectAdded()
-		for range discards {
-			tx.CountObjectRemoved()
+		tx.CountObjectAdded(mf.Body.Size)
+		for _, d := range discards {
+			tx.CountObjectRemoved(d.size)
 		}
 		return t2.GetPointer(ctx, tx)
 	}()
@@ -527,10 +569,10 @@ func (q *Queue) applyDeleteVersion(ctx context.Context, sc *commitScope, key, ve
 			if err != nil {
 				return cid.Undef, err
 			}
-			q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, mf), mf.Seq), digests)
+			q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, mf), mf.Seq), digests, mf.Body.Striped())
 			res.Found, res.DeleteMarker = true, mf.DeleteMarker
 			// The version is gone for good, so the bucket stops counting it.
-			tx.CountObjectRemoved()
+			tx.CountObjectRemoved(mf.Body.Size)
 			// The value block is the manifest — one GC candidate covers it.
 			tx.AddGCCandidate(valCid)
 			t2, err := t.Delete(ctx, key)
@@ -604,10 +646,10 @@ func (q *Queue) applyDeleteVersion(ctx context.Context, sc *commitScope, key, ve
 		if err != nil {
 			return cid.Undef, err
 		}
-		q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, targetMf), targetMf.Seq), digests)
+		q.dropClaims(sc, st, key, claimVersionID(targetVersionID(kind, targetMf), targetMf.Seq), digests, targetMf.Body.Striped())
 		res.Found, res.DeleteMarker = true, targetMf.DeleteMarker
 		// The version is gone for good, so the bucket stops counting it.
-		tx.CountObjectRemoved()
+		tx.CountObjectRemoved(targetMf.Body.Size)
 		tx.AddGCCandidate(targetCid)
 		tx.AddGCCandidate(valCid)
 

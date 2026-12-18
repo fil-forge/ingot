@@ -53,15 +53,17 @@ const (
 )
 
 // multipart_parts.state values (§7.2). The part rows are the upload's
-// acceptance queue: the queue-space-shard.accept of each of their blobs,
+// acceptance queue: the queue-space-shard.accept of each of their blobs, or
+// the queue-space-stripe.accept of each stripe of a part stored as stripes,
 // queued by queue-multipart-upload.accept, concludes 'parked' parts while the
 // upload is open, and Complete requires every part it names
 // to be 'accepted'.
 const (
-	// PartParked: every blob has a park (or a location), ready to conclude.
-	// A part is recorded parked: its blobs were parked before its row.
+	// PartParked: every blob has a park (or a location), and every stripe
+	// its pieces' put state, ready to conclude. A part is recorded parked:
+	// its blobs or stripes were parked before its row.
 	PartParked = "parked"
-	// PartAccepted: every blob is accepted on Forge.
+	// PartAccepted: every blob or stripe is accepted on Forge.
 	PartAccepted = "accepted"
 )
 
@@ -79,6 +81,9 @@ type BlobClaim struct {
 	// the queue-space-shard.add that took it. Not stored; zero for a claim
 	// that takes none over (see RootCommit.Claims).
 	Ref taskrunner.TaskID
+	// Stripe says the digest is a stripe's, so Ref is the ID of a
+	// queue-space-stripe.add. Not stored.
+	Stripe bool
 }
 
 // UploadIntent is one row of ingot.upload_intents: a blob Ingot wrote, with
@@ -247,6 +252,10 @@ type MultipartPart struct {
 	// larger by the envelope. Nil on a row recorded before the lengths
 	// were kept; the reader then derives them per blob.
 	SpanLengths []int64
+	// StripeRecords says BlobDigests names stripes, each by the multihash of
+	// S, and holds the encoded record of each, once. Complete commits them
+	// with the object. Nil for a part stored as blobs.
+	StripeRecords [][]byte
 	// State is one of the Part* values; PutPart records PartParked.
 	State     string
 	CreatedAt time.Time
@@ -309,11 +318,13 @@ type BlobRefStore interface {
 	// released.
 	CountReferences(ctx context.Context, space did.DID, digest multihash.Multihash, except taskrunner.TaskID) (int, error)
 	// PendingRefByExpiry returns the add task ID of the pending reference
-	// whose queue-space-shard.expire is expire, or ErrNotFound once nothing
+	// whose expiry task is expire, or ErrNotFound once nothing
 	// holds it: a claim or a part row took it over, or it was dropped.
 	PendingRefByExpiry(ctx context.Context, expire taskrunner.TaskID) (taskrunner.TaskID, error)
-	// ExpiriesOf returns the queue-space-shard.expire task of each of refs
-	// that is still a pending reference, in no particular order.
+	// ExpiriesOf returns the expiry task of each of refs that is still a
+	// pending reference, in no particular order: a queue-space-shard.expire
+	// for a reference to a blob, a queue-space-stripe.expire for one to a
+	// stripe.
 	ExpiriesOf(ctx context.Context, refs []taskrunner.TaskID) ([]taskrunner.TaskID, error)
 }
 
@@ -355,6 +366,9 @@ type LocationStore interface {
 	// map; that is not an error.
 	GetLocations(ctx context.Context, space did.DID, digests []multihash.Multihash) (map[string]BlobLocation, error)
 	DeleteLocation(ctx context.Context, space did.DID, digest multihash.Multihash) error
+	// PutStripePieces records where each piece of a stripe stored outside a
+	// task is: the copies of a catalog segment or of its index.
+	PutStripePieces(ctx context.Context, space did.DID, stripe multihash.Multihash, pieces []StripePiece) error
 }
 
 // EncryptionParamsStore is the per-blob FEE encryption-parameter table

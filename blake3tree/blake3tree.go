@@ -283,7 +283,7 @@ func (h *Hasher) flush() {
 }
 
 func (h *Hasher) pushChunk(chunk []byte, pos uint64) {
-	nd := guts.CompressChunk(chunk, &guts.IV, pos, 0)
+	nd := compressChunk(chunk, &guts.IV, pos, 0)
 	h.push(guts.ChainingValue(nd), 0, pos)
 }
 
@@ -352,7 +352,7 @@ func (h *Hasher) drain() []byte {
 // and flags the result as the root: the hash of everything written, for a
 // hasher started at offset 0. It does not modify the stack.
 func (h *Hasher) rootNode(last []byte) guts.Node {
-	n := guts.CompressChunk(last, &guts.IV, h.counter, 0)
+	n := compressChunk(last, &guts.IV, h.counter, 0)
 	for i := len(h.stack) - 1; i >= 0; i-- {
 		n = guts.ParentNode(h.stack[i].cv, guts.ChainingValue(n), &guts.IV, 0)
 	}
@@ -374,7 +374,7 @@ func (h *Hasher) FinishObject() Object {
 	// started at 0 the stack's heights fall from bottom to top, so those
 	// entries are the top ones.
 	hgt := h.blockHeight
-	n := guts.CompressChunk(last, &guts.IV, h.counter, 0)
+	n := compressChunk(last, &guts.IV, h.counter, 0)
 	for i := len(h.stack) - 1; i >= 0 && h.stack[i].height < hgt; i-- {
 		n = guts.ParentNode(h.stack[i].cv, guts.ChainingValue(n), &guts.IV, 0)
 	}
@@ -622,7 +622,7 @@ func (r Range) TailChunk() (Subtree, bool) {
 
 // chunkNode hashes one chunk, whole or short, at its index.
 func chunkNode(chunk []byte, pos uint64) Subtree {
-	n := guts.CompressChunk(chunk, &guts.IV, pos, 0)
+	n := compressChunk(chunk, &guts.IV, pos, 0)
 	return Subtree{CV: bytesOf(guts.ChainingValue(n)), Height: 0, Pos: pos}
 }
 
@@ -735,8 +735,18 @@ func stackOf(subs []Subtree) (*Hasher, bool) {
 
 // emptyRoot is the BLAKE3 hash of no bytes.
 func emptyRoot() CV {
-	n := guts.CompressChunk(nil, &guts.IV, 0, guts.FlagRoot)
+	n := compressChunk(nil, &guts.IV, 0, guts.FlagRoot)
 	return bytesOf(guts.ChainingValue(n))
+}
+
+// compressChunk returns the final node of one chunk, whole or short.
+// guts.CompressSlice hashes a longer input as a subtree of up to MaxSIMD
+// chunks, so a chunk over ChunkSize is a caller bug.
+func compressChunk(chunk []byte, key *[8]uint32, pos uint64, flags uint32) guts.Node {
+	if len(chunk) > ChunkSize {
+		panic(fmt.Sprintf("blake3tree: chunk of %d bytes exceeds ChunkSize", len(chunk)))
+	}
+	return guts.CompressSlice(chunk, key, pos, flags)
 }
 
 func parentCV(left, right [8]uint32) [8]uint32 {

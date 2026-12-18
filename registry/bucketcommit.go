@@ -17,8 +17,9 @@ import (
 
 // CommitWrites is what a root commit or a part's record writes, for the task
 // that runs it to commit with its outcome: its statements, the tasks it
-// queues, the blob releases it owes and the expiries of the pending
-// references it takes over.
+// queues, the releases it owes and the expiries of the pending references it
+// takes over. The releases and the expiries are listed by kind, a blob's or
+// a stripe's, which says the queue their tasks are on.
 type CommitWrites struct {
 	// Guards are writes that must each affect a row, or the commit fails and
 	// runs again (taskrunner.Exec.WriteConditional): the root's advance from
@@ -30,11 +31,18 @@ type CommitWrites struct {
 	// Spawns are the tasks the commit queues.
 	Spawns []taskrunner.Spec
 	// Releases are the blobs the commit leaves unreferenced, whose releases
-	// it owes.
+	// it owes: queue-space-shard tasks.
 	Releases []BlobRelease
+	// StripeReleases are the stripes the commit leaves unreferenced, whose
+	// releases it owes: queue-space-stripe tasks. Each Digest is the
+	// multihash of S.
+	StripeReleases []BlobRelease
 	// Expiries are the queue-space-shard.expire tasks of the pending
-	// references the commit's claims take over, for it to cancel.
+	// references to blobs the commit's claims take over, for it to cancel.
 	Expiries []taskrunner.TaskID
+	// StripeExpiries are the queue-space-stripe.expire tasks of the pending
+	// references to stripes the commit's claims take over, for it to cancel.
+	StripeExpiries []taskrunner.TaskID
 }
 
 // BlobRelease is a release a commit owes: of Digest in Space, due At.
@@ -49,8 +57,8 @@ type BlobRelease struct {
 
 // Apply adds w's writes to the commit of the task ex runs: its guards, then
 // its statements (a part's tree row follows the part row its guard writes),
-// and its spawns. Its releases and expiries are queue-space-shard tasks, for
-// the caller to queue and cancel.
+// and its spawns. Its releases and expiries are queue-space-shard and
+// queue-space-stripe tasks, for the caller to queue and cancel.
 func (w CommitWrites) Apply(ctx context.Context, ex *taskrunner.Exec) error {
 	for _, st := range w.Guards {
 		if err := ex.WriteConditional(ctx, st.SQL, st.Args...); err != nil {
@@ -105,7 +113,7 @@ func (r *Postgres) RootCommitWrites(ctx context.Context, name string, expect, ne
 		SQL:  `UPDATE ingot.buckets SET root_cid = $1 WHERE name = $2 AND root_cid IS NOT DISTINCT FROM $3`,
 		Args: []any{next.Bytes(), name, expectBytes},
 	})
-	w.Statements = append(w.Statements, ObjectCountWrites(name, c.ObjectsAdded, c.ObjectsRemoved)...)
+	w.Statements = append(w.Statements, ObjectCountWrites(name, c.usage())...)
 	if err := r.claimWrites(ctx, &w, c.Claims); err != nil {
 		return CommitWrites{}, err
 	}
@@ -129,7 +137,9 @@ func (r *Postgres) RootCommitWrites(ctx context.Context, name string, expect, ne
 
 // claimWrites adds the writes that record claims: the pending references
 // they take over, all or none, and the claims themselves, which publish the
-// space's intent for each digest (IntentPublished).
+// space's intent for each digest (IntentPublished). The claims of one commit
+// can be of blobs and of stripes, whose references' expiries are on different
+// queues.
 func (r *Postgres) claimWrites(ctx context.Context, w *CommitWrites, claims []BlobClaim) error {
 	if len(claims) == 0 {
 		return nil
@@ -140,14 +150,21 @@ func (r *Postgres) claimWrites(ctx context.Context, w *CommitWrites, claims []Bl
 	buckets := make([]string, n)
 	keys := make([]string, n)
 	versions := make([]string, n)
-	var refs []taskrunner.TaskID
+	var refs, stripeRefs []taskrunner.TaskID
 	for i, c := range claims {
 		digests[i], spaces[i], buckets[i], keys[i], versions[i] = c.Digest, c.Space.String(), c.Bucket, c.ObjectKey, c.VersionID
-		if c.Ref != uuid.Nil {
+		switch {
+		case c.Ref == uuid.Nil:
+		case c.Stripe:
+			stripeRefs = append(stripeRefs, c.Ref)
+		default:
 			refs = append(refs, c.Ref)
 		}
 	}
-	if err := r.refWrites(ctx, w, refs); err != nil {
+	if err := r.refWrites(ctx, w, refs, false); err != nil {
+		return err
+	}
+	if err := r.refWrites(ctx, w, stripeRefs, true); err != nil {
 		return err
 	}
 	w.Statements = append(w.Statements,
@@ -169,7 +186,10 @@ func (r *Postgres) claimWrites(ctx context.Context, w *CommitWrites, claims []Bl
 
 // dropWrites adds the writes that delete c's drops, and queues a release for
 // each dropped digest the space claims nothing else on once the commit lands:
-// no claim outside the drops, and none among c's own claims.
+// no claim outside the drops, and none among c's own claims that it does not
+// drop too. The release is
+// listed by the kind its drop names: a stripe's in w.StripeReleases, a
+// blob's in w.Releases.
 func (r *Postgres) dropWrites(ctx context.Context, w *CommitWrites, c RootCommit) error {
 	if len(c.Drops) == 0 {
 		return nil
@@ -206,7 +226,18 @@ func (r *Postgres) dropWrites(ctx context.Context, w *CommitWrites, c RootCommit
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("registry: drop claims: remaining claims: %w", err)
 	}
+	// A claim the commit also drops is gone when it lands: a generation
+	// written and superseded in one commit, as two writes to a key landed
+	// together are. It keeps no digest claimed.
+	type claimRow struct{ digest, bucket, key, version string }
+	droppedRows := make(map[claimRow]bool, n)
+	for _, d := range c.Drops {
+		droppedRows[claimRow{string(d.Digest), d.Bucket, d.ObjectKey, d.VersionID}] = true
+	}
 	for _, cl := range c.Claims {
+		if droppedRows[claimRow{string(cl.Digest), cl.Bucket, cl.ObjectKey, cl.VersionID}] {
+			continue
+		}
 		claimed[cl.Space.String()+"\x00"+string(cl.Digest)] = true
 	}
 	w.Statements = append(w.Statements, Statement{
@@ -229,7 +260,13 @@ func (r *Postgres) dropWrites(ctx context.Context, w *CommitWrites, c RootCommit
 			continue
 		}
 		seen[k] = true
-		w.Releases = append(w.Releases, BlobRelease{Space: d.Space, Digest: d.Digest, At: due})
+		// The drop is the one place that knows the kind: it comes from the
+		// discarded version's manifest.
+		if r := (BlobRelease{Space: d.Space, Digest: d.Digest, At: due}); d.Stripe {
+			w.StripeReleases = append(w.StripeReleases, r)
+		} else {
+			w.Releases = append(w.Releases, r)
+		}
 	}
 	return nil
 }
