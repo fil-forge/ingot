@@ -283,7 +283,7 @@ CopyObject are all `PUT`):
 
 | Metric | Meaning |
 | -- | -- |
-| `ingot.s3.requests` | S3 requests, by `action` (`PutObject`, `UploadPart`, ...) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx`). A request rejected before its operation is known (a malformed URL, or the concurrency limit's SlowDown) has `action` `unknown`; one rejected at authentication is counted under its operation. A request whose handler panics counts as `unknown` and `5xx`. The health check and DID document are not counted |
+| `ingot.s3.requests` | S3 requests, by `action` (`PutObject`, `UploadPart`, ...) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx`). A request rejected before its operation is known (a malformed URL, or the concurrency limit's SlowDown) has `action` `unknown`; one rejected at authentication is counted under its operation. A request whose handler panics counts as `unknown` and `5xx`. A `5xx` also carries `reason`, what failed it (below). The health check and DID document are not counted |
 | `ingot.s3.catalog_network_reads` | Catalog blocks (MST nodes and manifests) each successful write to a bucket's catalog fetched from Forge, by `action`: the round trips the write waited on. The writes are PutObject, CompleteMultipartUpload, CopyObject, DeleteObject, DeleteObjects, and the per-version tag and lock writes (PutObjectTagging, DeleteObjectTagging, PutObjectRetention, PutObjectLegalHold). Blocks served from memory or local disk are not counted. A write walks one path from the bucket's MST root to a leaf, so a cold write reads about as many blocks as the tree is deep; a warm one, none. Bucket bounds are 0, 1, 2, 3, 4, 6, 8, 12, 16 and 32 |
 
 `status_class` is the class of the S3 outcome, which is the HTTP status
@@ -294,6 +294,21 @@ are answered before any of Ingot's code runs and are not counted at all:
 headers over the 8 KB limit (431), a request that cannot be parsed (400), and
 a declared body over the object size limit (413). Caddy's counts include
 them.
+
+`reason` comes from a fixed set, so every server error is counted by cause
+without its log line:
+
+| `reason` | What failed |
+| -- | -- |
+| An S3 error code (`SlowDown`, `ServiceUnavailable`, ...) | A server error from the S3 error table, such as a write that waited too long behind a release |
+| `blob_allocate` | The upload service's `/blob/add` or `/stripe/add` for a body (for example "no storage providers available") |
+| `blob_put` | A body blob's or stripe piece's PUT to its storage provider (for example a proxy's 502 while Piri restarts) |
+| `blob_accept` | The conclude of an uploaded blob or stripe (`/blob/accept`, `/stripe/accept`) |
+| `forge_read` | A read of a catalog block or body blob from a storage provider |
+| `postgres` | A Postgres error, or a failure to connect to it |
+| `canceled`, `timeout` | A context canceled or past its deadline |
+| `panic` | A handler panic |
+| `other` | Anything else |
 
 Object traffic is counted in body bytes. Copies stay inside Ingot and count
 as neither:
