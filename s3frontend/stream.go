@@ -1,6 +1,7 @@
 package s3frontend
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -56,7 +57,7 @@ func (w *bodyWriter) WriteSizedBlob(ctx context.Context, r io.Reader, n int64) (
 	if err != nil {
 		return nil, fmt.Errorf("s3frontend: start blob: %w", err)
 	}
-	local := w.localCopy()
+	local := w.localCopy(stored)
 	// Every stored byte is written to the PUT, the hash and the local copy.
 	// A failed PUT stops the copy, and a body that fails or ends early fails
 	// the PUT with it, so the provider never receives a body that ends early
@@ -155,32 +156,61 @@ func (w *bodyWriter) seal(r io.Reader, n int64) (*sealedChunk, error) {
 	return chunk, nil
 }
 
-// localCopy starts the blob's copy in the cache, when the write keeps one.
-// The cache is only an optimisation, so a copy that cannot be started, or
-// whose write fails, is dropped and the upload goes on without it.
-func (w *bodyWriter) localCopy() *localCopy {
+// localCopy starts the copy in the cache of a blob that stores n bytes,
+// when the write keeps one and the cache write limit admits it. The cache is
+// only an optimisation, so a copy that is not admitted, cannot be started,
+// or whose write fails, is dropped and the upload goes on without it.
+func (w *bodyWriter) localCopy(n int64) *localCopy {
 	if w.cache == nil {
+		return &localCopy{}
+	}
+	if !w.cacheLimit.admit(n) {
+		w.countCopy(copySkipped, n)
 		return &localCopy{}
 	}
 	t, err := w.cache.CreateTemp()
 	if err != nil {
 		w.logger.Warn("could not start a blob's local copy; it is not cached", zap.Error(err))
+		w.countCopy(copyDiscarded, n)
 		return &localCopy{}
 	}
-	return &localCopy{t: t, logger: w.logger}
+	return newLocalCopy(t, n, w.logger, w.countCopy)
 }
 
-// localCopy writes to a blob's temporary file in the cache until a write
-// fails, then discards the file and what follows. It never fails itself, so
-// the stream it tees from carries on.
+// countCopy records a copy's outcome, when the write counts them.
+func (w *bodyWriter) countCopy(outcome string, n int64) {
+	if w.copies != nil {
+		w.copies(outcome, n)
+	}
+}
+
+// copyBufferSize is the size of the writes a local copy makes to its file:
+// a blob streams in the small reads of its body, and the file takes them in
+// fewer, larger writes.
+const copyBufferSize = 1 << 20
+
+// localCopy writes to a blob's temporary file in the cache, through a
+// buffer, until a write fails, then discards the file and what follows. It
+// never fails itself, so the stream it tees from carries on.
 type localCopy struct {
 	t      *blockstore.TempBlob
+	buf    *bufio.Writer // over t
+	n      int64         // the blob's stored size, for the outcome count
 	logger *zap.Logger
+	count  func(outcome string, n int64) // nil counts nothing
+}
+
+// newLocalCopy returns a copy of a blob of n stored bytes into t. count, if
+// set, records whether the copy was kept or discarded. The buffer is
+// copyBufferSize, or n when the blob is smaller, so a small blob does not
+// allocate a large buffer.
+func newLocalCopy(t *blockstore.TempBlob, n int64, logger *zap.Logger, count func(outcome string, n int64)) *localCopy {
+	return &localCopy{t: t, buf: bufio.NewWriterSize(t, int(min(n, copyBufferSize))), n: n, logger: logger, count: count}
 }
 
 func (l *localCopy) Write(p []byte) (int, error) {
 	if l.t != nil {
-		if _, err := l.t.Write(p); err != nil {
+		if _, err := l.buf.Write(p); err != nil {
 			l.logger.Warn("writing a blob's local copy failed; it is not cached", zap.Error(err))
 			l.discard()
 		}
@@ -188,16 +218,26 @@ func (l *localCopy) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// discard drops the copy.
+// discard drops the copy, and its buffer unwritten.
 func (l *localCopy) discard() {
+	if l.t == nil {
+		return
+	}
 	l.t.Discard()
-	l.t = nil
+	l.t, l.buf = nil, nil
+	l.counted(copyDiscarded)
 }
 
-// kept closes the finished copy and returns it, or nil when there is none:
-// the copy waits for its object's other blobs without holding a file open.
+// kept flushes and closes the finished copy and returns it, or nil when there
+// is none: the copy waits for its object's other blobs without holding a
+// file open.
 func (l *localCopy) kept() *blockstore.TempBlob {
 	if l.t == nil {
+		return nil
+	}
+	if err := l.buf.Flush(); err != nil {
+		l.logger.Warn("writing a blob's local copy failed; it is not cached", zap.Error(err))
+		l.discard()
 		return nil
 	}
 	if err := l.t.Close(); err != nil {
@@ -205,7 +245,16 @@ func (l *localCopy) kept() *blockstore.TempBlob {
 		l.discard()
 		return nil
 	}
-	return l.t
+	t := l.t
+	l.t, l.buf = nil, nil
+	l.counted(copyKept)
+	return t
+}
+
+func (l *localCopy) counted(outcome string) {
+	if l.count != nil {
+		l.count(outcome, l.n)
+	}
 }
 
 // abandonTimeLimit bounds how long a request waits for a streamed upload's

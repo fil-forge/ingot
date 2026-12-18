@@ -544,8 +544,13 @@ cached copy: the upload carries on, and reads go to the provider. A
 multipart part keeps no local copy. With `cache_writes: false`, no write
 keeps a copy, so the cache holds nothing and every read goes to the
 provider. Reads try the cache, then the network.
-[`docs/local-cache-write-bypass.md`](./docs/local-cache-write-bypass.md)
-proposes copies that back off when the cache disk falls behind.
+With `cache_write_rate` set, each copy is admitted against a node-wide
+token bucket of that many bytes a second, up to `cache_write_burst`, and a
+blob the bucket cannot cover keeps no copy. With the rate under the cache
+disk's sustained write rate and the burst under the bytes the filesystem
+buffers before it delays writes, PUTs do not wait on the cache disk; the
+limit does not adapt to the disk. See
+[`docs/local-cache-write-bypass.md`](./docs/local-cache-write-bypass.md).
 
 A cached copy has a time to live, `cache_ttl` (an hour), counted from when
 it was cached or last read. Once a write has adopted its copy, it queues a

@@ -554,3 +554,57 @@ func TestBatchCommitsIsOffUnlessSet(t *testing.T) {
 	require.NoError(t, err, "ServerConfig")
 	require.True(t, sc.BatchCommits, "BatchCommits when batch_commits is set")
 }
+
+// TestServerConfig_CacheWriteLimit: cache_write_rate is off unless set, and
+// cache_write_burst defaults to 1 GiB; both map to the server config as set.
+func TestServerConfig_CacheWriteLimit(t *testing.T) {
+	cfg := validConfig(t)
+	sc, err := cfg.ServerConfig()
+	require.NoError(t, err, "ServerConfig")
+	require.Zero(t, sc.CacheWriteRate, "the limit is off by default")
+	require.Equal(t, DefaultCacheWriteBurst, sc.CacheWriteBurst, "the default burst")
+	require.Equal(t, int64(1<<30), sc.CacheWriteBurst, "the default burst is 1 GiB")
+
+	cfg.CacheWriteRate = 500 << 20
+	cfg.CacheWriteBurst = 2 << 30
+	sc, err = cfg.ServerConfig()
+	require.NoError(t, err, "ServerConfig")
+	require.Equal(t, int64(500<<20), sc.CacheWriteRate, "rate")
+	require.Equal(t, int64(2<<30), sc.CacheWriteBurst, "burst")
+}
+
+// TestValidate_CacheWriteLimit: negative values are refused, and so is a
+// burst under the largest blob a write stores, which could never be admitted,
+// unless writes keep no copies.
+func TestValidate_CacheWriteLimit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rate, burst, maxBlob int64
+		noCacheWrites        bool
+		wantErr              string
+	}{
+		"off":                         {},
+		"rate with default burst":     {rate: 100 << 20},
+		"negative rate":               {rate: -1, wantErr: "cache_write_rate"},
+		"negative burst":              {burst: -1, wantErr: "cache_write_burst"},
+		"burst under the max blob":    {rate: 100 << 20, burst: bucket.DefaultMaxBlobSize, wantErr: "cache_write_burst"},
+		"burst under a smaller blob":  {rate: 100 << 20, burst: 64 << 20, maxBlob: 128 << 20, wantErr: "cache_write_burst"},
+		"burst over a smaller blob":   {rate: 100 << 20, burst: 64 << 20, maxBlob: 32 << 20},
+		"burst equal to the max blob": {rate: 100 << 20, burst: maxStoredBlobSize(32 << 20), maxBlob: 32 << 20},
+		"unused burst is not sized":   {burst: 1 << 20},
+		"no cache writes, not sized":  {rate: 100 << 20, burst: 1 << 20, noCacheWrites: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := validConfig(t)
+			cfg.CacheWriteRate, cfg.CacheWriteBurst, cfg.MaxBlobSize = tc.rate, tc.burst, tc.maxBlob
+			if tc.noCacheWrites {
+				cfg.CacheWrites = new(false)
+			}
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}

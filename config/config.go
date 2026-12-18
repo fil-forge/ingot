@@ -221,6 +221,23 @@ type Config struct {
 	// provider. A pointer, so an explicit false is distinguishable from unset
 	// (true).
 	CacheWrites *bool `mapstructure:"cache_writes" yaml:"cache_writes"`
+	// CacheWriteRate limits the bytes a second written into the cache's
+	// copies of bodies as they stream (a token bucket, node-wide). A blob is
+	// copied only if the bucket holds its stored size, which the copy takes;
+	// otherwise it is not cached, its reads go to the provider, and its PUT
+	// goes on unaffected. Set it below the cache disk's sustained write rate
+	// (say 70-80% of it), so a PUT never waits on the disk. 0 (the default)
+	// copies every blob; negative is an error.
+	CacheWriteRate int64 `mapstructure:"cache_write_rate" yaml:"cache_write_rate"`
+	// CacheWriteBurst is the most bytes the cache write limit admits at once
+	// (the bucket's size), in bytes. It must be at least the largest blob a
+	// write stores (max_blob_size and its encryption envelope), or that blob
+	// could never be copied. Keep it under the bytes the filesystem buffers
+	// before it delays writes, less what it buffers before it starts writing
+	// back (on ZFS, 40% of zfs_dirty_data_max). 0 → DefaultCacheWriteBurst;
+	// negative is an error. Unused while CacheWriteRate is 0 or cache_writes is
+	// false.
+	CacheWriteBurst int64 `mapstructure:"cache_write_burst" yaml:"cache_write_burst"`
 
 	// CatalogPlane overrides the catalog logstore pipeline knobs. Any field
 	// left zero/unset falls back to the top-level SealBytes / SealAge / Retain
@@ -278,6 +295,24 @@ const DefaultRegion = "us-east-1"
 
 // defaultReadCacheBytes is the block cache budget when ReadCacheBytes is 0.
 const defaultReadCacheBytes int64 = 256 << 20
+
+// DefaultCacheWriteBurst is the cache write limit's burst when
+// CacheWriteBurst is 0: 1 GiB.
+const DefaultCacheWriteBurst int64 = 1 << 30
+
+// envelopeHeaderBudget bounds a blob's FEE envelope header: budgeted
+// generously, since a hybrid HPKE recipient's header is ~1.9 KB.
+const envelopeHeaderBudget = 8 << 10
+
+// maxStoredBlobSize is the most bytes one blob of at most maxBlobSize
+// plaintext bytes (0 → bucket.DefaultMaxBlobSize) can store: its FEE
+// envelope, per-chunk GCM tags plus the header. A plaintext blob stores less.
+func maxStoredBlobSize(maxBlobSize int64) int64 {
+	if maxBlobSize <= 0 {
+		maxBlobSize = bucket.DefaultMaxBlobSize
+	}
+	return aesstream.EncryptedSize(maxBlobSize, aesstream.DefaultChunkSize) + envelopeHeaderBudget
+}
 
 // readCacheBytes resolves the configured block cache budget: 0 picks the
 // default, a negative value disables caching.
@@ -352,6 +387,19 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 	if c.LocalBlobMaxBytes < 0 {
 		return ServerConfig{}, fmt.Errorf("ingot: local_blob_max_bytes %d: must not be negative (0 means no budget)", c.LocalBlobMaxBytes)
 	}
+	if c.CacheWriteRate < 0 {
+		return ServerConfig{}, fmt.Errorf("ingot: cache_write_rate %d: must not be negative (0 means every blob is copied)", c.CacheWriteRate)
+	}
+	if c.CacheWriteBurst < 0 {
+		return ServerConfig{}, fmt.Errorf("ingot: cache_write_burst %d: must not be negative (0 means the default %d)", c.CacheWriteBurst, DefaultCacheWriteBurst)
+	}
+	cacheWriteBurst := firstNonZero64(c.CacheWriteBurst, DefaultCacheWriteBurst)
+	dropAcceptedBodies := c.CacheWrites != nil && !*c.CacheWrites
+	// The burst is sized only where the limit applies: a rate is set and
+	// writes keep copies.
+	if most := maxStoredBlobSize(c.MaxBlobSize); c.CacheWriteRate > 0 && !dropAcceptedBodies && cacheWriteBurst < most {
+		return ServerConfig{}, fmt.Errorf("ingot: cache_write_burst %d: below the %d bytes the largest blob stores (max_blob_size and its encryption envelope), which could never be copied", cacheWriteBurst, most)
+	}
 	// Render the CORS configuration here — the single place it is built —
 	// so a typo fails at startup (via Validate) rather than from New.
 	corsCfg, err := cors.Build(c.CORSAllowedOrigins)
@@ -391,7 +439,9 @@ func (c Config) ServerConfig() (ServerConfig, error) {
 		LocalBlobMaxBytes:  c.LocalBlobMaxBytes,
 		CacheTTL:           cacheTTL,
 		LocalBlobOrphanAge: localBlobOrphanAge,
-		DropAcceptedBodies: c.CacheWrites != nil && !*c.CacheWrites,
+		DropAcceptedBodies: dropAcceptedBodies,
+		CacheWriteRate:     c.CacheWriteRate,
+		CacheWriteBurst:    cacheWriteBurst,
 
 		AllowNoneEncryption: c.Encryption.AllowNone,
 	}, nil
@@ -711,11 +761,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxBlobSize > 0 {
 		// What ships to piri is the FEE envelope, not the plaintext: per-chunk
-		// GCM tags plus the COSE header (budgeted generously: a hybrid HPKE
-		// recipient's header is ~1.9 KB). Fail at startup rather than at the
+		// GCM tags plus the COSE header. Fail at startup rather than at the
 		// first PUT's BlobSizeLimitExceeded.
-		const envelopeHeaderBudget = 8 << 10
-		if enc := aesstream.EncryptedSize(c.MaxBlobSize, aesstream.DefaultChunkSize) + envelopeHeaderBudget; enc > blobcmds.MaxBlobSize {
+		if enc := maxStoredBlobSize(c.MaxBlobSize); enc > blobcmds.MaxBlobSize {
 			errs = multierr.Append(errs, fmt.Errorf("max_blob_size %d: its encrypted envelope (~%d bytes) exceeds the %d-byte network blob ceiling (the piece cap of a default-configured piri) — use at most the default %d, or raise every piri in the region above piri's default piece size", c.MaxBlobSize, enc, int64(blobcmds.MaxBlobSize), bucket.DefaultMaxBlobSize))
 		}
 	}

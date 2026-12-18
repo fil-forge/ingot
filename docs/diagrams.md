@@ -299,7 +299,7 @@ sequenceDiagram
         par
             B->>P: HTTP PUT the envelope bytes as they arrive<br/>(sha256 of the envelope, BLAKE3 tree + md5 of the plaintext in the same pass)
         and
-            B->>BC: CreateTemp: tee the same bytes into a .tmp-* file<br/>(none with cache_writes: false#59; a failed copy is dropped, the PUT goes on)
+            B->>BC: CreateTemp: tee the same bytes into a .tmp-* file<br/>(none with cache_writes: false, or not admitted by cache_write_rate#59; a failed copy is dropped, the PUT goes on)
         end
         Note over B,P: a failed PUT fails the request: the allocation is aborted<br/>(within 10 s) and the client retries#59; so does UnsupportedDigestCode
         Note over B,P: in a region that codes (stripe_k, stripe_m) the piece is a stripe chunk:<br/>/stripe/add allocates a slot per piece, the envelope is coded (5 MiB or more)<br/>or copied to three slots, one PUT per slot, and a sync queue-space-stripe.add<br/>on the subject of S concludes them under the multihash of S and records each piece where the receipt locates it
@@ -400,7 +400,7 @@ Sources: `s3frontend/object.go` (PutObject, ingestBody, concludeBody),
 `queue/spaceshardqueue/spaceshardqueue.go` (Add, runAdd, runExpire),
 `s3frontend/stripe.go` (writeStripe), `s3frontend/shardref.go` (addBlob, addStripe),
 `queue/spacestripequeue/stripe.go` (Add, runAdd),
-`queue/spacequeuelib/spacequeuelib.go` (TakePendingRef), `s3frontend/stream.go` (WriteSizedBlob), `queue/shardqueue/shardqueue.go`
+`queue/spacequeuelib/spacequeuelib.go` (TakePendingRef), `s3frontend/stream.go` (WriteSizedBlob), `s3frontend/cachelimit.go`, `queue/shardqueue/shardqueue.go`
 (Cache), `blockstore/blobcache.go`, `bucket/sized.go`, `uploader/stream.go`,
 `s3frontend/copy.go` (CopyObject, copySourceBucket),
 `queue/bucketqueue/version.go` (applyPut), `queue/bucketqueue/bucketqueue.go` (Commit, runCommit),
@@ -802,7 +802,8 @@ flowchart TB
   recorded, the write adopts the file under its digest (`BlobCache.Adopt`)
   before the PUT answers, and queues a `queue-shard.cache` task that dates
   the file and schedules a `queue-shard.evict` for `cache_ttl` later. A copy
-  that could not be written or adopted is not cached. With
+  that could not be written or adopted is not cached, nor is one the
+  cache write limit (`cache_write_rate`) did not admit. With
   `cache_writes: false` no copy is kept, and a multipart part never keeps
   one.
 - Eviction (the dotted edges) is orthogonal to the state and touches only
@@ -865,7 +866,7 @@ Cross-references: [`architecture.md` §5](./architecture.md#5-the-data-layer),
 
 Sources: `registry/stores.go` (state consts), `s3frontend/object.go`
 (ingestBody, addClaims, dropClaims), `s3frontend/localblob_sweep.go` (SweepLocalBlobs),
-`s3frontend/stream.go` (WriteSizedBlob), `queue/shardqueue/shardqueue.go` (Cache),
+`s3frontend/stream.go` (WriteSizedBlob), `s3frontend/cachelimit.go`, `queue/shardqueue/shardqueue.go` (Cache),
 `blockstore/blobcache.go` (CreateTemp, Adopt), `queue/shardqueue/shardqueue.go`
 (queue-shard.cache, queue-shard.evict),
 `s3frontend/multipart.go` (parkBlobs),
@@ -1486,6 +1487,7 @@ listed diagrams (each diagram's `Sources:` footer names its exact files).
 | `queue/spacestripequeue/` | blob-lifecycle, delete-bucket |
 | `queue/shardqueue/shardqueue.go`, `s3frontend/localblob_sweep.go` | put, blob-lifecycle |
 | `s3frontend/stream.go` | put, multipart, block-routes, blob-lifecycle |
+| `s3frontend/cachelimit.go` | put, blob-lifecycle |
 | `s3frontend/bucket.go` | context, delete-bucket |
 | `s3frontend/bucketqueue.go`, `bucketadmin.go` | put, multipart, gc-candidates, delete-bucket |
 | `bucketop/` | put, get, delete-bucket, packages, principals |

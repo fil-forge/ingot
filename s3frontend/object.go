@@ -420,6 +420,8 @@ func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, siz
 	enc.logger = b.logger
 	if cache {
 		enc.cache = b.cache
+		enc.cacheLimit = b.cacheWriteLimit
+		enc.copies = b.localBlobMetrics.copied
 	}
 	// A failed split leaves no caller to discard the local copies, or to
 	// conclude the blobs it streamed before the failure.
