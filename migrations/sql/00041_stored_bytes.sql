@@ -10,7 +10,8 @@
 -- and loses it when it is removed for good; a part of a multipart upload
 -- adds its size when it is stored and loses it when it is replaced, left out
 -- at Complete, or aborted. A bucket that exists already starts both at zero,
--- so its stored bytes are wrong until its data is reset.
+-- so its stored bytes are wrong until `ingot usage backfill` adds what it
+-- held before.
 ALTER TABLE ingot.buckets
     ADD COLUMN bytes_added bigint NOT NULL DEFAULT 0 CHECK (bytes_added >= 0),
     ADD COLUMN bytes_removed bigint NOT NULL DEFAULT 0 CHECK (bytes_removed >= 0);

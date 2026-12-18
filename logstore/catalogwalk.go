@@ -56,45 +56,11 @@ type FetchSegment func(ctx context.Context, c cid.Cid) ([]block.Block, error)
 // live node: a frame still being appended is left out.
 func WalkCatalog(ctx context.Context, dir, bucket string, root cid.Cid, fetch FetchSegment) (CatalogWalk, error) {
 	var w CatalogWalk
-	planeDir := filepath.Join(dir, bucket, blockstore.PlaneCatalog.String())
-	entries, err := os.ReadDir(planeDir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return w, fmt.Errorf("logstore: list %s: %w", planeDir, err)
+	blocks, fileBytes, err := LoadCatalogBlocks(dir, bucket)
+	if err != nil {
+		return w, err
 	}
-	blocks := make(map[cid.Cid]block.Block)
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, "seg-") || !strings.HasSuffix(name, ".car") {
-			continue
-		}
-		path := filepath.Join(planeDir, name)
-		info, err := e.Info()
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue // retired while we listed
-			}
-			return w, fmt.Errorf("logstore: stat %s: %w", path, err)
-		}
-		res, err := cars.ScanFile(path)
-		switch {
-		case err == nil, errors.Is(err, cars.ErrTorn):
-			// A torn tail is a frame still being appended: the whole frames
-			// before it count. ErrTorn can wrap an unexpected EOF too, so it
-			// is checked first.
-		case errors.Is(err, fs.ErrNotExist):
-			continue // retired while we read
-		case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
-			// A segment just created, its header not yet whole: no blocks.
-			w.FileBytes += info.Size()
-			continue
-		default:
-			return w, fmt.Errorf("logstore: read %s: %w", path, err)
-		}
-		w.FileBytes += info.Size()
-		for _, f := range res.Frames {
-			blocks[f.Block.Cid()] = f.Block
-		}
-	}
+	w.FileBytes = fileBytes
 
 	if !root.Defined() {
 		return w, nil
@@ -140,4 +106,52 @@ func WalkCatalog(ctx context.Context, dir, bucket string, root cid.Cid, fetch Fe
 		}
 	}
 	return w, nil
+}
+
+// LoadCatalogBlocks reads every block of bucket's catalog segments under dir,
+// the log manager's Dir, and the bytes their files take. It only reads, and
+// can run beside a live node: a frame still being appended is left out, and
+// a segment retired while it reads is skipped.
+func LoadCatalogBlocks(dir, bucket string) (map[cid.Cid]block.Block, int64, error) {
+	var fileBytes int64
+	planeDir := filepath.Join(dir, bucket, blockstore.PlaneCatalog.String())
+	entries, err := os.ReadDir(planeDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, 0, fmt.Errorf("logstore: list %s: %w", planeDir, err)
+	}
+	blocks := make(map[cid.Cid]block.Block)
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, "seg-") || !strings.HasSuffix(name, ".car") {
+			continue
+		}
+		path := filepath.Join(planeDir, name)
+		info, err := e.Info()
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // retired while we listed
+			}
+			return nil, 0, fmt.Errorf("logstore: stat %s: %w", path, err)
+		}
+		res, err := cars.ScanFile(path)
+		switch {
+		case err == nil, errors.Is(err, cars.ErrTorn):
+			// A torn tail is a frame still being appended: the whole frames
+			// before it count. ErrTorn can wrap an unexpected EOF too, so it
+			// is checked first.
+		case errors.Is(err, fs.ErrNotExist):
+			continue // retired while we read
+		case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
+			// A segment just created, its header not yet whole: no blocks.
+			fileBytes += info.Size()
+			continue
+		default:
+			return nil, 0, fmt.Errorf("logstore: read %s: %w", path, err)
+		}
+		fileBytes += info.Size()
+		for _, f := range res.Frames {
+			blocks[f.Block.Cid()] = f.Block
+		}
+	}
+	return blocks, fileBytes, nil
 }
