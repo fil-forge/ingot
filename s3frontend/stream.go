@@ -164,7 +164,7 @@ func (w *bodyWriter) localCopy(n int64) *localCopy {
 	if w.cache == nil {
 		return &localCopy{}
 	}
-	if !w.cacheLimit.admit(n) {
+	if w.cacheLimit != nil && !w.cacheLimit.admit(n) {
 		w.countCopy(copySkipped, n)
 		return &localCopy{}
 	}

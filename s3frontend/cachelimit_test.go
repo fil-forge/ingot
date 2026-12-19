@@ -86,13 +86,6 @@ func TestCacheWriteLimiterConcurrent(t *testing.T) {
 	require.Equal(t, int64(100), admitted.Load())
 }
 
-// With no rate the limiter is off and admits every blob.
-func TestCacheWriteLimiterOff(t *testing.T) {
-	l := newCacheWriteLimiter(0, 100, newFakeClock().now)
-	require.Nil(t, l)
-	require.True(t, l.admit(1<<40), "an off limiter admits anything")
-}
-
 // A copy reaches its file in large writes: what is written stays in memory
 // until kept flushes it, and the file then holds every byte.
 func TestLocalCopyFlushesWhenKept(t *testing.T) {

@@ -104,8 +104,9 @@ type Backend struct {
 	localBlobMaxBytes  int64
 	localBlobOrphanAge time.Duration
 	dropAcceptedBodies bool
-	// cacheWriteLimit admits each body blob's copy into the cache; nil (no
-	// rate configured) admits every one.
+	// cacheWriteLimit, when set, admits each body blob's copy into the
+	// cache. It is nil when no rate is configured or the node keeps no
+	// copies, and then no copy is limited.
 	cacheWriteLimit  *cacheWriteLimiter
 	localBlobSweepMu sync.Mutex
 	lastOrphanPass   time.Time
@@ -409,7 +410,7 @@ func New(d Deps) (*Backend, error) {
 		catalogUsage:        d.CatalogUsage,
 		usage:               d.Usage,
 	}
-	if !d.DropAcceptedBodies {
+	if !d.DropAcceptedBodies && d.CacheWriteRate > 0 {
 		// Only a write that keeps copies asks the limiter.
 		b.cacheWriteLimit = newCacheWriteLimiter(d.CacheWriteRate, d.CacheWriteBurst, d.cacheWriteClock)
 	}

@@ -11,8 +11,7 @@ import (
 // bucket, node-wide, refilled continuously at the rate up to the burst, and
 // full at the start. A blob's copy starts only if the bucket holds the
 // blob's stored size, which the copy takes and never returns, even if the
-// copy is later discarded. Safe for concurrent use. A nil limiter is off and
-// admits every blob.
+// copy is later discarded. Safe for concurrent use.
 //
 // Kept under the cache disk's sustained write rate, the bytes waiting in the
 // filesystem's write buffer stay within the burst plus what the filesystem
@@ -27,12 +26,10 @@ type cacheWriteLimiter struct {
 	now func() time.Time
 }
 
-// newCacheWriteLimiter returns a limiter of rate bytes a second and burst
-// bytes on the clock now, or nil when rate is not positive.
+// newCacheWriteLimiter returns a limiter of bytesPerSecond bytes a second
+// and burst bytes on the clock now. bytesPerSecond must be positive: a node
+// with no rate has no limiter.
 func newCacheWriteLimiter(bytesPerSecond, burst int64, now func() time.Time) *cacheWriteLimiter {
-	if bytesPerSecond <= 0 {
-		return nil
-	}
 	if now == nil {
 		now = time.Now
 	}
@@ -42,9 +39,6 @@ func newCacheWriteLimiter(bytesPerSecond, burst int64, now func() time.Time) *ca
 // admit takes n bytes from the bucket and reports true if it holds them;
 // otherwise it takes nothing and reports false.
 func (c *cacheWriteLimiter) admit(n int64) bool {
-	if c == nil {
-		return true
-	}
 	return c.l.AllowN(c.now(), int(n))
 }
 
