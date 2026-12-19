@@ -20,8 +20,9 @@ import (
 )
 
 // collectLocalBlobMetrics reads every local blob instrument: gauges by name
-// and directory, if any ("ingot.local_blobs.usage/cache"), and the removal
-// counters by name and reason ("ingot.local_blobs.removals/budget").
+// and directory, if any ("ingot.local_blobs.usage/cache"), the removal
+// counters by name and reason ("ingot.local_blobs.removals/budget"), and the
+// copy counters by name and outcome ("ingot.local_blobs.copies/kept").
 func collectLocalBlobMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string]int64 {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
@@ -43,8 +44,11 @@ func collectLocalBlobMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[s
 				}
 			case metricdata.Sum[int64]:
 				for _, dp := range d.DataPoints {
-					reason, _ := dp.Attributes.Value(attribute.Key("reason"))
-					got[m.Name+"/"+reason.AsString()] = dp.Value
+					label, ok := dp.Attributes.Value(attribute.Key("reason"))
+					if !ok {
+						label, _ = dp.Attributes.Value(attribute.Key("outcome"))
+					}
+					got[m.Name+"/"+label.AsString()] = dp.Value
 				}
 			}
 		}

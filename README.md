@@ -218,6 +218,24 @@ deletes, hourly, unfinished `.tmp-*` writes once they are older than
 `local_blob_orphan_age` (default `24h`, at least `1h`); startup deletes
 every one it finds.
 
+A cache disk that cannot keep up with ingest slows every PUT to its write
+rate, since each write tees into its copy as it streams.
+`cache_write_rate` (bytes a second, default `0`: every blob is copied)
+limits the copies instead: a node-wide token bucket, refilled at that rate
+up to `cache_write_burst` bytes (default 1 GiB), admits a blob's copy only
+if it holds the blob's stored size. A blob it cannot cover keeps no copy;
+its PUT goes on and its reads go to the provider. Set the rate below the
+cache disk's measured sustained write rate (say 70 to 80% of it) and the
+burst under the bytes the filesystem buffers before it delays writes, less
+what it buffers before it starts writing back (on ZFS, 40% of
+`zfs_dirty_data_max`; behind the Linux page cache, half the gap between
+`vm.dirty_background_ratio` and `vm.dirty_ratio`), so a copy's writes
+return at memory speed. The limit does not adapt to the disk. The burst
+must be at least the largest blob a write stores (`max_blob_size` and its
+encryption envelope); with a rate set and `cache_writes` on, config load
+refuses a smaller one. See
+[`docs/local-cache-write-bypass.md`](docs/local-cache-write-bypass.md).
+
 **Sizing.** The filesystem needs room for:
 
 - `local_blob_max_bytes`, plus 10% headroom that must exceed the ingest rate
@@ -242,6 +260,9 @@ every one it finds.
 | `ingot.local_blobs.stalled_bytes` | Bytes of bodies whose upload has stalled, by `state`: intents still `uploading` an hour after their last state change. They hold no local bytes; a failed add releases its blob at once, and the provider expires an allocation that is never concluded. Growth means uploads are failing. `ingot release-stalled`, run where the daemon runs with its config, queues a release for each upload stalled for over an hour, carrying the authority its write captured while the failed add is still in the queue, waits for them, and reports how each ended |
 | `ingot.local_blobs.removals`, `ingot.local_blobs.removed_bytes` | Files and bytes removed, by `reason`: `released`, `expired` (its `cache_ttl` ran out), `budget`, `orphan` (an unfinished write's temporary file) |
 | `ingot.local_blobs.reads` | Body-blob reads, by `tier`: `local` or `network` (the local hit ratio) |
+| `ingot.local_blobs.copies`, `ingot.local_blobs.copy_bytes` | Body blobs' copies into the cache as they stream, and their stored bytes, by `outcome`: `kept` (written whole; a write that then fails drops it uncounted), `skipped` (the cache write limit did not admit it; its reads go to the provider) or `discarded` (a create, write, flush or close failed, or the stream did) |
+| `ingot.local_blobs.copy_rate`, `ingot.local_blobs.copy_burst` | `cache_write_rate` and `cache_write_burst`, reported only while the limit is on |
+| `ingot.local_blobs.copy_tokens` | The bytes the cache write limit would admit now, reported only while the limit is on; near zero, blobs are being skipped |
 
 Every commit waits for its catalog blocks to be written to the bucket's log
 and fsynced:

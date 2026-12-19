@@ -84,6 +84,10 @@ type bodyWriter struct {
 	// cache, when set, takes a copy of each blob as it streams, which the
 	// write adopts once the provider holds the blob; nil keeps none.
 	cache *blockstore.BlobCache
+	// cacheLimit, when set, admits each blob's copy into the cache; nil
+	// means no limit. copies, when set, counts each copy's outcome.
+	cacheLimit *cacheWriteLimiter
+	copies     func(outcome string, n int64)
 }
 
 // encWrite is one blob's write-side state, keyed by stored digest in

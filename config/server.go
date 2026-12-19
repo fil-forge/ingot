@@ -99,6 +99,13 @@ type ServerConfig struct {
 	// DropAcceptedBodies removes each body's local copy as soon as the
 	// provider has accepted it (Config.CacheWrites false).
 	DropAcceptedBodies bool
+	// CacheWriteRate and CacheWriteBurst limit the bytes copied into the
+	// cache as bodies stream: a token bucket refilled at CacheWriteRate bytes
+	// a second up to CacheWriteBurst bytes. A blob the bucket cannot cover
+	// keeps no copy. A zero rate copies every blob. Config.ServerConfig()
+	// applies the burst's default.
+	CacheWriteRate  int64
+	CacheWriteBurst int64
 
 	// CORSConfig is the S3 CORS configuration the backend reports for
 	// every bucket, rendered from Config.CORSAllowedOrigins by

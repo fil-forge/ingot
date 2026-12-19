@@ -494,7 +494,10 @@ included) with
 read) and
 `LocalBlobOrphanAge` (24h, ≥ 1h) for the local blob sweeper
 (`s3frontend.SweepLocalBlobs`), `CacheWrites` (unset → true; false drops
-each body's local copy once accepted),
+each body's local copy once accepted), `CacheWriteRate` (0 → off: bytes a
+second admitted into the cache's copies by a node-wide token bucket, a blob
+it cannot cover keeping no copy) with `CacheWriteBurst` (0 → 1 GiB; with a
+rate, at least the largest stored blob),
 `CORSAllowedOrigins`, `LogLevel` (default `info`), `PprofAddr` (`serve`
 only: a loopback host:port for the `/debug/pprof/` listener, empty → off),
 `PostgresDSN`,

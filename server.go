@@ -300,6 +300,8 @@ func New(ctx context.Context, cfg config.ServerConfig, deps ServerDeps) (*Server
 		CacheTTL:           cfg.CacheTTL,
 		LocalBlobOrphanAge: cfg.LocalBlobOrphanAge,
 		DropAcceptedBodies: cfg.DropAcceptedBodies,
+		CacheWriteRate:     cfg.CacheWriteRate,
+		CacheWriteBurst:    cfg.CacheWriteBurst,
 
 		MaxBlobSize:         cfg.MaxBlobSize,
 		StripeK:             cfg.StripeK,

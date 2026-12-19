@@ -24,12 +24,23 @@ const (
 	removedOrphan   = "orphan"   // the orphan pass found it left by an unfinished write
 )
 
+// What became of a body blob's copy into the cache: the outcome attribute
+// on the copy counters.
+const (
+	copyKept      = "kept"      // written whole, for the write to adopt; a write that fails afterwards drops it uncounted
+	copySkipped   = "skipped"   // the cache write limit did not admit it
+	copyDiscarded = "discarded" // started, then dropped: a failed create, write, flush or close, or a failed stream
+)
+
 // localBlobMetrics counts the files removed from local blob storage (the
-// cache), by reason. The usage and budget gauges are observed
-// by a callback (registerLocalBlobGauges).
+// cache), by reason, and the body blobs' copies into it, by outcome. The
+// usage, budget and cache write limit gauges are observed by a callback
+// (registerLocalBlobGauges).
 type localBlobMetrics struct {
 	removedBytes metric.Int64Counter
 	removals     metric.Int64Counter // files
+	copies       metric.Int64Counter // blobs
+	copyBytes    metric.Int64Counter
 }
 
 // newLocalBlobMetrics creates the local blob instruments from mp and
@@ -37,7 +48,7 @@ type localBlobMetrics struct {
 // logged and leaves that instrument a no-op: metrics never stop the backend.
 func newLocalBlobMetrics(mp metric.MeterProvider, b *Backend, logger *zap.Logger) (localBlobMetrics, metric.Registration) {
 	meter := mp.Meter(meterName)
-	m := localBlobMetrics{removedBytes: noop.Int64Counter{}, removals: noop.Int64Counter{}}
+	m := localBlobMetrics{removedBytes: noop.Int64Counter{}, removals: noop.Int64Counter{}, copies: noop.Int64Counter{}, copyBytes: noop.Int64Counter{}}
 	if c, err := meter.Int64Counter("ingot.local_blobs.removed_bytes", metric.WithUnit("By"),
 		metric.WithDescription("Bytes removed from local blob storage, by reason")); err == nil {
 		m.removedBytes = c
@@ -49,6 +60,18 @@ func newLocalBlobMetrics(mp metric.MeterProvider, b *Backend, logger *zap.Logger
 		m.removals = c
 	} else {
 		logger.Warn("local blob metric not created", zap.String("metric", "ingot.local_blobs.removals"), zap.Error(err))
+	}
+	if c, err := meter.Int64Counter("ingot.local_blobs.copies", metric.WithUnit("{blob}"),
+		metric.WithDescription("Body blobs' copies into the cache as they stream, by outcome: kept, skipped (the cache write limit did not admit it), or discarded (a write that failed)")); err == nil {
+		m.copies = c
+	} else {
+		logger.Warn("local blob metric not created", zap.String("metric", "ingot.local_blobs.copies"), zap.Error(err))
+	}
+	if c, err := meter.Int64Counter("ingot.local_blobs.copy_bytes", metric.WithUnit("By"),
+		metric.WithDescription("Stored bytes of body blobs' copies into the cache, by outcome: kept, skipped or discarded")); err == nil {
+		m.copyBytes = c
+	} else {
+		logger.Warn("local blob metric not created", zap.String("metric", "ingot.local_blobs.copy_bytes"), zap.Error(err))
 	}
 	reg, err := registerLocalBlobGauges(meter, b)
 	if err != nil {
@@ -82,6 +105,21 @@ func registerLocalBlobGauges(meter metric.Meter, b *Backend) (metric.Registratio
 	if err != nil {
 		return nil, err
 	}
+	copyRate, err := meter.Int64ObservableGauge("ingot.local_blobs.copy_rate", metric.WithUnit("By/s"),
+		metric.WithDescription("The cache write limit's rate (cache_write_rate); reported only while the limit is on"))
+	if err != nil {
+		return nil, err
+	}
+	copyBurst, err := meter.Int64ObservableGauge("ingot.local_blobs.copy_burst", metric.WithUnit("By"),
+		metric.WithDescription("The cache write limit's burst (cache_write_burst); reported only while the limit is on"))
+	if err != nil {
+		return nil, err
+	}
+	copyTokens, err := meter.Int64ObservableGauge("ingot.local_blobs.copy_tokens", metric.WithUnit("By"),
+		metric.WithDescription("The bytes the cache write limit would admit now; near zero, blobs are being skipped"))
+	if err != nil {
+		return nil, err
+	}
 	return meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
 		if b.cache == nil {
 			return nil
@@ -91,8 +129,21 @@ func registerLocalBlobGauges(meter metric.Meter, b *Backend) (metric.Registratio
 		if b.stalledKnown.Load() {
 			o.ObserveInt64(stalled, b.stalledUploading.Load(), stalledUploading)
 		}
+		if l := b.cacheWriteLimit; l != nil {
+			o.ObserveInt64(copyRate, l.refillRate())
+			o.ObserveInt64(copyBurst, l.burst())
+			o.ObserveInt64(copyTokens, l.tokens())
+		}
 		return nil
-	}, usage, budget, stalled)
+	}, usage, budget, stalled, copyRate, copyBurst, copyTokens)
+}
+
+// copied records the outcome of one body blob's copy into the cache, of n
+// stored bytes.
+func (m localBlobMetrics) copied(outcome string, n int64) {
+	attrs := metric.WithAttributes(attribute.String("outcome", outcome))
+	m.copies.Add(context.Background(), 1, attrs)
+	m.copyBytes.Add(context.Background(), n, attrs)
 }
 
 // removed records files removed for one reason. Nothing is recorded for a

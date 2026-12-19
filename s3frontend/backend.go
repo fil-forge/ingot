@@ -104,8 +104,12 @@ type Backend struct {
 	localBlobMaxBytes  int64
 	localBlobOrphanAge time.Duration
 	dropAcceptedBodies bool
-	localBlobSweepMu   sync.Mutex
-	lastOrphanPass     time.Time
+	// cacheWriteLimit, when set, admits each body blob's copy into the
+	// cache. It is nil when no rate is configured or the node keeps no
+	// copies, and then no copy is limited.
+	cacheWriteLimit  *cacheWriteLimiter
+	localBlobSweepMu sync.Mutex
+	lastOrphanPass   time.Time
 	// overBudgetWarned and timeLimitLogged are set once the sweeper has
 	// logged that usage is over budget with nothing left to evict, or that the
 	// budget pass ran out of time, and cleared when usage falls back to the
@@ -268,6 +272,17 @@ type Deps struct {
 	// through the local location table; an indexer-backed locator could miss
 	// a digest not yet published.
 	DropAcceptedBodies bool
+	// CacheWriteRate and CacheWriteBurst limit the bytes copied into the
+	// cache as bodies stream: a node-wide token bucket refilled at
+	// CacheWriteRate bytes a second up to CacheWriteBurst bytes. A blob's
+	// copy starts only if the bucket holds the blob's stored size; otherwise
+	// the blob keeps no copy and its write goes on. A zero rate copies every
+	// blob; with a rate, the burst must be positive.
+	CacheWriteRate  int64
+	CacheWriteBurst int64
+	// cacheWriteClock is the cache write limit's clock (nil → time.Now), for
+	// tests.
+	cacheWriteClock func() time.Time
 
 	// MeterProvider supplies the cache's instruments: usage and budget
 	// gauges, and removals by reason. Nil → the global provider, a no-op
@@ -337,6 +352,9 @@ func New(d Deps) (*Backend, error) {
 	if (d.StripeK > 0 || d.StripeM > 0) && (d.StripeK < 1 || d.StripeM < 1 || d.Stripes == nil || d.Pieces == nil) {
 		return nil, errors.New("s3frontend: a region that codes needs both piece counts, Stripes and Pieces")
 	}
+	if d.CacheWriteRate < 0 || (d.CacheWriteRate > 0 && d.CacheWriteBurst <= 0) {
+		return nil, errors.New("s3frontend: a cache write rate needs a positive burst, and must not be negative")
+	}
 	stripeCellCap := uint64(erasure.DefaultCellCap)
 	if d.StripeCellCap > 0 {
 		stripeCellCap = uint64(d.StripeCellCap)
@@ -391,6 +409,10 @@ func New(d Deps) (*Backend, error) {
 		cors:                corsDoc,
 		catalogUsage:        d.CatalogUsage,
 		usage:               d.Usage,
+	}
+	if !d.DropAcceptedBodies && d.CacheWriteRate > 0 {
+		// Only a write that keeps copies asks the limiter.
+		b.cacheWriteLimit = newCacheWriteLimiter(d.CacheWriteRate, d.CacheWriteBurst, d.cacheWriteClock)
 	}
 	mp := d.MeterProvider
 	if mp == nil {
