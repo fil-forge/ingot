@@ -57,8 +57,12 @@ type stripeRead struct {
 // read tier's failures, which count against the read.
 func (m *stripeMetrics) startRead(ctx context.Context) (*stripeRead, context.Context) {
 	r := &stripeRead{ctx: ctx, metrics: m}
+	obj := objectReadFrom(ctx)
 	ctx = blockstore.WithFailureReport(blockstore.WithNodeMemory(ctx), func(node did.DID, f blockstore.Failure) {
 		r.degraded.Store(true)
+		if obj != nil {
+			obj.degraded.Store(true)
+		}
 		r.pieceFailure(string(f), node)
 	})
 	return r, ctx
