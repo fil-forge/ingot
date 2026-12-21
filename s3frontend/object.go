@@ -407,7 +407,10 @@ func declaredLength(n *int64) int64 {
 //
 // A non-nil sha is the body's SHA-256, computed by a reader of r's: a body
 // stored as received that is a single blob takes it as that blob's digest
-// instead of hashing the blob again. Any other body ignores it.
+// instead of hashing the blob again. Any other body ignores it. This relies
+// on nothing between r and the provider changing a plaintext body's bytes;
+// a layer that did would store the blob under the wrong digest, so such a
+// layer must also stop the sharing here.
 //
 // size is the body's declared length; a body that turns out a different
 // length fails. cache tees each blob into the cache, for the write to adopt

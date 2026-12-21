@@ -296,3 +296,24 @@ func TestUploadPartSHA256_HashesOnce(t *testing.T) {
 		require.Empty(t, parts)
 	})
 }
+
+// TestSHA256Readers_SignedPayloadChecksumIsShared pins the saving itself: a
+// SHA256 checksum over a signed payload is answered from the payload check's
+// sum, so an ordinary utils.HashReader here (a second SHA-256 pass) fails it.
+// The end-to-end tests above pass either way, since both readers report the
+// same digest.
+func TestSHA256Readers_SignedPayloadChecksumIsShared(t *testing.T) {
+	data := testBody(4 << 10)
+	payload := payloadSHA256(signedBody(t, bytes.NewReader(data), sha256Hex(data)))
+	require.NotNil(t, payload)
+
+	ck, body, sum, err := sha256Readers(payload, payload, utils.HashTypeSha256, sha256B64(data))
+	require.NoError(t, err)
+	require.IsType(t, &sha256Check{}, ck, "the checksum reader must read the payload's sum, not hash again")
+
+	_, err = io.Copy(io.Discard, body)
+	require.NoError(t, err)
+	require.Equal(t, sha256B64(data), ck.Sum())
+	want := sha256.Sum256(data)
+	require.Equal(t, want[:], sum())
+}
