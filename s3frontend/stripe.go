@@ -256,7 +256,7 @@ func (recs *recordsByStripe) markWrong(ctx context.Context, digest multihash.Mul
 	if slot == copySlot && (!known || blockstore.NodeMemoryOf(ctx).Excluded(node)) {
 		return false
 	}
-	read.degraded.Store(true)
+	read.markDegraded()
 	read.pieceFailure("wrong_bytes", node)
 	if known {
 		blockstore.NodeMemoryOf(ctx).Exclude(node)

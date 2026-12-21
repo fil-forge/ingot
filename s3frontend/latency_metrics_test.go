@@ -97,6 +97,18 @@ func TestAReadThatGoesAroundALostPieceIsTimedAsDegraded(t *testing.T) {
 		readsOnly(collectLatencies(t, reader)))
 }
 
+func TestAReadThatGoesAroundAPieceSendingWrongBytesIsTimedAsDegraded(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	b, _, nodes := newStripeBackend(t, meteredBackend(reader))
+	_, pieces := codedPieces(t, b, nodes)
+	nodes.sendWrong(pieces[1], 1)
+
+	readAll(t.Context(), t, b, "bk", "any-key")
+
+	require.Equal(t, readLatencies("outcome=degraded,size_class=1MiB_16MiB,storage=coded,tier=local"),
+		readsOnly(collectLatencies(t, reader)))
+}
+
 func TestAReadIsTimedByTheTierItsBlobsCameFrom(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fromNode bool
