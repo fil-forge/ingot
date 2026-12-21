@@ -138,7 +138,7 @@ func (r *objectRead) storage() string {
 // are recorded. A read the client abandons records nothing: its time says
 // how long the client took, not the backend.
 func (m latencyMetrics) timeRead(ctx context.Context, read *objectRead, start time.Time, length int64, body io.ReadCloser) io.ReadCloser {
-	return &timedBody{ReadCloser: body, ctx: ctx, m: m, read: read, start: start, length: length}
+	return &timedBody{ReadCloser: body, ctx: ctx, m: m, obj: read, start: start, length: length}
 }
 
 // timedBody times the reads of a GetObject body and records them once, on
@@ -147,22 +147,28 @@ type timedBody struct {
 	io.ReadCloser
 	ctx    context.Context
 	m      latencyMetrics
-	read   *objectRead
+	obj    *objectRead
 	start  time.Time
 	length int64
 
 	firstByte time.Duration
 	started   bool
-	finished  bool
-	once      sync.Once
+	// read is the body bytes returned so far.
+	read     int64
+	finished bool
+	once     sync.Once
 }
 
+// Read passes reads through, noting the first byte and when the body is
+// read to the end: at EOF, or once the declared length has been returned,
+// since a reader that trusts the length need not read again for EOF.
 func (t *timedBody) Read(p []byte) (int, error) {
 	n, err := t.ReadCloser.Read(p)
 	if !t.started && (n > 0 || err == io.EOF) {
 		t.started, t.firstByte = true, time.Since(t.start)
 	}
-	if errors.Is(err, io.EOF) {
+	t.read += int64(n)
+	if errors.Is(err, io.EOF) || (err == nil && t.read >= t.length) {
 		t.finished = true
 	}
 	return n, err
@@ -174,7 +180,7 @@ func (t *timedBody) Close() error {
 			return
 		}
 		outcome := "healthy"
-		if t.read.degraded.Load() {
+		if t.obj.degraded.Load() {
 			outcome = "degraded"
 		}
 		// A body with any byte from the network was read from the network;
@@ -183,7 +189,7 @@ func (t *timedBody) Close() error {
 		if tracing.Reads(t.ctx, tracing.BlobNetwork) > 0 {
 			tier = "network"
 		}
-		attrs := metric.WithAttributes(attribute.String("storage", t.read.storage()),
+		attrs := metric.WithAttributes(attribute.String("storage", t.obj.storage()),
 			attribute.String("tier", tier), attribute.String("outcome", outcome),
 			attribute.String("size_class", sizeClass(t.length)))
 		t.m.readFirstByte.Record(t.ctx, t.firstByte.Seconds(), attrs)

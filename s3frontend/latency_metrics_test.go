@@ -124,6 +124,23 @@ func TestAReadIsTimedByTheTierItsBlobsCameFrom(t *testing.T) {
 	}
 }
 
+func TestAReadThatStopsAtTheDeclaredLengthIsTimed(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	b, bucket := latencyBackend(t, false, reader)
+	putObject(t, b, bucket, "any-key", testBody(1000))
+	key := "any-key"
+	out, err := b.GetObject(t.Context(), &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+	require.NoError(t, err, "GetObject")
+	// A reader that trusts ContentLength stops without reading EOF.
+	_, err = io.CopyN(io.Discard, out.Body, *out.ContentLength)
+	require.NoError(t, err, "read the declared length")
+
+	require.NoError(t, out.Body.Close(), "close body")
+
+	require.Equal(t, readLatencies("outcome=healthy,size_class=under_1MiB,storage=blob,tier=local"),
+		readsOnly(collectLatencies(t, reader)))
+}
+
 func TestAReadTheClientAbandonsIsNotTimed(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	b, bucket := latencyBackend(t, false, reader)
