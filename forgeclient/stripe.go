@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	assertcmds "github.com/fil-forge/libforge/commands/assert"
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
@@ -252,6 +253,13 @@ func IsStripeCandidateUnavailable(err error) bool {
 	return ucanerrors.As(err, &named) && named.Name() == "CandidateUnavailable"
 }
 
+// StripeRemoveValidity is how long a /stripe/remove invocation is valid for.
+// The upload service answers it at once but releases each piece from a
+// queue, showing every piece's node this invocation as the cause, and a node
+// refuses one that has expired. ucantone's default of 30 seconds left the
+// pieces claimed whenever that queue was further behind.
+const StripeRemoveValidity = 24 * time.Hour
+
 // StripeRemove invokes /stripe/remove, which ends the space's hold on the
 // stripe s: the upload service drops the stripe's record and has each node
 // release its piece. The space is the invocation subject. Removing a stripe
@@ -270,6 +278,7 @@ func (c *Client) StripeRemove(ctx context.Context, space did.DID, s cid.Cid, opt
 		&stripecmds.RemoveArguments{Stripe: s},
 		invocation.WithAudience(c.serviceID),
 		invocation.WithProofs(proofLinks...),
+		invocation.WithExpiration(ucan.Now()+ucan.UnixTimestamp(StripeRemoveValidity.Seconds())),
 	)
 	if err != nil {
 		return fmt.Errorf("creating invocation: %w", err)

@@ -60,6 +60,9 @@ type stripeSprue struct {
 	concludes []int
 	// removed are the stripes /stripe/remove was invoked for.
 	removed []cid.Cid
+	// removeExpirations are the expirations of those /stripe/remove
+	// invocations.
+	removeExpirations []*ucan.UnixTimestamp
 	// accepted are the stripes the accept tasks accepted, named by the
 	// records built from what was sent.
 	accepted []cid.Cid
@@ -295,6 +298,7 @@ func (f *stripeSprue) remove(req *binding.Request[*stripecmds.RemoveArguments], 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.removed = append(f.removed, req.Task().Arguments().Stripe)
+	f.removeExpirations = append(f.removeExpirations, req.Invocation().Expiration())
 	return res.SetSuccess(&stripecmds.RemoveOK{})
 }
 
@@ -493,6 +497,19 @@ func TestStripeRemoveInvokesStripeRemoveForTheStripe(t *testing.T) {
 	require.NoError(t, c.StripeRemove(t.Context(), space, s))
 
 	require.Equal(t, []cid.Cid{s}, fake.removed)
+}
+
+func TestStripeRemoveStaysValidForTheReleasesTheUploadServiceQueues(t *testing.T) {
+	c, fake, space := stripeFixture(t)
+	sent := ucan.Now()
+
+	require.NoError(t, c.StripeRemove(t.Context(), space, randomCID(t)))
+
+	// The upload service shows the invocation to each piece's node when the
+	// node's release runs, which can be long after the removal was answered.
+	require.Len(t, fake.removeExpirations, 1)
+	require.NotNil(t, fake.removeExpirations[0])
+	require.GreaterOrEqual(t, *fake.removeExpirations[0], sent+ucan.UnixTimestamp(StripeRemoveValidity.Seconds()))
 }
 
 func TestStripeAddReportsARefusalThatOnlyAConfigurationChangeCures(t *testing.T) {
