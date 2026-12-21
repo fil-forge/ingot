@@ -88,6 +88,12 @@ type bodyWriter struct {
 	// means no limit. copies, when set, counts each copy's outcome.
 	cacheLimit *cacheWriteLimiter
 	copies     func(outcome string, n int64)
+	// wholeSHA256, when set, is the SHA-256 of a body stored as received
+	// that is one blob of wholeSize bytes, as a reader of the request
+	// computes it: that blob's digest, taken once the blob is read, so the
+	// blob is not hashed again (see sha256once.go).
+	wholeSHA256 bodySHA256
+	wholeSize   int64
 }
 
 // encWrite is one blob's write-side state, keyed by stored digest in

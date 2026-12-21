@@ -39,7 +39,10 @@ A PUT splits the body into blobs of at most `max_blob_size` as it arrives
 (the BLAKE3 tree and md5 in the same pass) and streams each blob to the
 network before anything commits: `/blob/add` against sprue by size, an HTTP
 PUT of the bytes to the allocated piri as they arrive, with the sha256
-digest computed on the way, then a `queue-space-shard.add` per blob, which
+digest computed on the way (or, for a body stored as received that is one
+blob, read from the request's own SHA-256 pass: the signed-payload check or
+a SHA256 checksum, which then share that one pass too;
+`s3frontend/sha256once.go`), then a `queue-space-shard.add` per blob, which
 concludes the receipt, records the `/blob/accept` location commitment, and
 takes the write's pending reference to the blob (see "References" under
 Bucket encryption). The upload service must be able to add a blob by
