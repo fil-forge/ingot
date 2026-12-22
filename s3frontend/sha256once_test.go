@@ -304,12 +304,13 @@ func TestUploadPartSHA256_HashesOnce(t *testing.T) {
 // same digest.
 func TestSHA256Readers_SignedPayloadChecksumIsShared(t *testing.T) {
 	data := testBody(4 << 10)
-	payload := payloadSHA256(signedBody(t, bytes.NewReader(data), sha256Hex(data)))
-	require.NotNil(t, payload)
+	signed := signedBody(t, bytes.NewReader(data), sha256Hex(data))
+	sigv4 := sigv4SHA256(signed)
+	require.NotNil(t, sigv4)
 
-	ck, body, sum, err := sha256Readers(payload, payload, utils.HashTypeSha256, sha256B64(data))
+	ck, body, sum, err := sha256Readers(signed, sigv4, utils.HashTypeSha256, sha256B64(data))
 	require.NoError(t, err)
-	require.IsType(t, &sha256Check{}, ck, "the checksum reader must read the payload's sum, not hash again")
+	require.IsType(t, &sharedSHA256{}, ck, "the checksum reader must read the SigV4 check's sum, not hash again")
 
 	_, err = io.Copy(io.Discard, body)
 	require.NoError(t, err)

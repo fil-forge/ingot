@@ -197,9 +197,9 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 	if err != nil {
 		return s3response.PutObjectOutput{}, err
 	}
-	// The signed-payload check's reader, found before anything wraps the
-	// body: its SHA-256 serves a SHA256 checksum and the blob digest too.
-	payload := payloadSHA256(input.Body)
+	// The signed-payload check's SHA-256, found before anything wraps the
+	// body: it serves a SHA256 checksum and the blob digest too.
+	sigv4Sum := sigv4SHA256(input.Body)
 	bodyReader := input.Body
 	if bodyReader != nil {
 		var record func()
@@ -213,7 +213,7 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 		if src == nil {
 			src = bytes.NewReader(nil)
 		}
-		hr, bodyReader, bodySum, err = sha256Readers(src, payload, spec.hashType, spec.expected)
+		hr, bodyReader, bodySum, err = sha256Readers(src, sigv4Sum, spec.hashType, spec.expected)
 		if err != nil {
 			return s3response.PutObjectOutput{}, err
 		}

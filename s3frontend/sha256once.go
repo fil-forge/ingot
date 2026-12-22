@@ -1,6 +1,7 @@
 package s3frontend
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -20,63 +21,29 @@ import (
 // computed over the bytes Ingot read; a value the request carries is only
 // ever compared against one.
 
-// payloadSHA256 returns the reader versitygw's SigV4 middleware hashes a
-// header-signed request's payload with, when that reader is the body the
-// backend was handed; nil otherwise. A presigned request, one with a
-// Content-MD5 (whose reader is stacked on top) and an aws-chunked one have
-// none here, and hash as they did. Its Sum is the hex SHA-256 of the bytes
-// read through it so far, whether or not its own check passes.
-func payloadSHA256(body io.Reader) *utils.HashReader {
+// sigv4SHA256 returns the raw SHA-256 of the bytes read so far through the
+// reader versitygw's SigV4 middleware checks a header-signed request's
+// signed payload with, when that reader is the body the backend was handed;
+// nil otherwise. It must be called on the body before anything wraps it. A
+// presigned request, one with a Content-MD5 (whose reader is stacked on top)
+// and an aws-chunked one have none here, and hash as they did. The sum is
+// the bytes' hash whether or not the signed-payload check passes.
+func sigv4SHA256(body io.Reader) bodySHA256 {
 	hr, ok := body.(*utils.HashReader)
 	if !ok || hr.Type() != utils.HashTypeSha256Hex {
 		return nil
 	}
-	return hr
+	return func() []byte { return decodeHexSum(hr.Sum()) }
 }
 
-// bodySHA256 yields the raw SHA-256 of a body once the reader computing it
-// has reported the body's end, and nil before.
+// bodySHA256 yields the raw SHA-256 of a body. The source handed to
+// splitBody yields nil until the body has been read to its end (see
+// sharedSHA256), so a partial sum never becomes a blob digest;
+// sigv4SHA256's yields the running sum, and is only ever read through a
+// sharedSHA256.
 type bodySHA256 func() []byte
 
-// endSum reads r and records whether it reported the end of the body. sum is
-// the raw digest of what r has yielded.
-type endSum struct {
-	r     io.Reader
-	sum   func() []byte
-	ended bool
-}
-
-func (e *endSum) Read(p []byte) (int, error) {
-	n, err := e.r.Read(p)
-	// errors.Is, as exactReader tests for the end: an end it accepts is one
-	// this records.
-	if errors.Is(err, io.EOF) {
-		e.ended = true
-	}
-	return n, err
-}
-
-// digest is the endSum's bodySHA256.
-func (e *endSum) digest() []byte {
-	if !e.ended {
-		return nil
-	}
-	return e.sum()
-}
-
-// payloadEnd records the end of r, the body read through payload, whose
-// SHA-256 it then yields.
-func payloadEnd(r io.Reader, payload *utils.HashReader) *endSum {
-	return &endSum{r: r, sum: func() []byte { return hexSum(payload.Sum()) }}
-}
-
-// checksumEnd records the end of hr, a SHA256 checksum reader, whose sum it
-// then yields.
-func checksumEnd(hr *utils.HashReader) *endSum {
-	return &endSum{r: hr, sum: func() []byte { return base64Sum(hr.Sum()) }}
-}
-
-func hexSum(s string) []byte {
+func decodeHexSum(s string) []byte {
 	b, err := hex.DecodeString(s)
 	if err != nil {
 		return nil
@@ -92,33 +59,33 @@ func base64Sum(s string) []byte {
 	return b
 }
 
-// sha256Check is the SHA256 checksum reader of a body the signed-payload
-// check already hashes: it stands where utils.NewHashReader(r, expected,
-// HashTypeSha256) would, and answers as that reader does, from the payload
-// reader's sum instead of a hash of its own. r is the body above payload.
-type sha256Check struct {
+// sharedSHA256 passes a body through unchanged and, when r reports the
+// body's end, takes the body's SHA-256 from sum, a reader that already
+// hashes those bytes, instead of hashing them again. With expected set (a
+// base64 SHA256 checksum) it checks the body as utils.NewHashReader(r,
+// expected, HashTypeSha256) would, with the same BadDigest error on the same
+// read. Until the end it reports no digest, so a partial sum never becomes a
+// blob digest.
+type sharedSHA256 struct {
 	r        io.Reader
-	payload  *utils.HashReader
-	expected string // base64; "" computes without checking
-	got      string // base64, once r has reported the end
+	sum      bodySHA256 // the running raw SHA-256 of the bytes r has yielded
+	expected string     // base64; "" checks nothing
+	got      string     // base64, once r has reported the end
 	raw      []byte
 }
 
-func newSHA256Check(r io.Reader, payload *utils.HashReader, expected string) *sha256Check {
-	return &sha256Check{r: r, payload: payload, expected: expected}
-}
-
-func (c *sha256Check) Read(p []byte) (int, error) {
+func (c *sharedSHA256) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	// errors.Is, as HashReader and exactReader test for the end: a wrapped
 	// EOF that exactReader accepts as the end of the body is checked too,
 	// rather than passed through unchecked. Any other error passes through,
 	// as HashReader passes it: the signed-payload check's own mismatch is
-	// one.
+	// one. The check repeats on every end read, so a read after a mismatch
+	// fails again.
 	if errors.Is(err, io.EOF) {
-		raw := hexSum(c.payload.Sum())
-		if len(raw) == 0 {
-			return n, fmt.Errorf("s3frontend: payload SHA-256 %q is not hex", c.payload.Sum())
+		raw := c.sum()
+		if len(raw) != sha256.Size {
+			return n, fmt.Errorf("s3frontend: body SHA-256 is %d bytes, want %d", len(raw), sha256.Size)
 		}
 		c.raw, c.got = raw, base64.StdEncoding.EncodeToString(raw)
 		if c.expected != "" && c.got != c.expected {
@@ -130,43 +97,56 @@ func (c *sha256Check) Read(p []byte) (int, error) {
 
 // Sum is the base64 SHA-256 of the body once it has been read to its end,
 // and "" before.
-func (c *sha256Check) Sum() string { return c.got }
+func (c *sharedSHA256) Sum() string { return c.got }
 
-// digest is the sha256Check's bodySHA256.
-func (c *sha256Check) digest() []byte { return c.raw }
+// digest is the sharedSHA256's bodySHA256: nil until the body's end.
+func (c *sharedSHA256) digest() []byte { return c.raw }
 
 // checksumReader is a body's checksum reader: a utils.HashReader, or a
-// sha256Check standing in for one.
+// sharedSHA256 standing in for one.
 type checksumReader interface {
 	io.Reader
 	Sum() string
 }
 
-// sha256Readers wraps r, the body above payload (nil when the request has
-// none), in the checksum reader of hashType and expected that the request
-// asks for, as utils.NewHashReader would, and returns the body's SHA-256
-// source: nil where none of the readers hashes it. A SHA256 checksum over a
-// signed payload reads the payload's sum; a body with no SHA256 checksum
-// reader takes the payload's sum as its source, and one with no signed
-// payload takes its own SHA256 checksum reader's. The reader returned is the
-// body to read.
-func sha256Readers(r io.Reader, payload *utils.HashReader, hashType utils.HashType, expected string) (checksumReader, io.Reader, bodySHA256, error) {
-	if hashType == utils.HashTypeSha256 && payload != nil {
-		c := newSHA256Check(r, payload, expected)
+// sha256Readers wraps r, the body, in the checksum reader of hashType and
+// expected that the request asks for, and returns the reader to read the
+// body through and the body's SHA-256 source (nil where nothing on the path
+// hashes it). sigv4 is the SigV4 check's running sum of r (see
+// sigv4SHA256), nil when the request has none. Whatever the case, the body
+// is hashed with SHA-256 at most once:
+//
+//   - signed, SHA256 checksum: one sharedSHA256 over sigv4 is the checksum
+//     reader and the digest source;
+//   - signed, another or no checksum: a sharedSHA256 over sigv4 sits under
+//     that checksum's reader and is the digest source;
+//   - unsigned, SHA256 checksum: the checksum's own reader hashes the body,
+//     and a sharedSHA256 over it is the digest source;
+//   - otherwise: the checksum's reader alone; the blob hashes itself.
+func sha256Readers(r io.Reader, sigv4 bodySHA256, hashType utils.HashType, expected string) (checksumReader, io.Reader, bodySHA256, error) {
+	switch {
+	case sigv4 != nil && hashType == utils.HashTypeSha256:
+		c := &sharedSHA256{r: r, sum: sigv4, expected: expected}
 		return c, c, c.digest, nil
+	case sigv4 != nil:
+		c := &sharedSHA256{r: r, sum: sigv4}
+		hr, err := utils.NewHashReader(c, expected, hashType)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return hr, hr, c.digest, nil
+	case hashType == utils.HashTypeSha256:
+		hr, err := utils.NewHashReader(r, expected, hashType)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		c := &sharedSHA256{r: hr, sum: func() []byte { return base64Sum(hr.Sum()) }}
+		return hr, c, c.digest, nil
+	default:
+		hr, err := utils.NewHashReader(r, expected, hashType)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return hr, hr, nil, nil
 	}
-	var src bodySHA256
-	if payload != nil {
-		e := payloadEnd(r, payload)
-		r, src = e, e.digest
-	}
-	hr, err := utils.NewHashReader(r, expected, hashType)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if hashType == utils.HashTypeSha256 {
-		e := checksumEnd(hr)
-		return hr, e, e.digest, nil
-	}
-	return hr, hr, src, nil
 }

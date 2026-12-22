@@ -222,9 +222,9 @@ func (b *Backend) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 	}
 
 	partAlgo, expected := partChecksumFromInput(input)
-	// The signed-payload check's reader, found before anything wraps the
-	// body (see payloadSHA256).
-	payload := payloadSHA256(input.Body)
+	// The signed-payload check's SHA-256, found before anything wraps the
+	// body (see sigv4SHA256).
+	sigv4Sum := sigv4SHA256(input.Body)
 	src := input.Body
 	if src == nil {
 		src = bytes.NewReader(nil)
@@ -235,7 +235,7 @@ func (b *Backend) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 	if digest := decodeContentMD5(contentMD5Header(ctx)); digest != nil {
 		md5Src = knownMD5(digest)
 	}
-	rec, err := b.ingestPart(ctx, sess, int(*input.PartNumber), src, payload, declaredLength(input.ContentLength), partAlgo, expected, md5Src)
+	rec, err := b.ingestPart(ctx, sess, int(*input.PartNumber), src, sigv4Sum, declaredLength(input.ContentLength), partAlgo, expected, md5Src)
 	if err != nil {
 		return nil, err
 	}
@@ -277,13 +277,13 @@ type ingestedPart struct {
 // persisted). A client-supplied value mismatch surfaces from the ingest read
 // as a BadDigest API error.
 //
-// payload is the signed-payload check's reader under body, nil when the
-// request has none: a SHA256 checksum reads its sum instead of hashing the
-// part again, and a part stored as received in one blob takes the part's
+// sigv4Sum is the signed-payload check's SHA-256 of body (see sigv4SHA256),
+// nil when the request has none: a SHA256 checksum reads it instead of
+// hashing the part again, and a part stored as received in one blob takes the part's
 // SHA-256 as that blob's digest (see sha256Readers).
 //
 // size is the part's declared length (see splitBody).
-func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSession, partNumber int, body io.Reader, payload *utils.HashReader, size int64, partAlgo types.ChecksumAlgorithm, expected string, md5Src bodyMD5Source) (*ingestedPart, error) {
+func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSession, partNumber int, body io.Reader, sigv4Sum bodySHA256, size int64, partAlgo types.ChecksumAlgorithm, expected string, md5Src bodyMD5Source) (*ingestedPart, error) {
 	uploadID := sess.UploadID
 	sessAlgo := types.ChecksumAlgorithm(sess.ChecksumAlgorithm)
 	if sessAlgo != "" && partAlgo != "" && partAlgo != sessAlgo {
@@ -303,11 +303,11 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 		if err != nil {
 			return nil, err
 		}
-		if hr, bodyReader, bodySum, err = sha256Readers(body, payload, ht, expected); err != nil {
+		if hr, bodyReader, bodySum, err = sha256Readers(body, sigv4Sum, ht, expected); err != nil {
 			return nil, err
 		}
 	case partAlgo == "" || partAlgo == types.ChecksumAlgorithmCrc64nvme:
-		if hr, bodyReader, bodySum, err = sha256Readers(body, payload, utils.HashTypeCRC64NVME, expected); err != nil {
+		if hr, bodyReader, bodySum, err = sha256Readers(body, sigv4Sum, utils.HashTypeCRC64NVME, expected); err != nil {
 			return nil, err
 		}
 	default:
@@ -320,7 +320,7 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 		if err != nil {
 			return nil, err
 		}
-		if clientRdr, bodyReader, bodySum, err = sha256Readers(crc, payload, ht, expected); err != nil {
+		if clientRdr, bodyReader, bodySum, err = sha256Readers(crc, sigv4Sum, ht, expected); err != nil {
 			return nil, err
 		}
 	}
