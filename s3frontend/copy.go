@@ -213,7 +213,7 @@ func (b *Backend) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 				copyMD5 = knownMD5(srcMf.Body.MD5)
 			}
 			var written writtenBody
-			if written, refs, err = b.ingestBody(ctx, bucketState, hr, srcMf.Body.Size, copyMD5, plaintext); err != nil {
+			if written, refs, err = b.ingestBody(ctx, bucketState, hr, srcMf.Body.Size, copyMD5, nil, plaintext); err != nil {
 				err = stripeReadError(err)
 				var apiErr s3err.APIError
 				if errors.As(err, &apiErr) {

@@ -367,7 +367,7 @@ func TestCopyObject_SourceWithoutChecksumGetsDefault(t *testing.T) {
 	st, err := mem.Get(ctx, "bk")
 	require.NoError(t, err)
 	data := []byte("legacy object")
-	body, refs, err := b.ingestBody(ctx, st, bytes.NewReader(data), int64(len(data)), nil, false)
+	body, refs, err := b.ingestBody(ctx, st, bytes.NewReader(data), int64(len(data)), nil, nil, false)
 	require.NoError(t, err)
 	legacy := &msbucket.ObjectManifest{Key: "legacy", Created: time.Now().Unix(), Body: body.Body, ETag: hex.EncodeToString(body.MD5), ContentType: "application/octet-stream"}
 	require.NoError(t, commitPut(ctx, b, st, "legacy", legacy, body.Blobs, refs))
