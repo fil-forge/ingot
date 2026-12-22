@@ -19,7 +19,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/versitygw/backend"
-	"github.com/fil-forge/versitygw/s3api/utils"
 	"github.com/fil-forge/versitygw/s3err"
 	"github.com/fil-forge/versitygw/s3response"
 	"github.com/filecoin-project/go-fee"
@@ -55,7 +54,7 @@ func knownMD5(digest []byte) bodyMD5Source { return func() []byte { return diges
 
 // checksumReaderMD5 is the bodyMD5Source for a HashReader computing MD5 over
 // the body: its Sum is the base64 digest once the read completes.
-func checksumReaderMD5(hr *utils.HashReader) bodyMD5Source {
+func checksumReaderMD5(hr checksumReader) bodyMD5Source {
 	return func() []byte { return decodeContentMD5(hr.Sum()) }
 }
 
@@ -68,7 +67,7 @@ func checksumReaderMD5(hr *utils.HashReader) bodyMD5Source {
 // nil when the request supplies no usable MD5, in which case ingest computes
 // it as before. A malformed Content-MD5 yields nil; the middleware still
 // rejects it during the body read, so ingest never commits a wrong ETag.
-func clientProvidedBodyMD5(ctx context.Context, spec *checksumSpec, hr *utils.HashReader) bodyMD5Source {
+func clientProvidedBodyMD5(ctx context.Context, spec *checksumSpec, hr checksumReader) bodyMD5Source {
 	if digest := decodeContentMD5(contentMD5Header(ctx)); digest != nil {
 		return knownMD5(digest)
 	}
@@ -198,29 +197,32 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 	if err != nil {
 		return s3response.PutObjectOutput{}, err
 	}
+	// The signed-payload check's SHA-256, found before anything wraps the
+	// body: it serves a SHA256 checksum and the blob digest too.
+	sigv4Sum := sigv4SHA256(input.Body)
 	bodyReader := input.Body
 	if bodyReader != nil {
 		var record func()
 		bodyReader, record = b.transferMetrics.countIngress(ctx, bodyReader)
 		defer record()
 	}
-	var hr *utils.HashReader
+	var hr checksumReader
+	var bodySum bodySHA256
 	if spec != nil {
 		src := bodyReader
 		if src == nil {
 			src = bytes.NewReader(nil)
 		}
-		hr, err = utils.NewHashReader(src, spec.expected, spec.hashType)
+		hr, bodyReader, bodySum, err = sha256Readers(src, sigv4Sum, spec.hashType, spec.expected)
 		if err != nil {
 			return s3response.PutObjectOutput{}, err
 		}
-		bodyReader = hr
 	}
 
 	// INGEST (no lock): stream the body → coarse-split into blobs → stream
 	// each to its provider (allocate→PUT→accept). A 200 means every body blob is durable and accepted before the manifest
 	// that references it is committed (docs/architecture.md §7.1).
-	body, refs, err := b.ingestBody(ctx, bucketState, bodyReader, declaredLength(input.ContentLength), clientProvidedBodyMD5(ctx, spec, hr), plaintext)
+	body, refs, err := b.ingestBody(ctx, bucketState, bodyReader, declaredLength(input.ContentLength), clientProvidedBodyMD5(ctx, spec, hr), bodySum, plaintext)
 	if err != nil {
 		// A checksum/digest mismatch surfaces from the HashReader. BadDigestError,
 		// InvalidDigestError, and ContentSHA256MismatchError embed APIError but are
@@ -248,6 +250,11 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 	var ckAlgo, ckVal string
 	if hr != nil {
 		ckAlgo, ckVal = string(spec.algo), hr.Sum()
+		// A body read to its end has its sum; a checksum is never stored
+		// empty.
+		if ckVal == "" {
+			return s3response.PutObjectOutput{}, fmt.Errorf("s3frontend: put: %s checksum missing after ingest", spec.algo)
+		}
 	}
 
 	// COMMIT, on the bucket's subject: the §5 write rule — seq allocation,
@@ -311,6 +318,8 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 // over. A zero-byte body has no blobs and uploads nothing. A non-nil md5Src
 // is where the body's MD5 comes from instead of ingest's own pass (see
 // bodyMD5Source); ingest reads it after the body and stamps it onto Body.MD5.
+// A non-nil sha is the body's SHA-256 as a reader of the request computes it
+// (see splitBody).
 //
 // In a region that codes the body is stored as stripes (writeStripe): its
 // blobs name them, and the commit also writes their records.
@@ -321,8 +330,8 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 //
 // size is the body's declared length (see splitBody); plaintext stores the
 // body as received (see storesPlaintext).
-func (b *Backend) ingestBody(ctx context.Context, bucket *registry.State, r io.Reader, size int64, md5Src bodyMD5Source, plaintext bool) (writtenBody, map[string]taskrunner.TaskID, error) {
-	body, err := b.splitBody(ctx, bucket.Space, r, size, md5Src, plaintext, !b.dropAcceptedBodies)
+func (b *Backend) ingestBody(ctx context.Context, bucket *registry.State, r io.Reader, size int64, md5Src bodyMD5Source, sha bodySHA256, plaintext bool) (writtenBody, map[string]taskrunner.TaskID, error) {
+	body, err := b.splitBody(ctx, bucket.Space, r, size, md5Src, sha, plaintext, !b.dropAcceptedBodies)
 	if err != nil {
 		return writtenBody{}, nil, err
 	}
@@ -359,6 +368,14 @@ func (wb writtenBody) done() {
 	}
 }
 
+// effectiveMaxBlob is the blob ceiling SplitSizedBody splits by for max.
+func effectiveMaxBlob(max int64) int64 {
+	if max <= 0 {
+		return msbucket.DefaultMaxBlobSize
+	}
+	return max
+}
+
 // declaredLength is a request's body length. S3 requires one on every
 // PutObject and UploadPart (versitygw's auth middleware refuses a request
 // without it, and takes an aws-chunked body's from its decoded length), so
@@ -388,12 +405,19 @@ func declaredLength(n *int64) int64 {
 // checksum reader, or a single-part copy source's digest): the MD5 pass is
 // skipped and Body.MD5 is read from md5Src once the body is consumed.
 //
+// A non-nil sha is the body's SHA-256, computed by a reader of r's: a body
+// stored as received that is a single blob takes it as that blob's digest
+// instead of hashing the blob again. Any other body ignores it. This relies
+// on nothing between r and the provider changing a plaintext body's bytes;
+// a layer that did would store the blob under the wrong digest, so such a
+// layer must also stop the sharing here.
+//
 // size is the body's declared length; a body that turns out a different
 // length fails. cache tees each blob into the cache, for the write to adopt
 // once the provider holds it. In a region that codes each piece of the split
 // is stored as a stripe, of which no local copy is kept. opts are passed through to the
 // split (a part skips the whole-body tree).
-func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, size int64, md5Src bodyMD5Source, plaintext, cache bool, opts ...msbucket.SplitOption) (_ writtenBody, err error) {
+func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, size int64, md5Src bodyMD5Source, sha bodySHA256, plaintext, cache bool, opts ...msbucket.SplitOption) (_ writtenBody, err error) {
 	// The span covers receiving the body (it streams in from the client as
 	// SplitSizedBody reads it), encrypting it and sending it to its
 	// providers; the body.received event marks where the client finished
@@ -439,6 +463,10 @@ func (b *Backend) splitBody(ctx context.Context, space did.DID, r io.Reader, siz
 	if b.stripeK > 0 {
 		enc.stripes, enc.stripeK, enc.stripeM, enc.stripeCellCap = b.stripeUploader, b.stripeK, b.stripeM, b.stripeCellCap
 		maxPiece = stripeChunkLimit(b.stripeK, b.maxBlobSize, b.stripeCellCap)
+	} else if sha != nil && plaintext && size > 0 && size <= effectiveMaxBlob(maxPiece) {
+		// One blob of the body's own bytes: its digest is the body's
+		// SHA-256. An envelope's or a stripe's is not.
+		enc.wholeSHA256, enc.wholeSize = sha, size
 	}
 	body, blobs, err := msbucket.SplitSizedBody(ctx, enc, r, size, maxPiece, splitOpts...)
 	switch {

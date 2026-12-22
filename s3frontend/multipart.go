@@ -222,6 +222,9 @@ func (b *Backend) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 	}
 
 	partAlgo, expected := partChecksumFromInput(input)
+	// The signed-payload check's SHA-256, found before anything wraps the
+	// body (see sigv4SHA256).
+	sigv4Sum := sigv4SHA256(input.Body)
 	src := input.Body
 	if src == nil {
 		src = bytes.NewReader(nil)
@@ -232,7 +235,7 @@ func (b *Backend) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 	if digest := decodeContentMD5(contentMD5Header(ctx)); digest != nil {
 		md5Src = knownMD5(digest)
 	}
-	rec, err := b.ingestPart(ctx, sess, int(*input.PartNumber), src, declaredLength(input.ContentLength), partAlgo, expected, md5Src)
+	rec, err := b.ingestPart(ctx, sess, int(*input.PartNumber), src, sigv4Sum, declaredLength(input.ContentLength), partAlgo, expected, md5Src)
 	if err != nil {
 		return nil, err
 	}
@@ -274,8 +277,13 @@ type ingestedPart struct {
 // persisted). A client-supplied value mismatch surfaces from the ingest read
 // as a BadDigest API error.
 //
+// sigv4Sum is the signed-payload check's SHA-256 of body (see sigv4SHA256),
+// nil when the request has none: a SHA256 checksum reads it instead of
+// hashing the part again, and a part stored as received in one blob takes the part's
+// SHA-256 as that blob's digest (see sha256Readers).
+//
 // size is the part's declared length (see splitBody).
-func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSession, partNumber int, body io.Reader, size int64, partAlgo types.ChecksumAlgorithm, expected string, md5Src bodyMD5Source) (*ingestedPart, error) {
+func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSession, partNumber int, body io.Reader, sigv4Sum bodySHA256, size int64, partAlgo types.ChecksumAlgorithm, expected string, md5Src bodyMD5Source) (*ingestedPart, error) {
 	uploadID := sess.UploadID
 	sessAlgo := types.ChecksumAlgorithm(sess.ChecksumAlgorithm)
 	if sessAlgo != "" && partAlgo != "" && partAlgo != sessAlgo {
@@ -285,7 +293,9 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 		return nil, s3err.GetChecksumTypeMismatchErr(sessAlgo, types.ChecksumAlgorithm("null"))
 	}
 
-	var hr, clientRdr *utils.HashReader
+	var hr, clientRdr checksumReader
+	var bodyReader io.Reader
+	var bodySum bodySHA256
 	var err error
 	switch {
 	case sessAlgo != "":
@@ -293,28 +303,26 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 		if err != nil {
 			return nil, err
 		}
-		if hr, err = utils.NewHashReader(body, expected, ht); err != nil {
+		if hr, bodyReader, bodySum, err = sha256Readers(body, sigv4Sum, ht, expected); err != nil {
 			return nil, err
 		}
 	case partAlgo == "" || partAlgo == types.ChecksumAlgorithmCrc64nvme:
-		if hr, err = utils.NewHashReader(body, expected, utils.HashTypeCRC64NVME); err != nil {
+		if hr, bodyReader, bodySum, err = sha256Readers(body, sigv4Sum, utils.HashTypeCRC64NVME, expected); err != nil {
 			return nil, err
 		}
 	default:
-		if hr, err = utils.NewHashReader(body, "", utils.HashTypeCRC64NVME); err != nil {
+		crc, err := utils.NewHashReader(body, "", utils.HashTypeCRC64NVME)
+		if err != nil {
 			return nil, err
 		}
+		hr = crc
 		ht, err := hashTypeForAlgo(partAlgo)
 		if err != nil {
 			return nil, err
 		}
-		if clientRdr, err = utils.NewHashReader(hr, expected, ht); err != nil {
+		if clientRdr, bodyReader, bodySum, err = sha256Readers(crc, sigv4Sum, ht, expected); err != nil {
 			return nil, err
 		}
-	}
-	bodyReader := io.Reader(hr)
-	if clientRdr != nil {
-		bodyReader = clientRdr
 	}
 	if md5Src == nil {
 		switch {
@@ -354,7 +362,7 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 	}
 	// A part keeps no local copy: nothing reads it before Complete, and
 	// Complete's object reads go to the provider.
-	written, err := b.splitBody(ctx, space, bodyReader, size, md5Src, sess.Plaintext, false, msbucket.WithoutTree())
+	written, err := b.splitBody(ctx, space, bodyReader, size, md5Src, bodySum, sess.Plaintext, false, msbucket.WithoutTree())
 	if err != nil {
 		var apiErr s3err.APIError
 		if errors.As(err, &apiErr) {
@@ -363,6 +371,11 @@ func (b *Backend) ingestPart(ctx context.Context, sess *registry.MultipartSessio
 		return nil, fmt.Errorf("s3frontend: upload part ingest: %w", err)
 	}
 	defer written.done()
+	// A part read to its end has its sums; none is recorded or echoed
+	// empty.
+	if hr.Sum() == "" || (clientRdr != nil && clientRdr.Sum() == "") {
+		return nil, fmt.Errorf("s3frontend: upload part: checksum missing after ingest")
+	}
 	// Park the part's blobs on their providers before returning 200 — the
 	// part is durable on the network as soon as the client sees success.
 	// Each blob's add records its park and takes the write's reference to

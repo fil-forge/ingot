@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"sync"
 	"time"
@@ -74,8 +75,21 @@ func (w *bodyWriter) WriteSizedBlob(ctx context.Context, r io.Reader, n int64) (
 		}
 		putDone <- err
 	}()
-	hasher := sha256.New()
-	got, err := io.Copy(io.MultiWriter(pw, hasher, local), body)
+	// A body stored as received that is this one blob has its SHA-256
+	// computed by a reader of the request (see bodyWriter.wholeSHA256),
+	// final once the copy has read the blob's end. Any other blob is hashed
+	// here.
+	var hasher hash.Hash
+	whole := w.plaintext && w.wholeSHA256 != nil && n == w.wholeSize
+	dst := io.MultiWriter(pw, local)
+	if whole {
+		span.SetAttributes(attribute.String("ingot.blob.digest_source", "body"))
+	} else {
+		hasher = sha256.New()
+		dst = io.MultiWriter(pw, hasher, local)
+		span.SetAttributes(attribute.String("ingot.blob.digest_source", "stream"))
+	}
+	got, err := io.Copy(dst, body)
 	if err != nil {
 		pw.CloseWithError(err)
 		<-putDone
@@ -95,7 +109,19 @@ func (w *bodyWriter) WriteSizedBlob(ctx context.Context, r io.Reader, n int64) (
 		w.abandon(context.WithoutCancel(ctx), sb)
 		return nil, fmt.Errorf("s3frontend: blob of %d bytes was allocated %d", got, sb.Size)
 	}
-	digest, err := multihash.Encode(hasher.Sum(nil), multihash.SHA2_256)
+	var sum []byte
+	if whole {
+		sum = w.wholeSHA256()
+		w.wholeSHA256 = nil
+		if len(sum) != sha256.Size {
+			local.discard()
+			w.abandon(context.WithoutCancel(ctx), sb)
+			return nil, fmt.Errorf("s3frontend: blob digest: the body's SHA-256 is %d bytes, want %d", len(sum), sha256.Size)
+		}
+	} else {
+		sum = hasher.Sum(nil)
+	}
+	digest, err := multihash.Encode(sum, multihash.SHA2_256)
 	if err != nil {
 		local.discard()
 		w.abandon(context.WithoutCancel(ctx), sb)

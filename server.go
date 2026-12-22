@@ -14,6 +14,7 @@ import (
 	"github.com/fil-forge/ucantone/did"
 	"github.com/fil-forge/ucantone/did/web"
 	"github.com/fil-forge/versitygw/auth"
+	"github.com/fil-forge/versitygw/backend"
 	"github.com/fil-forge/versitygw/s3api"
 	"github.com/fil-forge/versitygw/s3event"
 	"github.com/fil-forge/versitygw/s3log"
@@ -780,8 +781,9 @@ func putSegmentLocation(ctx context.Context, locations registry.LocationStore, s
 // account is disabled (an empty RootUserConfig), since a root request never
 // reaches hilt and so carries none of the delegations the Forge-facing
 // handlers need. The server also publishes id's DID document at
-// /.well-known/did.json.
-func buildS3API(backend *s3frontend.Backend, cfg config.ServerConfig, iam auth.IAMService, id identity.Identity, logger *zap.Logger) (*s3api.S3ApiServer, error) {
+// /.well-known/did.json. be is the backend the S3 front end calls: the
+// gateway's *s3frontend.Backend, or a test's stand-in.
+func buildS3API(be backend.Backend, cfg config.ServerConfig, iam auth.IAMService, id identity.Identity, logger *zap.Logger) (*s3api.S3ApiServer, error) {
 	if iam == nil {
 		return nil, fmt.Errorf("ingot: IAMService is required")
 	}
@@ -844,7 +846,7 @@ func buildS3API(backend *s3frontend.Backend, cfg config.ServerConfig, iam auth.I
 
 	// No s3api.WithRootUser: the gateway has no root account, so every access
 	// key resolves through iam.
-	api, err := s3api.New(backend,
+	api, err := s3api.New(be,
 		cfg.Region, iam, loggers.S3Logger, loggers.AdminLogger, evSender, mm,
 		opts...,
 	)
