@@ -374,7 +374,9 @@ Internal:
   instruments (`ingot.local_blobs.*`: usage by directory, budget and
   stalled-upload gauges, removals by reason, reads by tier), the multipart
   accept's (`ingot.multipart.*`: parked-part age, blob and stripe concludes by outcome,
-  deferred Completes), the catalog journal's (`ingot.catalog_journal.*`:
+  deferred Completes), the object read and write latencies (`ingot.s3.object_read.*`,
+  `ingot.s3.object_write.duration`: by storage form, tier, outcome and size
+  class), the catalog journal's (`ingot.catalog_journal.*`:
   blocks, bytes, oldest age) and the totals' (`ingot.buckets.count`,
   `ingot.objects.count`: read from the buckets' object counts at each
   collection) are created on the global meter provider,

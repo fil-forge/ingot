@@ -123,7 +123,7 @@ func (r *codedStripeReader) fail(err error) error {
 
 func (r *codedStripeReader) markFailed(slot int, err error) {
 	r.failed[slot] = true
-	r.read.degraded.Store(true)
+	r.read.markDegraded()
 	r.logger.Warn("stripe piece failed; reading around it", zap.Stringer("stripe", r.s), zap.Int("slot", slot), zap.Error(err))
 }
 

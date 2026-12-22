@@ -256,7 +256,7 @@ func (recs *recordsByStripe) markWrong(ctx context.Context, digest multihash.Mul
 	if slot == copySlot && (!known || blockstore.NodeMemoryOf(ctx).Excluded(node)) {
 		return false
 	}
-	read.degraded.Store(true)
+	read.markDegraded()
 	read.pieceFailure("wrong_bytes", node)
 	if known {
 		blockstore.NodeMemoryOf(ctx).Exclude(node)
@@ -416,9 +416,16 @@ func (recs *recordsByStripe) open(ctx context.Context, blobs blockstore.BlobRead
 	}
 	s := msbucket.StripeLink(digest)
 	rs := st.ReedSolomon
+	obj := objectReadFrom(ctx)
 	if rs == nil {
+		if obj != nil {
+			obj.copies.Store(true)
+		}
 		return &copiesReader{ctx: ctx, blobs: blobs, space: space, digest: st.Copies.Digest, off: start, end: end, read: read,
 			readFrom: func(node did.DID) { recs.readFrom(digest, copySlot, node) }}, nil
+	}
+	if obj != nil {
+		obj.coded.Store(true)
 	}
 	if uint64(len(rs.Pieces)) < rs.K {
 		return nil, fmt.Errorf("s3frontend: stripe %s records %d pieces for %d data pieces", s, len(rs.Pieces), rs.K)

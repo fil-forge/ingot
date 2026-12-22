@@ -124,6 +124,7 @@ func unsupportedObjectACL(acl types.ObjectCannedACL, grants ...*string) bool {
 }
 
 func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput) (s3response.PutObjectOutput, error) {
+	start := time.Now()
 	if input.Bucket == nil {
 		return s3response.PutObjectOutput{}, s3err.GetAPIError(s3err.ErrInvalidBucketName)
 	}
@@ -294,6 +295,7 @@ func (b *Backend) PutObject(ctx context.Context, input s3response.PutObjectInput
 
 	size := mf.Body.Size
 	b.transferMetrics.recordObject(ctx, size, false)
+	b.latencyMetrics.recordWrite(ctx, "PutObject", b.writeStorage(size), size, start)
 	out := s3response.PutObjectOutput{
 		ETag:                 mf.QuotedETag(),
 		Size:                 &size,
@@ -904,6 +906,7 @@ func stripCompositeChecksumSuffix(v *string) *string {
 // header. The body io.ReadCloser is owned by the caller (versitygw closes it
 // after streaming).
 func (b *Backend) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+	start := time.Now()
 	if input.Bucket == nil {
 		return nil, s3err.GetAPIError(s3err.ErrInvalidBucketName)
 	}
@@ -969,15 +972,19 @@ func (b *Backend) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.
 		readStart, readEnd = startOffset, startOffset+length-1
 	}
 	blobs := mf.Body.Index(b.read, st.Space)
-	opener, err := b.storedBodyOpener(ctx, st.Space, mf.Body, blobs, mf.Plaintext, readStart, readEnd)
+	// The body's reads report to read for the latency metrics. ctx itself
+	// stays as it came: versitygw passes the request's own context, which
+	// the response headers are set on.
+	readCtx, read := withObjectRead(ctx)
+	opener, err := b.storedBodyOpener(readCtx, st.Space, mf.Body, blobs, mf.Plaintext, readStart, readEnd)
 	if err != nil {
 		return nil, err
 	}
 
 	var contentRange *string
-	var body = msbucket.OpenBody(ctx, opener, st.Space, blobs)
+	var body = msbucket.OpenBody(readCtx, opener, st.Space, blobs)
 	if isRange {
-		body = msbucket.OpenBodyRange(ctx, opener, st.Space, blobs, readStart, readEnd)
+		body = msbucket.OpenBodyRange(readCtx, opener, st.Space, blobs, readStart, readEnd)
 		cr := fmt.Sprintf("bytes %d-%d/%d", startOffset, startOffset+length-1, objSize)
 		contentRange = &cr
 	}
@@ -1001,7 +1008,7 @@ func (b *Backend) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.
 	out := &s3.GetObjectOutput{
 		ServerSideEncryption:      encryptionOf(mf),
 		AcceptRanges:              backend.GetPtrFromString("bytes"),
-		Body:                      b.usage.Egress(st.Space, b.transferMetrics.countEgress(ctx, body)),
+		Body:                      b.usage.Egress(st.Space, b.transferMetrics.countEgress(ctx, b.latencyMetrics.timeRead(ctx, read, start, length, body))),
 		ContentLength:             &length,
 		ContentType:               &contentType,
 		ContentEncoding:           strPtrOrNil(mf.ContentEncoding),

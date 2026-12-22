@@ -46,6 +46,7 @@ func newStripeMetrics(mp metric.MeterProvider, logger *zap.Logger) *stripeMetric
 type stripeRead struct {
 	ctx      context.Context
 	metrics  *stripeMetrics
+	obj      *objectRead
 	degraded atomic.Bool
 	// unreadable is set by the reader's own goroutine.
 	unreadable bool
@@ -56,12 +57,21 @@ type stripeRead struct {
 // the request's node memory (a new one when it has none) and a report of the
 // read tier's failures, which count against the read.
 func (m *stripeMetrics) startRead(ctx context.Context) (*stripeRead, context.Context) {
-	r := &stripeRead{ctx: ctx, metrics: m}
+	r := &stripeRead{ctx: ctx, metrics: m, obj: objectReadFrom(ctx)}
 	ctx = blockstore.WithFailureReport(blockstore.WithNodeMemory(ctx), func(node did.DID, f blockstore.Failure) {
-		r.degraded.Store(true)
+		r.markDegraded()
 		r.pieceFailure(string(f), node)
 	})
 	return r, ctx
+}
+
+// markDegraded records that the read went on without a piece or copy, and so
+// did the object read it is part of.
+func (r *stripeRead) markDegraded() {
+	r.degraded.Store(true)
+	if r.obj != nil {
+		r.obj.degraded.Store(true)
+	}
 }
 
 // pieceFailure counts a piece or copy that failed the read on node for

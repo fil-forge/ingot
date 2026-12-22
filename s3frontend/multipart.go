@@ -212,6 +212,7 @@ func (b *Backend) bucketSpace(ctx context.Context, bucketName string) (did.DID, 
 // an internal full-object CRC64NVME — Complete's default final checksum —
 // and echoes a client-requested algorithm without persisting it.
 func (b *Backend) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s3.UploadPartOutput, error) {
+	start := time.Now()
 	if input.Bucket == nil || input.Key == nil || input.UploadId == nil || input.PartNumber == nil {
 		return nil, s3err.GetAPIError(s3err.ErrInvalidRequest)
 	}
@@ -240,6 +241,7 @@ func (b *Backend) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 		return nil, err
 	}
 	b.transferMetrics.recordPart(ctx, rec.size)
+	b.latencyMetrics.recordWrite(ctx, "UploadPart", b.writeStorage(rec.size), rec.size, start)
 	out := &s3.UploadPartOutput{ETag: &rec.etag, ServerSideEncryption: encryptionFor(sess.Plaintext)}
 	setUploadPartChecksum(out, rec.echoAlgo, rec.echoSum)
 	return out, nil

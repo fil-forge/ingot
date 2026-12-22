@@ -299,6 +299,32 @@ record nothing, though an object completed from copied parts is recorded:
 | `ingot.s3.object_size` | Sizes of the objects uploads committed, by `upload`: `single` (PutObject) or `multipart` (CompleteMultipartUpload). Bounds run from 1 KiB to 1 TiB |
 | `ingot.multipart.part_size` | Sizes of the parts UploadPart stored. Bounds run from 1 MiB to 4 GiB |
 
+Object reads and writes are timed, so a region's dashboards can compare
+whole blobs with stripes, healthy reads with degraded ones, and small
+objects with large ones. Each histogram's bounds run from 5 ms to 5 minutes.
+A read is timed only when its body was read to the end, so a client that
+abandons a download records nothing. Failed requests record nothing:
+
+| Metric | Meaning |
+| -- | -- |
+| `ingot.s3.object_read.first_byte` | Time from a GetObject reaching the backend to the first byte of its body |
+| `ingot.s3.object_read.duration` | Time from a GetObject reaching the backend to the last byte of its body |
+| `ingot.s3.object_write.duration` | Time from a PutObject or UploadPart reaching the backend to its success, by `action` |
+
+All three carry `storage` and `size_class`, and the two read histograms
+`tier` and `outcome` too:
+
+- `storage`: `blob` (whole blobs, in a region that does not code), `copies`
+  (stripes of full copies, for bodies under 5 MiB in a region that codes) or
+  `coded` (at least one erasure-coded stripe).
+- `size_class`: the bytes read or written, `under_1MiB`, `1MiB_16MiB`,
+  `16MiB_256MiB` or `256MiB_up`. The rate of a histogram's count within
+  `under_1MiB` is small-object throughput.
+- `tier`: `network` when any blob or piece of the body came from a storage
+  node, `local` when ingot's disk served all of it.
+- `outcome`: `degraded` when a piece or copy failed and the read went on
+  without it, as `ingot.stripes.reads` counts it; `healthy` otherwise.
+
 Requests are counted by S3 operation, which Caddy's metrics cannot show
 because several operations share an HTTP method (PutObject, UploadPart and
 CopyObject are all `PUT`):
