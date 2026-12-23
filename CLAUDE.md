@@ -366,7 +366,9 @@ Internal:
 - **`internal/blobhttp`** — the HTTP client for blob transfers with storage
   providers (HTTP/1.1 only, `blob_max_idle_conns_per_host` idle connections
   per host). One client serves the uploader's PUTs and the read tier's
-  retrieval GETs, so they share idle connections.
+  retrieval GETs, so they share idle connections. `blob_routes` sends the
+  transfers for a provider's origin to another address, so a gateway beside
+  the provider can skip the proxy in front of it.
 - **`internal/tracing`** — OpenTelemetry: the per-request server span
   middleware and the instrumented HTTP client every outbound caller is built
   with. The daemon's exporter setup is `cmd/telemetry.go` (traces and, under
@@ -477,7 +479,10 @@ Ship, Retain}` override block (the only plane), `ReadCacheBytes` (0 → 256 MiB,
 <0 → off), `BlobMaxIdleConnsPerHost` (0 → 32, negative is an error: the
 idle connections the blob client, shared by PUTs and retrieval GETs, keeps to
 each storage provider's host; set it near the peak concurrent transfers to
-one host), `ReadFirstByteTimeout`/`ReadStallTimeout` (empty → 5s/15s: how
+one host), `BlobRoutes` (a list of `{origin, target}`, empty → every transfer
+goes to the provider's own URL: the blob client sends requests for `origin` to
+`target` with the path, query and Host header unchanged; config file only),
+`ReadFirstByteTimeout`/`ReadStallTimeout` (empty → 5s/15s: how
 long a storage node may take to send a read's first byte, and then pause,
 before the read tier moves to the next location), `UploadServiceURL`/`UploadServiceDID`/`UploadReceiptsURL` (sprue),
 `AuthServiceURL`/`AuthServiceDID`/`AuthServiceProofs` (hilt; proofs = file

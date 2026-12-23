@@ -280,10 +280,14 @@ func newForgeSegments(cfg config.Config, pg *registry.Postgres, key accessKey) (
 	if err != nil {
 		return nil, err
 	}
+	blobClient, err := blobhttp.NewRoutedClient(cfg.BlobMaxIdleConnsPerHost, cfg.BlobRoutes)
+	if err != nil {
+		return nil, err
+	}
 	forge, err := blockstore.NewForge(blockstore.ForgeConfig{
 		Locator:    registry.NewLocalLocator(pg, pg, pg),
 		Signer:     id,
-		HTTPClient: blobhttp.NewClient(cfg.BlobMaxIdleConnsPerHost),
+		HTTPClient: blobClient,
 		Logger:     logger,
 	})
 	if err != nil {

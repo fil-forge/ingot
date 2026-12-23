@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fil-forge/ingot/bucket"
+	"github.com/fil-forge/ingot/internal/blobhttp"
 	blobcmds "github.com/fil-forge/libforge/commands/blob"
 	"github.com/fil-forge/ucantone/multikey/ed25519"
 	"github.com/fil-forge/ucantone/ucan"
@@ -435,6 +436,24 @@ func TestValidate_RejectsNegativeBlobMaxIdleConnsPerHost(t *testing.T) {
 	cfg.BlobMaxIdleConnsPerHost = -1
 	err := cfg.Validate()
 	require.ErrorContains(t, err, "blob_max_idle_conns_per_host -1: must not be negative")
+}
+
+func TestLoad_BlobRoutes(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(cfgFile, []byte(`data_dir: /any-dir
+blob_routes:
+  - origin: https://storage.example.com
+    target: http://storage:3000
+`), 0o600), "write config")
+	cfg, err := Load(cfgFile)
+	require.NoError(t, err, "Load")
+	require.Equal(t, []blobhttp.Route{{Origin: "https://storage.example.com", Target: "http://storage:3000"}}, cfg.BlobRoutes)
+}
+
+func TestValidate_RejectsABadBlobRoute(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.BlobRoutes = []blobhttp.Route{{Origin: "https://storage.example.com", Target: "storage:3000"}}
+	require.ErrorContains(t, cfg.Validate(), `blob_routes: route 0: target "storage:3000"`)
 }
 
 func TestValidate_PprofAddr(t *testing.T) {

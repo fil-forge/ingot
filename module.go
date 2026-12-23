@@ -650,8 +650,13 @@ func provideForgeReader(cfg config.Config, blobClient blobHTTPClient, id identit
 // values in the graph.
 type blobHTTPClient struct{ *http.Client }
 
-func provideBlobHTTPClient(cfg config.Config) blobHTTPClient {
-	return blobHTTPClient{blobhttp.NewClient(cfg.BlobMaxIdleConnsPerHost)}
+func provideBlobHTTPClient(cfg config.Config, logger *zap.Logger) (blobHTTPClient, error) {
+	for _, route := range cfg.BlobRoutes {
+		logger.Info("sending blob transfers for an origin to another address",
+			zap.String("origin", route.Origin), zap.String("target", route.Target))
+	}
+	client, err := blobhttp.NewRoutedClient(cfg.BlobMaxIdleConnsPerHost, cfg.BlobRoutes)
+	return blobHTTPClient{client}, err
 }
 
 // uploaderResult exposes the one *uploader.Forge under every upload seam:
