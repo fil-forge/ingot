@@ -20,6 +20,7 @@ import (
 
 	"github.com/fil-forge/ingot/blockstore"
 	"github.com/fil-forge/ingot/bucket"
+	"github.com/fil-forge/ingot/internal/blobhttp"
 	"github.com/fil-forge/ingot/internal/cors"
 )
 
@@ -101,6 +102,15 @@ type Config struct {
 	// concurrent PUTs and GETs to one host. 0 -> default (blobhttp.DefaultMaxIdleConnsPerHost, 32);
 	// negative is an error.
 	BlobMaxIdleConnsPerHost int `mapstructure:"blob_max_idle_conns_per_host" yaml:"blob_max_idle_conns_per_host"`
+	// BlobRoutes sends blob transfers for a storage provider's origin to
+	// another address: the PUTs and the retrieval GETs for `origin` go to
+	// `target`, with the path, query and Host header unchanged. A gateway on
+	// the provider's own host or private network can then reach it directly
+	// and skip the proxy that serves its public name. Both are a scheme and
+	// host, such as https://storage.example.com and http://storage:3000. With an
+	// http target the transfer is not encrypted, so use one only on a network
+	// you trust. Empty sends every transfer to the provider's own URL.
+	BlobRoutes []blobhttp.Route `mapstructure:"blob_routes" yaml:"blob_routes"`
 	// UploadServiceURL / UploadServiceDID address the Forge upload service
 	// (sprue): the control-plane peer ingot invokes /blob/add, /ucan/conclude,
 	// and /index/add against as a guppy-style edge client.
@@ -742,6 +752,9 @@ func (c *Config) Validate() error {
 	}
 	if c.BlobMaxIdleConnsPerHost < 0 {
 		errs = multierr.Append(errs, fmt.Errorf("blob_max_idle_conns_per_host %d: must not be negative (0 means the default)", c.BlobMaxIdleConnsPerHost))
+	}
+	if err := blobhttp.ValidateRoutes(c.BlobRoutes); err != nil {
+		errs = multierr.Append(errs, fmt.Errorf("blob_routes: %w", err))
 	}
 	if c.TaskWorkers.Bucket < 0 {
 		errs = multierr.Append(errs, fmt.Errorf("task_workers.bucket %d: must not be negative", c.TaskWorkers.Bucket))
