@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -43,6 +44,9 @@ type streamingUploader struct {
 	// failPuts makes the PUTs fail after reading this many bytes; negative
 	// never fails.
 	failPuts int64
+	// closeOnFail makes a failing PUT close its body before it returns, as
+	// net/http closes a request's body when the request fails.
+	closeOnFail bool
 
 	mu        sync.Mutex
 	started   []uploader.StreamedBlob
@@ -84,6 +88,9 @@ func (s *streamingUploader) PutBlob(_ context.Context, sb uploader.StreamedBlob,
 	if s.failPuts >= 0 {
 		_, _ = io.CopyN(&buf, body, s.failPuts)
 		err = errors.New("provider went away")
+		if closer, ok := body.(io.Closer); ok && s.closeOnFail {
+			_ = closer.Close()
+		}
 	} else {
 		_, err = io.Copy(&buf, body)
 	}
@@ -247,6 +254,37 @@ func TestStreamedPutObjectFailedPut(t *testing.T) {
 	bucket, key := "bk", "k"
 	_, err := b.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: &bucket, Key: &key})
 	require.Error(t, err, "nothing was committed")
+}
+
+// TestStreamedPutObjectFailedPutNamesItsError: a PUT that closes its body
+// before it returns, as net/http does, fails the request with the PUT's own
+// error rather than the closed pipe's.
+func TestStreamedPutObjectFailedPutNamesItsError(t *testing.T) {
+	su := newStreamingUploader()
+	su.failPuts = 1000
+	su.closeOnFail = true
+	b, _ := newStreamingBackend(t, su)
+	data := testBody(400 << 10) // 2 blobs
+
+	require.ErrorContains(t, putSized(t, b, "k", data, int64(len(data))), "provider went away")
+}
+
+// TestStreamedPutObjectFailedBodyNamesItsError: a request body that fails
+// fails the request with the body's error, though the PUT fails with it.
+func TestStreamedPutObjectFailedBodyNamesItsError(t *testing.T) {
+	su := newStreamingUploader()
+	b, _ := newStreamingBackend(t, su)
+	data := testBody(400 << 10) // 2 blobs
+	bucket, key, declared := "bk", "k", int64(len(data))
+	body := io.MultiReader(bytes.NewReader(data[:1000]), iotest.ErrReader(errors.New("client went away")))
+
+	_, err := b.PutObject(context.Background(), s3response.PutObjectInput{
+		Bucket:        &bucket,
+		Key:           &key,
+		Body:          body,
+		ContentLength: &declared,
+	})
+	require.ErrorContains(t, err, "client went away")
 }
 
 // TestStreamedPutObjectUnsupportedDigestCode: an upload service that cannot
