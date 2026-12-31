@@ -21,7 +21,8 @@ For the architecture as it operates today, see
 [`DESIGN_NOTES.md`](./DESIGN_NOTES.md); for the target design,
 [`docs/architecture.md`](./docs/architecture.md); for the as-built diagram
 set, [`docs/diagrams.md`](./docs/diagrams.md); for the log internals,
-[`logstore/README.md`](./logstore/README.md).
+[`logstore/README.md`](./logstore/README.md); for how the MST itself
+works, [`docs/how-the-mst-works.md`](./docs/how-the-mst-works.md).
 
 ### Why a forked MST, not a direct dependency
 

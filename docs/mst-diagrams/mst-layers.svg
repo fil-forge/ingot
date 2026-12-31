@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 290" role="img" aria-label="Ten keys in sorted order, with two raised to layer 1 and one raised to layer 2 by their hashes" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">
+  <rect width="840" height="290" fill="#ffffff"/>
+  <defs>
+    <marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker>
+    <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111827"/></marker>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d1d5db"/></marker>
+    <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9ca3af"/></marker>
+  </defs>
+  <line x1="76" y1="45" x2="820" y2="45" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="20" y="49" fill="#4b5563">layer 2</text>
+  <line x1="76" y1="115" x2="820" y2="115" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="20" y="119" fill="#4b5563">layer 1</text>
+  <line x1="76" y1="185" x2="820" y2="185" stroke="#e5e7eb" stroke-width="1"/>
+  <text x="20" y="189" fill="#4b5563">layer 0</text>
+  <rect x="82" y="170" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="117" y="189" text-anchor="middle" font-size="11" fill="#111827">bak/mon.tar</text>
+  <rect x="156" y="170" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="191" y="189" text-anchor="middle" font-size="11" fill="#111827">doc/faq.md</text>
+  <line x1="265" y1="130" x2="265" y2="200" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3 3"/>
+  <rect x="230" y="100" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="265" y="119" text-anchor="middle" font-size="11" fill="#111827">doc/note.md</text>
+  <rect x="304" y="170" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="339" y="189" text-anchor="middle" font-size="11" fill="#111827">doc/plan.md</text>
+  <line x1="413" y1="60" x2="413" y2="200" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3 3"/>
+  <rect x="378" y="30" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="413" y="49" text-anchor="middle" font-size="11" fill="#111827">img/bee.jpg</text>
+  <rect x="452" y="170" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="487" y="189" text-anchor="middle" font-size="11" fill="#111827">img/cat.jpg</text>
+  <rect x="526" y="170" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="561" y="189" text-anchor="middle" font-size="11" fill="#111827">img/dog.jpg</text>
+  <line x1="635" y1="130" x2="635" y2="200" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3 3"/>
+  <rect x="600" y="100" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="635" y="119" text-anchor="middle" font-size="11" fill="#111827">img/elk.jpg</text>
+  <rect x="674" y="170" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="709" y="189" text-anchor="middle" font-size="11" fill="#111827">img/fox.jpg</text>
+  <rect x="748" y="170" width="70" height="30" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="783" y="189" text-anchor="middle" font-size="11" fill="#111827">log/feb.txt</text>
+  <line x1="82" y1="226" x2="818" y2="226" stroke="#6b7280" stroke-width="1.25" marker-end="url(#a0)"/>
+  <text x="450" y="246" text-anchor="middle" fill="#4b5563">keys in sorted order</text>
+  <text x="420" y="274" text-anchor="middle" fill="#4b5563">Each key's layer comes from its own hash. About one key in four lands above layer 0.</text>
+</svg>
