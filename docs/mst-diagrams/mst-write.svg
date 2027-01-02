@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 410" role="img" aria-label="Adding img/owl.jpg writes three new nodes, one on each layer, and reuses the other four" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">
+  <rect width="860" height="410" fill="#ffffff"/>
+  <defs>
+    <marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker>
+    <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#111827"/></marker>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d1d5db"/></marker>
+    <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9ca3af"/></marker>
+  </defs>
+  <text x="20" y="69" fill="#4b5563">layer 2</text>
+  <text x="20" y="189" fill="#4b5563">layer 1</text>
+  <text x="20" y="309" fill="#4b5563">layer 0</text>
+  <line x1="342.0" y1="80" x2="228.0" y2="169" stroke="#6b7280" stroke-width="1.25" marker-end="url(#a0)"/>
+  <line x1="440.0" y1="80" x2="554.0" y2="169" stroke="#6b7280" stroke-width="1.25" marker-end="url(#a0)"/>
+  <line x1="179.0" y1="200" x2="156.0" y2="289" stroke="#6b7280" stroke-width="1.25" marker-end="url(#a0)"/>
+  <line x1="277.0" y1="200" x2="300.0" y2="289" stroke="#6b7280" stroke-width="1.25" marker-end="url(#a0)"/>
+  <line x1="505.0" y1="200" x2="444.0" y2="289" stroke="#6b7280" stroke-width="1.25" marker-end="url(#a0)"/>
+  <line x1="603.0" y1="200" x2="664.0" y2="289" stroke="#6b7280" stroke-width="1.25" marker-end="url(#a0)"/>
+  <g>
+    <rect x="331" y="50" width="22" height="30" fill="#ffffff" stroke="#d97706" stroke-width="1.25"/>
+    <circle cx="342.0" cy="65.0" r="3" fill="#d97706"/>
+    <rect x="353" y="50" width="76" height="30" fill="#fef3c7" stroke="#d97706" stroke-width="1.25"/>
+    <text x="391.0" y="69.0" text-anchor="middle" font-size="11" fill="#111827">img/bee.jpg</text>
+    <rect x="429" y="50" width="22" height="30" fill="#ffffff" stroke="#d97706" stroke-width="1.25"/>
+    <circle cx="440.0" cy="65.0" r="3" fill="#d97706"/>
+  </g>
+  <g>
+    <rect x="168" y="170" width="22" height="30" fill="#ffffff" stroke="#2563eb" stroke-width="1.25"/>
+    <circle cx="179.0" cy="185.0" r="3" fill="#2563eb"/>
+    <rect x="190" y="170" width="76" height="30" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+    <text x="228.0" y="189.0" text-anchor="middle" font-size="11" fill="#111827">doc/note.md</text>
+    <rect x="266" y="170" width="22" height="30" fill="#ffffff" stroke="#2563eb" stroke-width="1.25"/>
+    <circle cx="277.0" cy="185.0" r="3" fill="#2563eb"/>
+  </g>
+  <g>
+    <rect x="494" y="170" width="22" height="30" fill="#ffffff" stroke="#d97706" stroke-width="1.25"/>
+    <circle cx="505.0" cy="185.0" r="3" fill="#d97706"/>
+    <rect x="516" y="170" width="76" height="30" fill="#fef3c7" stroke="#d97706" stroke-width="1.25"/>
+    <text x="554.0" y="189.0" text-anchor="middle" font-size="11" fill="#111827">img/elk.jpg</text>
+    <rect x="592" y="170" width="22" height="30" fill="#ffffff" stroke="#d97706" stroke-width="1.25"/>
+    <circle cx="603.0" cy="185.0" r="3" fill="#d97706"/>
+  </g>
+  <g>
+    <rect x="80" y="290" width="76" height="30" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+    <text x="118.0" y="309.0" text-anchor="middle" font-size="11" fill="#111827">bak/mon.tar</text>
+    <rect x="156" y="290" width="76" height="30" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+    <text x="194.0" y="309.0" text-anchor="middle" font-size="11" fill="#111827">doc/faq.md</text>
+  </g>
+  <g>
+    <rect x="262" y="290" width="76" height="30" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+    <text x="300.0" y="309.0" text-anchor="middle" font-size="11" fill="#111827">doc/plan.md</text>
+  </g>
+  <g>
+    <rect x="368" y="290" width="76" height="30" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+    <text x="406.0" y="309.0" text-anchor="middle" font-size="11" fill="#111827">img/cat.jpg</text>
+    <rect x="444" y="290" width="76" height="30" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+    <text x="482.0" y="309.0" text-anchor="middle" font-size="11" fill="#111827">img/dog.jpg</text>
+  </g>
+  <g>
+    <rect x="550" y="290" width="76" height="30" fill="#fef3c7" stroke="#d97706" stroke-width="1.25"/>
+    <text x="588.0" y="309.0" text-anchor="middle" font-size="11" fill="#111827">img/fox.jpg</text>
+    <rect x="626" y="290" width="76" height="30" fill="#fef3c7" stroke="#d97706" stroke-width="1.25"/>
+    <text x="664.0" y="309.0" text-anchor="middle" font-size="11" fill="#111827">img/owl.jpg</text>
+    <rect x="702" y="290" width="76" height="30" fill="#fef3c7" stroke="#d97706" stroke-width="1.25"/>
+    <text x="740.0" y="309.0" text-anchor="middle" font-size="11" fill="#111827">log/feb.txt</text>
+  </g>
+  <rect x="80" y="353" width="18" height="14" fill="#fef3c7" stroke="#d97706" stroke-width="1.25"/>
+  <text x="106" y="364" fill="#111827">written by this change</text>
+  <rect x="300" y="353" width="18" height="14" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <text x="326" y="364" fill="#111827">unchanged, reused by its hash</text>
+  <text x="430" y="396" text-anchor="middle" fill="#4b5563">One new node per layer on the path to the key. Everything else is reused.</text>
+</svg>
